@@ -3616,13 +3616,35 @@ export function InboundFormModal({
                               form.relayOnly || form.acceptProxyProtocol
                             }
                             size="sm"
-                            onValueChange={(v) => set("relayOnly", v)}
+                            onValueChange={(v) =>
+                              setForm((prev) => ({
+                                ...prev,
+                                relayOnly: v,
+                                // Turning relay-only ON defaults the
+                                // relay whitelist ON too (user action
+                                // only; stock inbounds are never
+                                // silently changed): otherwise the
+                                // landing port stays reachable from
+                                // any source and the relay can be
+                                // bypassed by anyone who learns it.
+                                relayWhitelist:
+                                  v && !selectedNode?.nftError
+                                    ? true
+                                    : prev.relayWhitelist,
+                              }))
+                            }
                           />
                           <div>
                             <p className="text-sm">仅通过中转提供</p>
                             <p className="text-xs text-default-500">
-                              订阅和分享中不再给出这个节点的直连地址
+                              订阅和分享中不再给出这个节点的直连地址；开启时默认同时开启下方中转白名单
                             </p>
+                            {(form.relayOnly || form.acceptProxyProtocol) &&
+                              !form.relayWhitelist && (
+                                <p className="text-xs text-danger mt-0.5">
+                                  警告：仅中转但未开中转白名单，落地端口对任意来源开放，知道地址即可绕过中转直连。请开启下方「仅允许中转机访问」，或确认直连可接受。
+                                </p>
+                              )}
                           </div>
                         </div>
                         <div className="flex items-start gap-2">
@@ -3633,7 +3655,16 @@ export function InboundFormModal({
                             }
                             isSelected={form.acceptProxyProtocol}
                             size="sm"
-                            onValueChange={(v) => set("acceptProxyProtocol", v)}
+                            onValueChange={(v) =>
+                              setForm((prev) => ({
+                                ...prev,
+                                acceptProxyProtocol: v,
+                                relayWhitelist:
+                                  v && !selectedNode?.nftError
+                                    ? true
+                                    : prev.relayWhitelist,
+                              }))
+                            }
                           />
                           <div>
                             <p className="text-sm">

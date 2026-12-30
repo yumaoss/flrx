@@ -375,6 +375,14 @@ export function InstallCommandModal({
               </ul>
             </div>
           )}
+          <div className="flex gap-2.5 rounded-xl border border-warning/40 bg-warning/5 px-3.5 py-2.5 text-xs leading-relaxed text-default-600 dark:bg-warning/10">
+            <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warning" />
+            <p>
+              {t(
+                "下一步（防火墙）：agent 上线后宿主机防火墙默认关闭、不会自动启用。请到服务器列表点该机盾牌图标启用并确认（自动预填 SSH 规则、60 秒失联回滚）；同时检查云厂商安全组放行 SSH/入站/转发入口端口（面板改不了安全组，两层都要放行才通）。",
+              )}
+            </p>
+          </div>
         </ModalBody>
 
         <ModalFooter className="items-center justify-between gap-2 pt-2">

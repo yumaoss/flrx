@@ -116,6 +116,22 @@ pub struct FirewallManagedPort {
     /// reboot or a dead panel. 0 = no expiry (standing inbound).
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub expires_at_ms: i64,
+    /// Inbound is relay-only in subscriptions (no direct entry
+    /// published). Without `relay_whitelist` the auto-allowed
+    /// port is still reachable from any source, so anyone who
+    /// learns the landing address can bypass the relay. Panel
+    /// annotation for warnings/UI; absent on old panels/agents.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub relay_only: bool,
+    /// Kernel-layer relay whitelist restricts this port to relay
+    /// entry IPs (+extras) even though the host firewall opening
+    /// itself is any-source. Panel annotation for warnings/UI.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub relay_whitelist: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 fn is_zero_i64(v: &i64) -> bool {
@@ -915,6 +931,21 @@ fn rule_any_source(rule: &FirewallRule) -> bool {
         && rule.source_node_ids.is_empty()
 }
 
+/// Well-known database / management service ports that must
+/// never be silently opened to any source by a generic rule.
+pub const SENSITIVE_SERVICE_PORTS: &[(u16, &str)] = &[
+    (2375, "Docker API 未加密"),
+    (2379, "etcd"),
+    (3306, "MySQL"),
+    (5432, "PostgreSQL"),
+    (5984, "CouchDB"),
+    (6379, "Redis"),
+    (9200, "Elasticsearch"),
+    (10250, "kubelet"),
+    (11211, "Memcached"),
+    (27017, "MongoDB"),
+];
+
 /// Risk warnings for a plan that must be visible at preview /
 /// apply / background-sync time, not discovered from traffic:
 /// accept default policies, broad Docker standard mode, SSH
@@ -936,7 +967,7 @@ pub fn firewall_risk_warnings(plan: &FirewallPlan, ssh_ports: &[u16]) -> Vec<Str
         out.push("转发默认策略为 accept（默认放行）：未被规则命中的转发流量全部放行；建议改回 drop".into());
     }
     if cfg.docker_mode == "standard" {
-        out.push("Docker 模式为「标准放行」：容器桥可访问宿主机全部服务、任意已发布（-p）端口对任意来源放行；建议改用「严格」并按端口加规则".into());
+        out.push("Docker 模式为「标准放行」：容器桥可访问除 SSH/面板/stats 外的宿主机全部服务、任意已发布（-p）端口对任意来源放行；建议改用「严格」并按端口加规则".into());
     }
     if !cfg.custom_interfaces.is_empty() {
         out.push(format!(
@@ -966,6 +997,13 @@ pub fn firewall_risk_warnings(plan: &FirewallPlan, ssh_ports: &[u16]) -> Vec<Str
         if stats_hit {
             out.push(format!("规则「{label}」覆盖内核 stats API 端口段 {STATS_PORT_RANGE_START}-{STATS_PORT_RANGE_END} 并对任意来源放行；stats 只应回环访问"));
         }
+        for (port, svc) in SENSITIVE_SERVICE_PORTS {
+            if rule_covers_port(rule, "tcp", *port) {
+                out.push(format!(
+                    "规则「{label}」将敏感服务端口 {port}（{svc}）对任意来源放行；数据库/管理类服务不应暴露全网，请限制来源 IP/节点或改走隧道"
+                ));
+            }
+        }
     }
     for lf in &cfg.local_forwards {
         if !lf.enabled {
@@ -981,6 +1019,18 @@ pub fn firewall_risk_warnings(plan: &FirewallPlan, ssh_ports: &[u16]) -> Vec<Str
                 lf.in_port, lf.to_port
             ));
         }
+        let lf_any = lf.sources.iter().all(|x| x.trim().is_empty())
+            && lf.resolved_sources.iter().all(|x| x.trim().is_empty())
+            && lf.source_node_ids.is_empty();
+        if lf_any {
+            for (port, svc) in SENSITIVE_SERVICE_PORTS {
+                if lf.to_port == *port {
+                    out.push(format!(
+                        "本机端口转发「{label}」将任意来源重定向到敏感服务端口 {port}（{svc}）；请限制来源 IP/节点"
+                    ));
+                }
+            }
+        }
         if lf.in_port == PANEL_PORT
             || (STATS_PORT_RANGE_START..=STATS_PORT_RANGE_END).contains(&lf.in_port)
             || ssh.contains(&lf.in_port)
@@ -993,6 +1043,12 @@ pub fn firewall_risk_warnings(plan: &FirewallPlan, ssh_ports: &[u16]) -> Vec<Str
     }
     let sensitive = sensitive_tcp_ports(&ssh);
     for mp in &plan.managed_ports {
+        if mp.relay_only && !mp.relay_whitelist && cfg.auto_allow_inbounds && mp.allow_sources.is_empty() {
+            out.push(format!(
+                "自动放行「{}」({}/{}) 是仅中转入站但未开启中转白名单：宿主机防火墙对任意来源放行，知道落地地址即可绕过中转直连；请在入站设置开启「仅允许中转机访问」，或确认直连可接受",
+                mp.source, mp.protocol, mp.port
+            ));
+        }
         if mp.source.contains("ACME") {
             out.push("ACME HTTP-01 需要 80/tcp 对任意来源永久放行（证书续期时机由内核决定，无法只在校验窗口开放）；不需要时请改用 DNS-01 验证".into());
         }
@@ -1284,7 +1340,7 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
     // Essential IPv6 NDP / PMTU / error ICMPv6 + link-local DHCPv6 client,
     // plus IPv4 PMTUD/error ICMP so disabling ping (`allow_icmp = false`)
     // never drops IPv4 frag-needed and causes TCP blackholes.
-    out.push_str("    ip6 nexthdr icmpv6 icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept\n");
+    out.push_str("    ip6 nexthdr icmpv6 icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, mld-listener-query, mld-listener-report, mld-listener-done } accept\n");
     out.push_str("    ip6 saddr fe80::/10 udp dport 546 accept\n");
     out.push_str("    ip protocol icmp icmp type { destination-unreachable, time-exceeded, parameter-problem } accept\n");
     if cfg.allow_icmp {
@@ -1301,6 +1357,15 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
         out.push_str(&format!(
             "    ct mark {FLYX_DNAT_MARK} ct status dnat ct state new accept\n"
         ));
+    }
+    // User custom rules in exact configured order. They render
+    // BEFORE the blanket Docker-standard / trusted-interface
+    // accepts below so an explicit user drop rule also blocks
+    // bridge/trusted-interface sources instead of being shadowed.
+    for (idx, rule) in cfg.rules.iter().enumerate() {
+        for line in render_input_rule_lines(rule, idx)? {
+            out.push_str(&line);
+        }
     }
     if cfg.docker_mode == "standard" {
         // Standard Docker mode lets containers reach host
@@ -1324,12 +1389,6 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
     for iface in &cfg.custom_interfaces {
         let trimmed = iface.trim();
         out.push_str(&format!("    iifname \"{trimmed}\" accept\n"));
-    }
-    // User custom rules in exact configured order
-    for (idx, rule) in cfg.rules.iter().enumerate() {
-        for line in render_input_rule_lines(rule, idx)? {
-            out.push_str(&line);
-        }
     }
     // Auto-allowed FLYX managed inbound / mux / ACME ports
     // (unrestricted), plus source-restricted temporary ports
@@ -1920,6 +1979,57 @@ mod tests {
         assert!(validate_firewall_config(&cfg).is_ok());
         let plan2 = FirewallPlan { config: cfg, ..Default::default() };
         assert!(firewall_risk_warnings(&plan2, &[22]).iter().any(|w| w.contains("敏感端口 6365")));
+    }
+
+    #[test]
+    fn relay_only_unprotected_and_sensitive_service_warnings() {
+        let mut cfg = FirewallConfig {
+            enabled: true,
+            docker_mode: "standard".into(),
+            custom_interfaces: vec!["tailscale0".into()],
+            rules: vec![FirewallRule {
+                id: "db".into(), name: "db".into(), enabled: true,
+                action: "drop".into(), protocol: "tcp".into(),
+                port: "3306".into(), sources: vec!["203.0.113.0/24".into()],
+                ..Default::default()
+            }, FirewallRule {
+                id: "redis".into(), name: "redis".into(), enabled: true,
+                action: "accept".into(), protocol: "tcp".into(),
+                port: "6379".into(), ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let plan = FirewallPlan {
+            config: cfg.clone(),
+            managed_ports: vec![FirewallManagedPort {
+                protocol: "tcp".into(), port: "8443".into(),
+                source: "入站:落地".into(), relay_only: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let w = firewall_risk_warnings(&plan, &[22]);
+        assert!(w.iter().any(|x| x.contains("绕过中转直连")), "{w:?}");
+        assert!(w.iter().any(|x| x.contains("6379") && x.contains("Redis")), "{w:?}");
+        // Whitelist on: no relay bypass warning. Wire compat: flags
+        // omitted when false, parsed when present.
+        let mut plan2 = plan.clone();
+        plan2.managed_ports[0].relay_whitelist = true;
+        assert!(!firewall_risk_warnings(&plan2, &[22]).iter().any(|x| x.contains("绕过中转")));
+        let wire = serde_json::to_string(&plan.managed_ports[0]).unwrap();
+        assert!(wire.contains("relayOnly") && !wire.contains("relayWhitelist"), "{wire}");
+        let back: FirewallManagedPort = serde_json::from_str(
+            r#"{"protocol":"tcp","port":"443","source":"x"}"#).unwrap();
+        assert!(!back.relay_only && !back.relay_whitelist);
+        // Explicit user drop renders before blanket docker/trusted
+        // accepts so it is not shadowed for bridge sources.
+        cfg.rules[0].action = "drop".into();
+        let script = render_firewall_script(&FirewallPlan { config: cfg, ..Default::default() }).unwrap();
+        let drop_at = script.find("tcp dport 3306 drop").unwrap();
+        let docker_at = script.find("iifname \"docker0\" accept").unwrap();
+        let trust_at = script.find("iifname \"tailscale0\" accept").unwrap();
+        assert!(drop_at < docker_at && drop_at < trust_at, "{script}");
+        assert!(script.contains("mld-listener-query"), "{script}");
     }
 
     #[test]

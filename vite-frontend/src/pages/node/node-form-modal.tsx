@@ -430,7 +430,7 @@ export function NodeFormModal({
                 >
                   <p className="text-sm font-medium">Agent 内核态 (nftables)</p>
                   <p className="mt-0.5 text-xs text-default-500">
-                    安装原生 flyx-agent，支持内核转发、流量计量、多内核代理与防火墙管理
+                    安装原生 flyx-agent，支持内核转发、流量计量、多内核代理与防火墙管理。下一步：保存后复制安装命令到服务器执行，agent 上线后到服务器列表点盾牌图标启用宿主机防火墙（默认关闭、不会自动启用），并同步检查云安全组放行
                   </p>
                 </button>
                 <button
@@ -444,7 +444,7 @@ export function NodeFormModal({
                 >
                   <p className="text-sm font-medium">外部入口（无 Agent）</p>
                   <p className="mt-0.5 text-xs text-default-500">
-                    无法安装 Agent 的第三方转发/NAT 入口机；不报离线告警，可在多跳隧道中作为入口参与拓扑展示与订阅生成
+                    无法安装 Agent 的第三方转发/NAT 入口机；不报离线告警，可在多跳隧道中作为入口参与拓扑展示与订阅生成。无 Agent 即无面板防火墙：该机端口防护（云安全组/自有防火墙、仅中转时限制来源）需自行管理，面板不会替它放行或拦截
                   </p>
                 </button>
               </div>

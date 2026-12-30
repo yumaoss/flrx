@@ -703,6 +703,11 @@ export function ExternalEditModal({
                 <span className="text-sm">
                   只通过我的转发访问（订阅里不放直连，只放中转线路）
                 </span>
+                {form.relayOnly && (
+                  <span className="block text-xs text-warning-600 dark:text-warning-400 mt-0.5">
+                    外部节点无 Agent，面板无法替它做防火墙白名单：请在该机器/云安全组自行限制为只允许中转机来源，否则知道地址仍可绕过中转直连。
+                  </span>
+                )}
               </Checkbox>
             </div>
           )}

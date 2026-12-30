@@ -303,6 +303,15 @@ export function NodeFirewallModal({
   }, [rollbackAtMs, nowMs]);
 
   const probe = data?.probe ?? null;
+  const role = data?.role ?? null;
+  // Agent probe lastError merged in (panel already merges, this
+  // covers older panels): never hide an agent-side failure.
+  const mergedLastError = (() => {
+    const parts = [data?.lastError ?? "", probe?.lastError ?? ""]
+      .flatMap((x) => x.split(/[；;]/).map((y) => y.trim()))
+      .filter(Boolean);
+    return [...new Set(parts)].join("；");
+  })();
   const sshPorts = probe?.sshPorts?.length ? probe.sshPorts : [22];
   const sourceNodes = data?.sourceNodes ?? [];
   const managedPorts = data?.managedPorts ?? [];
@@ -736,19 +745,83 @@ export function NodeFirewallModal({
                 )}
               </div>
 
-              {data?.lastError && (
+              {mergedLastError && (
                 <Alert
                   color="danger"
-                  description={data.lastError}
-                  title="最近错误"
+                  description={mergedLastError}
+                  title="最近错误（含 agent 探针）"
                 />
               )}
+
+              {/* Role guidance: landing / relay / panel-channel */}
+              {role && (role.landing || role.relay || role.panelChannel) && (
+                <div className="rounded-lg border border-divider bg-default-50/70 dark:bg-default-100/30 px-3 py-2.5 space-y-1 text-xs text-default-600 leading-relaxed">
+                  <p className="font-semibold text-foreground">
+                    本机角色：
+                    {[
+                      role.landing ? `落地（${role.inboundCount} 个入站）` : "",
+                      role.relay ? `中转入口（${role.forwardCount} 条转发）` : "",
+                      role.panelChannel ? "面板通道（受限/国内机形态）" : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </p>
+                  {role.landing && (
+                    <p>
+                      落地机：入站端口由下方「自动放行」对任意来源开放（客户端直连需要）；仅中转入站请在入站设置开启「仅允许中转机访问」白名单，否则知道落地地址即可绕过中转直连。
+                      {role.relayWhitelistCount > 0
+                        ? `已有 ${role.relayWhitelistCount} 个入站开启中转白名单（内核层限制来源）。`
+                        : ""}
+                    </p>
+                  )}
+                  {role.relay && (
+                    <p>
+                      中转机：转发入口端口对任意来源开放是客户端接入需要（由「自动放行
+                      FLYX
+                      转发」放行 DNAT 流量）；如需限制来源，请在转发规则里配置允许来源，关闭自动放行转发会中断全部中转。
+                    </p>
+                  )}
+                  {role.panelChannel && (
+                    <p>
+                      面板通道机：agent
+                      经面板通道下载/连接，防火墙不要拦截出站连接（本防火墙不限制出站）；ACME
+                      HTTP-01 的 80 端口在此类机器上通常不可用，证书请用 DNS-01。
+                    </p>
+                  )}
+                </div>
+              )}
+              {role && role.relayOnlyUnprotectedCount > 0 && (
+                <Alert
+                  color="warning"
+                  description={`有 ${role.relayOnlyUnprotectedCount} 个仅中转入站未开启中转白名单：订阅里虽不给直连地址，但宿主机防火墙自动放行对任意来源开放，知道落地地址即可绕过中转直连。请到入站设置开启「仅允许中转机访问」，或确认直连可接受。`}
+                  title="仅中转入站可被绕过直连"
+                />
+              )}
+
+              {/* Cloud security-group layering */}
+              <div className="rounded-lg border border-divider bg-default-50/70 dark:bg-default-100/30 px-3 py-2.5 text-xs text-default-600 leading-relaxed">
+                <span className="font-semibold text-foreground">
+                  防护分层（都要放行才通）：
+                </span>
+                云安全组（最外层，面板看不到也改不了）→ 本宿主机防火墙（nftables）→
+                入站中转白名单（内核层）。端口不通时先查云厂商安全组是否放行
+                SSH、入站、转发入口、端口跳跃 UDP 范围与 ACME 80（IPv4/IPv6
+                安全组通常分开配置）；安全组放行不等于宿主机已放行，反之亦然。本防火墙只管入站/转发，不限制出站。
+              </div>
 
               {data && !data.enabled && !data.confirmed && !pendingToken && (
                 <Alert
                   color="warning"
                   description={`宿主机防火墙默认关闭：当前所有监听端口（SSH ${sshPorts.join(", ")}、面板/内核端口等）都未受 flrx 防火墙保护。首次启用引导：打开下方开关会自动预填检测到的 SSH 端口规则（按来源限流，建议再限制来源 IP），入站/转发默认 drop，Docker 默认严格模式；点击应用后有 60 秒确认窗口，失联会自动回滚，不会无确认自动启用。`}
                   title="防火墙未启用（新节点首次上线请配置）"
+                />
+              )}
+
+              {data && !data.enabled && data.confirmed && !pendingToken && (
+                <Alert
+                  color="warning"
+                  description="这台服务器曾启用并确认过宿主机防火墙，现已关闭：所有监听端口（SSH、入站、转发入口等）不再受 flrx 防火墙保护，仅剩云安全组/其他防火墙（如果有）。重新打开下方开关并应用+确认即可恢复，规则会保留上次配置。"
+                  title="防火墙已关闭（曾启用）"
                 />
               )}
 
@@ -1006,7 +1079,7 @@ export function NodeFirewallModal({
                       >
                         <SelectItem key="off">关闭（无 Docker）</SelectItem>
                         <SelectItem key="standard">
-                          标准放行（桥可达宿主机全部服务、任意 -p 端口，不推荐）
+                          标准放行（桥可达除 SSH/面板/stats 外的宿主机服务、任意 -p 端口，不推荐）
                         </SelectItem>
                         <SelectItem key="strict">
                           严格模式（容器出网，-p 须配规则）
@@ -1025,7 +1098,7 @@ export function NodeFirewallModal({
                     {cfg.dockerMode === "standard" && (
                       <Alert
                         color="warning"
-                        description="标准放行下容器桥可访问宿主机全部服务、任意已发布（-p）端口对任意来源放行。建议改用严格模式并按端口添加规则。"
+                        description="标准放行下容器桥可访问除 SSH/面板/stats 外的宿主机全部服务、任意已发布（-p）端口对任意来源放行。建议改用严格模式并按端口添加规则。"
                         title="Docker 标准放行范围过宽"
                       />
                     )}
@@ -1052,6 +1125,30 @@ export function NodeFirewallModal({
                         color="warning"
                         description={`SSH 端口（${sshPorts.join(", ")}）当前对任意来源放行（限流已按来源 IP 分桶，不会互相饿死）。建议在 SSH 规则的来源里填你的管理 IP/CIDR 或选择节点白名单。`}
                         title="SSH 对任意来源开放"
+                      />
+                    )}
+                    {cfg.rules.some(
+                      (r) =>
+                        r.enabled &&
+                        r.action === "accept" &&
+                        !(sourcesTextMap[r.id] ?? r.sources.join(",")).trim() &&
+                        r.sourceNodeIds.length === 0 &&
+                        [2375, 2379, 3306, 5432, 5984, 6379, 9200, 10250, 11211, 27017].some(
+                          (sp) =>
+                            r.port.split(",").some((tok) => {
+                              const t = tok.trim();
+                              if (t.includes("-")) {
+                                const [a, b] = t.split("-").map(Number);
+                                return sp >= a && sp <= b;
+                              }
+                              return Number(t) === sp;
+                            }),
+                        ),
+                    ) && (
+                      <Alert
+                        color="danger"
+                        description="有规则将数据库/管理类敏感服务端口（Docker API/etcd/MySQL/PostgreSQL/Redis/Elasticsearch/Memcached/MongoDB 等）对任意来源放行。这类服务不应暴露全网，请限制来源 IP/节点或改走隧道。"
+                        title="敏感服务端口对任意来源开放"
                       />
                     )}
                     {cfg.localForwards.some(
@@ -1129,7 +1226,7 @@ export function NodeFirewallModal({
                       />
                       <ToggleCard
                         checked={cfg.autoAllowInbounds}
-                        desc={`已关联 ${managedPorts.length} 个入站 / 复用 / ACME 端口`}
+                        desc={`已关联 ${managedPorts.length} 个入站 / 复用 / ACME 端口，默认任意来源`}
                         title="自动放行本节点托管端口"
                         onChange={(v) =>
                           setCfg((p) => ({ ...p, autoAllowInbounds: v }))
@@ -1137,7 +1234,7 @@ export function NodeFirewallModal({
                       />
                       <ToggleCard
                         checked={cfg.autoAllowForwards}
-                        desc="放行 FLYX 内核 DNAT 转发流量"
+                        desc={data?.hasActiveForwards ? "本机有活跃转发：入口端口任意来源（客户端接入）" : "放行 FLYX 内核 DNAT 转发流量"}
                         title="自动放行 FLYX 转发"
                         onChange={(v) =>
                           setCfg((p) => ({ ...p, autoAllowForwards: v }))
@@ -1145,15 +1242,23 @@ export function NodeFirewallModal({
                       />
                     </div>
 
-                    {cfg.autoAllowInbounds && managedPorts.length > 0 && (
+                    {managedPorts.length > 0 && (
                       <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                         <span className="text-[11px] text-default-500 mr-0.5">
-                          自动放行列表：
+                          {cfg.autoAllowInbounds
+                            ? "自动放行列表（标注来源范围）："
+                            : "托管端口（自动放行已关，未放行，入站将不通）："}
                         </span>
                         {managedPorts.map((mp, idx) => (
                           <Chip
                             key={`${mp.protocol}-${mp.port}-${idx}`}
-                            color={mp.source.includes("ACME") ? "warning" : "primary"}
+                            color={
+                              mp.relayOnly && !mp.relayWhitelist
+                                ? "danger"
+                                : mp.source.includes("ACME")
+                                  ? "warning"
+                                  : "primary"
+                            }
                             size="sm"
                             variant="flat"
                           >
@@ -1167,6 +1272,14 @@ export function NodeFirewallModal({
                                   ? ` · 仅 ${mp.listenAddrs.join(",")}`
                                   : ""}
                                 {mp.expiresAtMs ? " · 临时" : ""}
+                                {" · "}
+                                {mp.allowSources?.length
+                                  ? `仅 ${mp.allowSources.join(",")}`
+                                  : mp.relayWhitelist
+                                    ? "来源：中转白名单（内核层）"
+                                    : mp.relayOnly
+                                      ? "任意来源 · 仅中转未保护，可绕中转直连"
+                                      : "任意来源"}
                               </span>
                             </span>
                           </Chip>

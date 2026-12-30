@@ -781,7 +781,7 @@ pub fn collect_managed_ports_for_node(
 
     {
         let mut stmt = conn.prepare(
-            "SELECT ni.name, ni.protocol, ni.port, ni.mux_port, COALESCE(ni.transport, ''), COALESCE(ni.security, ''), COALESCE(ni.settings, ''), COALESCE(ni.extra, ''), COALESCE(ni.listen, '::')
+            "SELECT ni.name, ni.protocol, ni.port, ni.mux_port, COALESCE(ni.transport, ''), COALESCE(ni.security, ''), COALESCE(ni.settings, ''), COALESCE(ni.extra, ''), COALESCE(ni.listen, '::'), COALESCE(ni.relay_only, 0), COALESCE(ni.relay_whitelist, 0), COALESCE(ni.accept_proxy_protocol, 0)
              FROM node_inbound ni
              JOIN node_kernel k ON k.id = ni.kernel_id AND k.enabled = 1
              WHERE ni.node_id = ?1 AND ni.enabled = 1 AND ni.external = 0
@@ -798,11 +798,18 @@ pub fn collect_managed_ports_for_node(
                 r.get::<_, String>(6)?,
                 r.get::<_, String>(7)?,
                 r.get::<_, String>(8)?,
+                r.get::<_, i64>(9)? != 0,
+                r.get::<_, i64>(10)? != 0,
+                r.get::<_, i64>(11)? != 0,
             ))
         })?;
         for row in rows {
-            let (name, proto, port, mux_port, transport, security, settings, extra, listen) =
+            let (name, proto, port, mux_port, transport, security, settings, extra, listen, relay_only_flag, relay_whitelist, accept_pp) =
                 row?;
+            // PROXY-protocol accept is effectively relay-only too
+            // (direct clients cannot speak it), same口径 as
+            // subscriptions.
+            let relay_only = relay_only_flag || accept_pp;
             let kind = inbound_protocol_transport_kind(&proto, &transport, &settings);
             let public_listen = inbound_listen_is_public(&proto, &listen, &settings);
             let listen_addrs = managed_listen_addrs(&proto, &listen, &settings);
@@ -814,6 +821,8 @@ pub fn collect_managed_ports_for_node(
                     source: format!("入站:{name}"),
                     allow_sources: Vec::new(),
                     listen_addrs: listen_addrs.clone(),
+                    relay_only,
+                    relay_whitelist,
                     ..Default::default()
                 });
                 }
@@ -836,6 +845,8 @@ pub fn collect_managed_ports_for_node(
                         source: format!("Mieru范围:{name}"),
                         allow_sources: Vec::new(),
                         listen_addrs: listen_addrs.clone(),
+                        relay_only,
+                        relay_whitelist,
                         ..Default::default()
                     });
                 }
@@ -850,6 +861,8 @@ pub fn collect_managed_ports_for_node(
                         source: format!("端口跳跃:{name}"),
                         allow_sources: Vec::new(),
                         listen_addrs: listen_addrs.clone(),
+                        relay_only,
+                        relay_whitelist,
                         ..Default::default()
                     });
                 }
@@ -975,6 +988,8 @@ pub fn collect_managed_ports_for_node(
                 // agent's persisted plan, so it cannot survive
                 // a reboot or a dead panel.
                 expires_at_ms: Utc::now().timestamp_millis() + 180 * 1000,
+                relay_only: false,
+                relay_whitelist: false,
             });
         }
     }
@@ -994,6 +1009,72 @@ pub fn collect_managed_ports_for_node(
         != 0;
 
     Ok((ports, has_active_forwards))
+}
+
+/// Node role summary for firewall guidance: landing (enabled
+/// inbounds), relay entry (active forwards), panel-channel
+/// (restricted/domestic machine downloading via panel), and
+/// relay-only inbounds lacking the relay whitelist (directly
+/// reachable, bypassing the relay). Guidance only; never used
+/// to change rules silently.
+fn node_firewall_role_info(conn: &Connection, node_id: i64) -> Value {
+    let panel_channel: bool = conn
+        .query_row(
+            "SELECT COALESCE(download_via_panel, 0) FROM node WHERE id = ?1",
+            params![node_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        != 0;
+    let (inbound_count, relay_only_unprotected, relay_whitelist_count): (i64, i64, i64) = conn
+        .query_row(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(CASE WHEN (COALESCE(ni.relay_only,0)=1 OR COALESCE(ni.accept_proxy_protocol,0)=1)
+                                       AND COALESCE(ni.relay_whitelist,0)=0 THEN 1 ELSE 0 END),0),
+                    COALESCE(SUM(CASE WHEN COALESCE(ni.relay_whitelist,0)=1 THEN 1 ELSE 0 END),0)
+             FROM node_inbound ni
+             JOIN node_kernel k ON k.id = ni.kernel_id AND k.enabled = 1
+             WHERE ni.node_id = ?1 AND ni.enabled = 1 AND ni.external = 0",
+            params![node_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap_or((0, 0, 0));
+    let forward_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(DISTINCT f.id) FROM forward_port fp
+             JOIN forward f ON f.id = fp.forward_id
+             JOIN tunnel t ON t.id = f.tunnel_id
+             WHERE fp.node_id = ?1 AND f.status = 1 AND t.status = 1",
+            params![node_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    json!({
+        "landing": inbound_count > 0,
+        "relay": forward_count > 0,
+        "panelChannel": panel_channel,
+        "inboundCount": inbound_count,
+        "forwardCount": forward_count,
+        "relayOnlyUnprotectedCount": relay_only_unprotected,
+        "relayWhitelistCount": relay_whitelist_count,
+    })
+}
+
+/// Merge panel-row, probe-transport and agent-probe `last_error`
+/// texts (deduplicated) so an agent-side failure (startup
+/// restore, heal, permission) is never hidden behind a stale
+/// panel row or a transport error.
+fn merge_firewall_last_errors(parts: &[&str]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for part in parts {
+        for seg in part.split(['；', ';']) {
+            let seg = seg.trim();
+            if !seg.is_empty() && !out.iter().any(|o| o == seg) {
+                out.push(seg.to_string());
+            }
+        }
+    }
+    out.join("；")
 }
 
 fn build_plan_from_config(
@@ -1552,7 +1633,7 @@ pub async fn node_firewall_get(
         return err_msg("服务器 ID 不能为空");
     }
 
-    let (row, managed_ports, has_active_forwards, source_nodes, preview_script) = {
+    let (row, managed_ports, has_active_forwards, source_nodes, preview_script, role_info) = {
         let Ok(conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
@@ -1577,7 +1658,8 @@ pub async fn node_firewall_get(
                 Err(e) => return err_code(-2, format!("构建防火墙计划失败: {e}")),
             };
         let preview = render_firewall_script(&plan).unwrap_or_default();
-        (row, managed_ports, has_active_forwards, source_nodes, preview)
+        let role_info = node_firewall_role_info(&conn, node_id);
+        (row, managed_ports, has_active_forwards, source_nodes, preview, role_info)
     };
 
     let online = state.ws.is_node_online(node_id).await;
@@ -1705,12 +1787,17 @@ pub async fn node_firewall_get(
         "confirmed": effective_row.confirmed,
         "config": effective_row.config,
         "pendingConfig": active_pending,
-        "lastError": if !probe_error.is_empty() { probe_error } else { effective_row.last_error },
+        "lastError": merge_firewall_last_errors(&[
+            &probe_error,
+            probe.as_ref().map(|p| p.last_error.as_str()).unwrap_or(""),
+            &effective_row.last_error,
+        ]),
         "updatedTime": effective_row.updated_time,
         "managedPorts": managed_ports,
         "hasActiveForwards": has_active_forwards,
         "sourceNodes": source_nodes,
         "probe": probe,
+        "role": role_info,
         "previewScript": effective_preview,
     }))
 }
@@ -1876,7 +1963,6 @@ pub async fn node_firewall_apply(
                  ON CONFLICT(node_id) DO UPDATE SET
                     pending_config_json = excluded.pending_config_json,
                     pending_expires_at = excluded.pending_expires_at,
-                    last_error = '',
                     updated_time = excluded.updated_time",
                 params![node_id, cfg_json, pre_expires_at, pre_now],
             );
@@ -1970,7 +2056,36 @@ pub async fn node_firewall_apply(
             }
             match recovered {
                 Some(res) => res,
-                None => return err_msg(format!("下发防火墙规则失败: {e}")),
+                None => {
+                    // Transport failure must not erase the previous
+                    // last_error (the pre-dispatch insert used to
+                    // clear it, leaving a clean-looking state while
+                    // the candidate may or may not be live). Record
+                    // the failure merged with preserved notices;
+                    // pending_config stays for reconcile.
+                    if let Ok(conn) = state.db.get() {
+                        let existing = load_firewall_row(&conn, node_id)
+                            .map(|r| r.last_error)
+                            .unwrap_or_default();
+                        let failure = format!(
+                            "手动应用防火墙失败（传输中断）: {e}；新规则是否已在节点临时生效未知，请刷新检测核对，旧已确认规则在确认前仍为回滚目标"
+                        );
+                        let merged = merge_preserved_notices(failure, &existing);
+                        let _ = conn.execute(
+                            "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, pending_config_json, pending_expires_at, last_error, updated_time)
+                             VALUES (?1, 0, 0, '{}', '', 0, ?2, ?3)
+                             ON CONFLICT(node_id) DO UPDATE SET
+                                last_error = excluded.last_error,
+                                updated_time = excluded.updated_time",
+                            params![
+                                node_id,
+                                merged.chars().take(512).collect::<String>(),
+                                Utc::now().timestamp_millis()
+                            ],
+                        );
+                    }
+                    return err_msg(format!("下发防火墙规则失败: {e}"));
+                }
             }
         }
     };
@@ -2476,6 +2591,49 @@ mod tests {
         assert!(managed.iter().any(|p| p.protocol == "udp" && p.port == "8443"));
         assert!(managed.iter().any(|p| p.protocol == "udp" && p.port == "20000-25000"));
         assert!(managed.iter().any(|p| p.protocol == "tcp" && p.port == "80"));
+    }
+
+    #[test]
+    fn role_info_relay_flags_and_last_error_merge() {
+        // Probe/agent errors merge with the panel row, deduped,
+        // never hidden behind each other.
+        assert_eq!(
+            merge_firewall_last_errors(&["传输超时", "启动恢复防火墙失败: x；传输超时", ""]),
+            "传输超时；启动恢复防火墙失败: x"
+        );
+        assert_eq!(merge_firewall_last_errors(&["", ""]), "");
+
+        let (pool, _) = init_memory_pool("test-jwt-secret").unwrap();
+        let conn = pool.get().unwrap();
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "INSERT INTO node (id, name, secret, server_ip, port, created_time, download_via_panel)
+             VALUES (2, '落地1', 's2', '9.9.9.9', '1-65535', ?1, 1)",
+            params![now],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO node_kernel (id, node_id, kernel_type, enabled, created_time, updated_time)
+             VALUES (1, 2, 'xray', 1, ?1, ?1)",
+            params![now],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO node_inbound (kernel_id, node_id, name, protocol, port, mux_port, transport, security, settings, extra, enabled, relay_only, relay_whitelist, created_time, updated_time)
+             VALUES (1, 2, '仅中转未保护', 'vless', 8443, 0, '{}', '{}', '{}', '{}', 1, 1, 0, ?1, ?1),
+                    (1, 2, '仅中转已保护', 'vless', 9443, 0, '{}', '{}', '{}', '{}', 1, 1, 1, ?1, ?1)",
+            params![now],
+        ).unwrap();
+        let (managed, has_fwd) = collect_managed_ports_for_node(&conn, 2).unwrap();
+        assert!(!has_fwd);
+        let unprotected = managed.iter().find(|p| p.port == "8443").unwrap();
+        assert!(unprotected.relay_only && !unprotected.relay_whitelist);
+        let protected = managed.iter().find(|p| p.port == "9443").unwrap();
+        assert!(protected.relay_only && protected.relay_whitelist);
+        let role = node_firewall_role_info(&conn, 2);
+        assert_eq!(role["landing"], json!(true));
+        assert_eq!(role["relay"], json!(false));
+        assert_eq!(role["panelChannel"], json!(true));
+        assert_eq!(role["relayOnlyUnprotectedCount"], json!(1));
+        assert_eq!(role["relayWhitelistCount"], json!(1));
     }
 
     #[test]

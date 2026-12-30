@@ -1125,6 +1125,20 @@ export interface FirewallManagedPort {
   allowSources?: string[];
   listenAddrs?: string[];
   expiresAtMs?: number;
+  /** Relay-only inbound (no direct entry in subscriptions). */
+  relayOnly?: boolean;
+  /** Kernel-layer relay whitelist restricts sources. */
+  relayWhitelist?: boolean;
+}
+
+export interface NodeFirewallRole {
+  landing: boolean;
+  relay: boolean;
+  panelChannel: boolean;
+  inboundCount: number;
+  forwardCount: number;
+  relayOnlyUnprotectedCount: number;
+  relayWhitelistCount: number;
 }
 
 export interface FirewallConfig {
@@ -1183,6 +1197,7 @@ export interface NodeFirewallApiData {
   hasActiveForwards: boolean;
   sourceNodes: FirewallSourceNodeOption[];
   probe?: FirewallHostProbe | null;
+  role?: NodeFirewallRole | null;
   previewScript: string;
 }
 
