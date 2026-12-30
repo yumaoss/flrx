@@ -1417,8 +1417,25 @@ impl KernelManager {
                                 kernel_type: ktype.clone(),
                                 version: meta.installed_version.clone(),
                                 config_hash: meta.config_hash.clone(),
-                                reported_version: meta.installed_version.clone(),
-                                reported_config_hash: meta.config_hash.clone(),
+                                // A pending (never-started) swap must
+                                // not advance panel installed/applied
+                                // state via telemetry: report the
+                                // previous trio until the new version
+                                // survives a start+settle.
+                                reported_version: if meta.pending_start {
+                                    read_prev_manifest(&kdir)
+                                        .map(|m| m.version)
+                                        .unwrap_or_default()
+                                } else {
+                                    meta.installed_version.clone()
+                                },
+                                reported_config_hash: if meta.pending_start {
+                                    read_prev_manifest(&kdir)
+                                        .map(|m| m.config_hash)
+                                        .unwrap_or_default()
+                                } else {
+                                    meta.config_hash.clone()
+                                },
                                 enabled: true,
                                 running: false,
                                 pid: 0,
@@ -1459,7 +1476,15 @@ impl KernelManager {
                     guard.running = false;
                     guard.pid = 0;
                     guard.error = err.to_string();
-                } else if let Err(err) = start_kernel_processes(&mut guard).await {
+                } else if let Err(err) = async {
+                    start_kernel_processes(&mut guard).await?;
+                    if meta.pending_start {
+                        settle_children(&mut guard, APPLY_SETTLE).await?;
+                    }
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await
+                {
                     warn!(kernel = %ktype, %err, "failed to restore persisted kernel");
                     guard.running = false;
                     guard.pid = 0;
@@ -1468,90 +1493,10 @@ impl KernelManager {
                     // swapped-in version never survived a start.
                     // Roll back once to the previous trio instead
                     // of crash-looping the unproven version.
-                    if meta.pending_start {
-                        if let Some(manifest) = read_prev_manifest(&kdir) {
-                            match restore_prev(&kdir, &manifest) {
-                                Ok(prev_meta) => {
-                                    let prev_enabled = manifest.meta_present
-                                        && prev_meta.enabled
-                                        && kernel_has_work(
-                                            &ktype,
-                                            prev_meta.processes.is_empty(),
-                                            prev_meta.args.is_empty(),
-                                        );
-                                    guard.version = prev_meta.installed_version.clone();
-                                    guard.config_hash = prev_meta.config_hash.clone();
-                                    guard.reported_version =
-                                        prev_meta.installed_version.clone();
-                                    guard.reported_config_hash =
-                                        prev_meta.config_hash.clone();
-                                    guard.enabled = prev_enabled;
-                                    guard.args = prev_meta.args.clone();
-                                    guard.processes = prev_meta.processes.clone();
-                                    guard.bin_path = kdir.join(
-                                        if prev_meta.bin_name.is_empty() {
-                                            default_bin_name(&ktype).to_string()
-                                        } else {
-                                            prev_meta.bin_name.clone()
-                                        },
-                                    );
-                                    guard.stats_port = prev_meta.stats_port;
-                                    guard.stats_users = prev_meta.stats_users.clone();
-                                    let nft_prev = self
-                                        .update_kernel_nft(
-                                            &ktype,
-                                            prev_enabled,
-                                            if prev_enabled {
-                                                prev_meta.ports.clone()
-                                            } else {
-                                                Vec::new()
-                                            },
-                                            if prev_enabled {
-                                                prev_meta.stats_port
-                                            } else {
-                                                0
-                                            },
-                                        )
-                                        .await;
-                                    let start_prev = if prev_enabled && nft_prev.is_ok() {
-                                        start_kernel_processes(&mut guard).await
-                                    } else {
-                                        Ok(())
-                                    };
-                                    match (nft_prev, start_prev) {
-                                        (Ok(()), Ok(())) => {
-                                            guard.reported_version =
-                                                prev_meta.installed_version.clone();
-                                            guard.reported_config_hash =
-                                                prev_meta.config_hash.clone();
-                                            let _ = commit_started(&mut guard);
-                                            guard.error = format!(
-                                                "内核 {ktype} 新版在 agent 重启后启动失败，已自动回滚到上一版 {}（{}）: {err}",
-                                                prev_meta.installed_version,
-                                                if guard.running {
-                                                    "旧版已恢复运行"
-                                                } else {
-                                                    "旧版未启用，保持停止"
-                                                }
-                                            );
-                                            warn!(kernel = %ktype, "rolled back to previous kernel trio after pending-start failure");
-                                        }
-                                        (Err(e), _) | (_, Err(e)) => {
-                                            guard.running = false;
-                                            guard.pid = 0;
-                                            guard.error = format!(
-                                                "内核 {ktype} 新版启动失败且自动回滚后仍无法启动，内核已停止: {err}；回滚启动错误: {e}"
-                                            );
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    guard.error = format!(
-                                        "内核 {ktype} 新版启动失败且自动回滚失败，内核已停止: {err}；回滚错误: {e}"
-                                    );
-                                }
-                            }
-                        }
+                    if let Some(msg) =
+                        self.rollback_pending_start(&mut guard, &ktype, &err).await
+                    {
+                        guard.error = msg;
                     }
                 } else {
                     let _ = commit_started(&mut guard);
@@ -2368,6 +2313,30 @@ impl KernelManager {
             // still surfaces: old guard/hop rules may enforce
             // for a stopped kernel.
             if let Err(e) = swap_result {
+                // Partial swap must not strand a mixed trio: restore
+                // the previous files/meta (staying stopped — this
+                // apply's intent was disable/revoke).
+                if let Some(manifest) = &prev_manifest {
+                    match self
+                        .rollback_to_prev(&mut guard, ktype, kdir, manifest, false)
+                        .await
+                    {
+                        Ok(_) => {
+                            let msg = format!(
+                                "内核 {ktype} 停用切换失败，已恢复上一版文件并保持停止: {e}"
+                            );
+                            guard.error = msg.clone();
+                            bail!("{msg}");
+                        }
+                        Err(rollback_err) => {
+                            let msg = format!(
+                                "内核 {ktype} 停用切换失败且恢复上一版失败，内核已停止: {e}；恢复错误: {rollback_err}"
+                            );
+                            guard.error = msg.clone();
+                            bail!("{msg}");
+                        }
+                    }
+                }
                 guard.error = e.to_string();
                 return Err(e);
             }
@@ -2424,57 +2393,11 @@ impl KernelManager {
                     guard.error = msg.clone();
                     bail!("{msg}");
                 };
-                // Roll back once: trio files + meta, nft for the
-                // previous ports, previous process restarted.
-                let rollback = async {
-                    let prev_meta = restore_prev(kdir, &manifest)?;
-                    let prev_enabled = manifest.meta_present
-                        && prev_meta.enabled
-                        && kernel_has_work(
-                            ktype,
-                            prev_meta.processes.is_empty(),
-                            prev_meta.args.is_empty(),
-                        );
-                    guard.version = prev_meta.installed_version.clone();
-                    guard.config_hash = prev_meta.config_hash.clone();
-                    guard.enabled = prev_enabled;
-                    guard.args = prev_meta.args.clone();
-                    guard.processes = prev_meta.processes.clone();
-                    guard.bin_path = kdir.join(if prev_meta.bin_name.is_empty() {
-                        default_bin_name(ktype).to_string()
-                    } else {
-                        prev_meta.bin_name.clone()
-                    });
-                    guard.stats_port = prev_meta.stats_port;
-                    guard.stats_users = prev_meta.stats_users.clone();
-                    guard.stats_error.clear();
-                    guard.consecutive_failures = 0;
-                    guard.next_restart_at = None;
-                    self.update_kernel_nft(
-                        ktype,
-                        prev_enabled,
-                        if prev_enabled {
-                            prev_meta.ports.clone()
-                        } else {
-                            Vec::new()
-                        },
-                        if prev_enabled { prev_meta.stats_port } else { 0 },
-                    )
-                    .await?;
-                    if prev_enabled {
-                        start_kernel_processes(&mut guard).await?;
-                        settle_children(&mut guard, ROLLBACK_SETTLE).await?;
-                    } else {
-                        guard.running = false;
-                        guard.pid = 0;
-                    }
-                    Ok::<PersistedKernelMeta, anyhow::Error>(prev_meta)
-                }
-                .await;
+                let rollback = self
+                    .rollback_to_prev(&mut guard, ktype, kdir, &manifest, true)
+                    .await;
                 match rollback {
                     Ok(prev_meta) => {
-                        guard.reported_version = prev_meta.installed_version.clone();
-                        guard.reported_config_hash = prev_meta.config_hash.clone();
                         let prev_label = if manifest.meta_present {
                             format!(
                                 "上一版 {}",
@@ -2508,6 +2431,129 @@ impl KernelManager {
                         bail!("{msg}");
                     }
                 }
+            }
+        }
+    }
+
+    /// Roll back to the `.flyx-prev` trio once: restore files+meta,
+    /// re-sync nft for the previous ports, and (when the previous
+    /// state was enabled and `restart_prev`) restart the previous
+    /// process with a settle window. Reported version/hash only
+    /// advance to the previous state after it actually starts (or
+    /// is confirmed stopped). `restart_prev=false` is the disabled
+    /// apply path: files are restored but nothing restarts —
+    /// revocation intent wins over the previous enabled state.
+    async fn rollback_to_prev(
+        &self,
+        guard: &mut SupervisedKernel,
+        ktype: &str,
+        kdir: &Path,
+        manifest: &PrevManifest,
+        restart_prev: bool,
+    ) -> Result<PersistedKernelMeta> {
+        let mut prev_meta = restore_prev(kdir, manifest)?;
+        let prev_enabled = restart_prev
+            && manifest.meta_present
+            && prev_meta.enabled
+            && kernel_has_work(
+                ktype,
+                prev_meta.processes.is_empty(),
+                prev_meta.args.is_empty(),
+            );
+        if !restart_prev && manifest.meta_present {
+            prev_meta.enabled = false;
+            prev_meta.pending_start = false;
+            let _ = crate::config::write_file_atomic(
+                &kdir.join("meta.json"),
+                &serde_json::to_vec_pretty(&prev_meta).unwrap_or_default(),
+            );
+        }
+        guard.version = prev_meta.installed_version.clone();
+        guard.config_hash = prev_meta.config_hash.clone();
+        guard.enabled = prev_enabled;
+        guard.args = prev_meta.args.clone();
+        guard.processes = prev_meta.processes.clone();
+        guard.bin_path = kdir.join(if prev_meta.bin_name.is_empty() {
+            default_bin_name(ktype).to_string()
+        } else {
+            prev_meta.bin_name.clone()
+        });
+        guard.stats_port = prev_meta.stats_port;
+        guard.stats_users = prev_meta.stats_users.clone();
+        guard.stats_error.clear();
+        guard.consecutive_failures = 0;
+        guard.next_restart_at = None;
+        if guard.binary_version_for_sha != prev_meta.installed_sha256 {
+            guard.binary_version.clear();
+            guard.binary_version_for_sha.clear();
+        }
+        self.update_kernel_nft(
+            ktype,
+            prev_enabled,
+            if prev_enabled {
+                prev_meta.ports.clone()
+            } else {
+                Vec::new()
+            },
+            if prev_enabled {
+                prev_meta.stats_port
+            } else {
+                0
+            },
+        )
+        .await?;
+        if prev_enabled {
+            start_kernel_processes(guard).await?;
+            settle_children(guard, ROLLBACK_SETTLE).await?;
+        } else {
+            guard.running = false;
+            guard.pid = 0;
+        }
+        guard.reported_version = prev_meta.installed_version.clone();
+        guard.reported_config_hash = prev_meta.config_hash.clone();
+        let _ = commit_started(guard);
+        Ok(prev_meta)
+    }
+
+    /// Pending-start rollback shared by restore/control/supervise:
+    /// when the persisted meta still carries the pending marker
+    /// (swapped-in version never survived a start) and a prev trio
+    /// exists, roll back once instead of crash-looping the
+    /// unproven version. Returns the operator-facing error text
+    /// when a rollback was attempted, None when not applicable.
+    async fn rollback_pending_start(
+        &self,
+        guard: &mut SupervisedKernel,
+        ktype: &str,
+        err: &anyhow::Error,
+    ) -> Option<String> {
+        let kdir = guard.dir.clone();
+        if !read_meta(&kdir).is_some_and(|m| m.pending_start) {
+            return None;
+        }
+        let manifest = read_prev_manifest(&kdir)?;
+        guard.running = false;
+        guard.pid = 0;
+        stop_children(&mut guard.children).await;
+        match self
+            .rollback_to_prev(guard, ktype, &kdir, &manifest, true)
+            .await
+        {
+            Ok(prev_meta) => Some(format!(
+                "内核 {ktype} 新版启动失败，已自动回滚到上一版 {}（{}）: {err}",
+                prev_meta.installed_version,
+                if guard.running {
+                    "旧版已恢复运行"
+                } else {
+                    "旧版未启用，保持停止"
+                }
+            )),
+            Err(rollback_err) => {
+                guard.running = false;
+                guard.pid = 0;
+                Some(format!(
+                    "内核 {ktype} 新版启动失败且自动回滚失败，内核已停止: {err}；回滚错误: {rollback_err}"
+                ))
             }
         }
     }
@@ -2749,10 +2795,26 @@ impl KernelManager {
                     guard.error = err.to_string();
                     return Err(err);
                 }
-                if let Err(err) = start_kernel_processes(&mut guard).await {
+                // A pending (never-started) swap must survive the
+                // settle window before commit, and a start failure
+                // rolls back once instead of crash-looping.
+                let start_result = async {
+                    start_kernel_processes(&mut guard).await?;
+                    if read_meta(&dir).is_some_and(|m| m.pending_start) {
+                        settle_children(&mut guard, APPLY_SETTLE).await?;
+                    }
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await;
+                if let Err(err) = start_result {
                     guard.running = false;
                     guard.pid = 0;
                     guard.error = err.to_string();
+                    if let Some(msg) =
+                        self.rollback_pending_start(&mut guard, &ktype, &err).await
+                    {
+                        guard.error = msg;
+                    }
                 } else if let Some(w) = commit_started(&mut guard) {
                     guard.error = w;
                 }
@@ -2773,10 +2835,26 @@ impl KernelManager {
                     guard.error = err.to_string();
                     return Err(err);
                 }
-                if let Err(err) = start_kernel_processes(&mut guard).await {
+                // A pending (never-started) swap must survive the
+                // settle window before commit, and a start failure
+                // rolls back once instead of crash-looping.
+                let start_result = async {
+                    start_kernel_processes(&mut guard).await?;
+                    if read_meta(&dir).is_some_and(|m| m.pending_start) {
+                        settle_children(&mut guard, APPLY_SETTLE).await?;
+                    }
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await;
+                if let Err(err) = start_result {
                     guard.running = false;
                     guard.pid = 0;
                     guard.error = err.to_string();
+                    if let Some(msg) =
+                        self.rollback_pending_start(&mut guard, &ktype, &err).await
+                    {
+                        guard.error = msg;
+                    }
                 } else if let Some(w) = commit_started(&mut guard) {
                     guard.error = w;
                 }
@@ -3181,10 +3259,32 @@ impl KernelManager {
                 consecutive_failures = guard.consecutive_failures,
                 "kernel exited, restarting"
             );
-            if let Err(err) = start_kernel_processes(&mut guard).await {
+            let start_result = async {
+                start_kernel_processes(&mut guard).await?;
+                if read_meta(&dir).is_some_and(|m| m.pending_start) {
+                    settle_children(&mut guard, APPLY_SETTLE).await?;
+                }
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
+            if let Err(err) = start_result {
                 guard.running = false;
                 guard.pid = 0;
                 guard.error = err.to_string();
+                // Pending swap that cannot start (e.g. nft failed
+                // at restore, then start fails here) rolls back
+                // once; a successful rollback needs no restart
+                // backoff for the restored previous version.
+                if let Some(msg) =
+                    self.rollback_pending_start(&mut guard, &ktype, &err).await
+                {
+                    guard.error = msg;
+                    if guard.running {
+                        guard.consecutive_failures = 0;
+                        guard.next_restart_at = None;
+                        continue;
+                    }
+                }
                 guard.next_restart_at = Some(Instant::now() + Duration::from_secs(backoff_secs));
             } else {
                 guard.error.clear();
@@ -4735,7 +4835,13 @@ fn rewrite_snell_probe(content: &str, port: u16) -> Result<String> {
     let mut seen_listen = false;
     for line in content.lines() {
         let trimmed = line.trim();
-        if !seen_listen && trimmed.starts_with("listen") {
+        if seen_listen && trimmed.starts_with("listen") {
+            let key = trimmed.split('=').next().unwrap_or("").trim();
+            if key == "listen" {
+                bail!("Snell 配置 listen 行重复，拒绝切换");
+            }
+            out.push(line.to_string());
+        } else if !seen_listen && trimmed.starts_with("listen") {
             let Some((key, value)) = trimmed.split_once('=') else {
                 bail!("Snell 配置 listen 行格式非法: {trimmed}");
             };
@@ -4793,8 +4899,31 @@ fn rewrite_mieru_probe(content: &str, port: u16) -> Result<String> {
         if protocol != "TCP" && protocol != "UDP" {
             bail!("Mieru 配置 portBindings protocol 非法: {protocol}");
         }
+        // The probe rewrites the binding, so validate the original
+        // port/portRange here — otherwise an invalid range would
+        // pass the probe and only fail the real start.
+        if let Some(range) = binding.get("portRange").and_then(|v| v.as_str()) {
+            let mut parts = range.splitn(2, '-');
+            let from = parts.next().unwrap_or("").trim().parse::<u32>().ok();
+            let to = parts.next().map(|v| v.trim().parse::<u32>().ok());
+            match (from, to) {
+                (Some(from), Some(Some(to)))
+                    if (1..=65535).contains(&from) && from <= to && to <= 65535 => {}
+                _ => bail!("Mieru 配置 portRange 非法: {range}"),
+            }
+        } else if let Some(orig) = binding.get("port").and_then(|v| v.as_u64()) {
+            if !(1..=65535).contains(&orig) {
+                bail!("Mieru 配置 portBindings port 非法: {orig}");
+            }
+        } else {
+            bail!("Mieru 配置 portBindings 缺少 port/portRange，拒绝切换");
+        }
+        let probe_port = u32::from(port) + i as u32;
+        if probe_port > 65535 {
+            bail!("Mieru 探活端口溢出，拒绝切换");
+        }
         *binding = serde_json::json!({
-            "port": port.saturating_add(i as u16),
+            "port": probe_port,
             "protocol": protocol,
         });
     }
@@ -4933,8 +5062,19 @@ async fn finish_check(mut spawned: SpawnedCheck) -> String {
         let _ = spawned.child.start_kill();
         let _ = timeout(Duration::from_secs(2), spawned.child.wait()).await;
     }
-    let out = spawned.out_task.await.unwrap_or_default();
-    let err = spawned.err_task.await.unwrap_or_default();
+    // Bounded drain: a grandchild that escaped the process group
+    // and holds the pipe must not hang the apply lock forever.
+    let drain = async |mut task: tokio::task::JoinHandle<Vec<u8>>| -> Vec<u8> {
+        match timeout(Duration::from_secs(2), &mut task).await {
+            Ok(Ok(bytes)) => bytes,
+            _ => {
+                task.abort();
+                Vec::new()
+            }
+        }
+    };
+    let out = drain(spawned.out_task).await;
+    let err = drain(spawned.err_task).await;
     let mut text = String::from_utf8_lossy(&err).into_owned();
     if !out.is_empty() {
         if !text.is_empty() {
@@ -5446,7 +5586,15 @@ fn merge_exit_error(existing: &str, status: &str, tail: &str) -> String {
 /// smuggle terminal escapes or fake structure into the panel.
 fn clean_log_line(line: &str) -> String {
     line.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+            {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -5627,7 +5775,9 @@ async fn probe_binary_version(
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        // Version banners go to stdout; an unread stderr pipe
+        // could block a chatty binary until the timeout.
+        .stderr(Stdio::null())
         .kill_on_drop(true);
     crate::privs::clean_env_tokio(&mut cmd);
     kernel_privs::configure_child(&mut cmd, kernel_ids);
@@ -6460,6 +6610,29 @@ fn validate_apply_request(req: &KernelApplyRequest) -> Result<()> {
             bail!("配置文件名不允许覆盖可执行文件或元数据: {}", f.name);
         }
     }
+    // Duplicate names would make the staged swap rename the same
+    // staged file twice (second rename fails mid-swap); scratch
+    // directory names must never be file/extra/geo targets.
+    let scratch = [STAGING_DIR_NAME, PREV_DIR_NAME, PREV_NEW_DIR_NAME, PREV_OLD_DIR_NAME];
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for name in req
+        .files
+        .iter()
+        .map(|f| f.name.clone())
+        .chain(req.extras.iter().map(|e| e.name.clone()))
+        .chain(req.geo_data.iter().map(|g| g.name.clone()))
+    {
+        let first = name.split('/').next().unwrap_or("");
+        if scratch.contains(&first) || scratch.contains(&name.as_str()) {
+            bail!("文件名不允许使用内核 staging/快照目录名: {name}");
+        }
+        if !seen.insert(name.clone()) {
+            bail!("apply 文件名重复: {name}");
+        }
+    }
+    if scratch.contains(&main_bin) {
+        bail!("主二进制名不允许使用内核 staging/快照目录名: {main_bin}");
+    }
     let extra_names: Vec<String> = req.extras.iter().map(|e| e.name.clone()).collect();
     validate_process_specs(&ktype, &req.processes, &extra_names)?;
     Ok(())
@@ -7017,6 +7190,17 @@ mod tests {
         assert_eq!(v["portBindings"][0]["protocol"], "UDP");
         assert_eq!(v["listenIPAddress"], "127.0.0.1");
         assert_eq!(v["mtu"], 1400);
+        assert!(rewrite_snell_probe("listen = 0.0.0.0:8443\nlisten = 0.0.0.0:8444\n", 1).is_err());
+        assert!(rewrite_mieru_probe(
+            r#"{"portBindings":[{"portRange":"9000-8000","protocol":"TCP"}]}"#,
+            19003
+        )
+        .is_err());
+        assert!(rewrite_mieru_probe(
+            r#"{"portBindings":[{"port":99999,"protocol":"TCP"}]}"#,
+            19003
+        )
+        .is_err());
         assert!(rewrite_mieru_probe("not json", 1).is_err());
         assert!(rewrite_mieru_probe(r#"{"users":[]}"#, 1).is_err());
 

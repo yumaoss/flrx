@@ -14923,7 +14923,7 @@ pub fn build_kernel_apply_request(
     // its exact version; a version change with no spec is an explicit
     // error, never a silent reuse of the binary already on the node.
     // A disabled kernel only needs the stop path, so it is exempt.
-    let download = if enabled != 0 {
+    let mut download = if enabled != 0 {
         Some(
             kernel_download_spec(&kernel_type, &version, &sha_overrides)
                 .map_err(|e| anyhow!(e))?,
@@ -14931,7 +14931,7 @@ pub fn build_kernel_apply_request(
     } else {
         None
     };
-    let geo_data = if enabled != 0 {
+    let mut geo_data = if enabled != 0 {
         geo_data_specs(&geodata_config).map_err(|e| anyhow!(e))?
     } else {
         vec![]
@@ -14955,6 +14955,17 @@ pub fn build_kernel_apply_request(
     let inbounds = load_kernel_inbounds(conn, kernel_id);
 
     let active_inbounds: Vec<&InboundRow> = inbounds.iter().filter(|i| i.enabled).collect();
+    // A kernel that will not run (disabled, or snell/mieru with no
+    // active inbounds) must not download/swap a new binary or
+    // geodata through the unchecked disabled-apply path: the
+    // binary installs on the first sync that actually starts it,
+    // behind the check gate.
+    let will_run = enabled != 0
+        && (!active_inbounds.is_empty() || matches!(kernel_type.as_str(), "xray" | "singbox"));
+    if !will_run {
+        download = None;
+        geo_data = vec![];
+    }
     for ib in &active_inbounds {
         validate_inbound_combo(&kernel_type, ib)?;
     }
@@ -15116,8 +15127,7 @@ pub fn build_kernel_apply_request(
         processes,
         extras: vec![],
         hash,
-        enabled: enabled != 0
-            && (!active_inbounds.is_empty() || matches!(kernel_type.as_str(), "xray" | "singbox")),
+        enabled: will_run,
         ports,
         stats_port,
         stats_users,
@@ -18314,6 +18324,12 @@ fn revert_desired_version_on_sync_failure(
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )
         .ok()?;
+    // Only the sync that carried this exact desired version may
+    // revert it: a stale failure must not revert a newer desired
+    // version another install has since recorded.
+    if normalize_kernel_version(&version) != req_norm {
+        return None;
+    }
     let installed_norm = normalize_kernel_version(&installed);
     // A success already recorded this version as installed:
     // never revert under it.
@@ -18367,33 +18383,6 @@ fn kernel_sync_error_reverting(
 }
 
 pub async fn sync_node_kernel(state: &AppState, kernel_id: i64) -> Result<()> {
-    // Version-compat gate before anything is rendered/dispatched:
-    // known-bad ranges never reach a node; over-maximum/prerelease
-    // desired versions need a recorded explicit confirmation for
-    // exactly that version (import/restore rows have none;
-    // pre-gate stock rows were grandfather-confirmed at migration
-    // and keep syncing). The desired version is NOT reverted here —
-    // it stays visible so the admin can confirm it in the kernel
-    // page; the running kernel is untouched.
-    {
-        let conn = state.db.get()?;
-        let row: Option<(String, String, i32, String)> = conn
-            .query_row(
-                "SELECT kernel_type, version, enabled, COALESCE(version_risk_confirmed_for, '') FROM node_kernel WHERE id = ?1",
-                params![kernel_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()?;
-        if let Some((kernel_type, version, enabled, confirmed_for)) = row {
-            if enabled != 0 {
-                if let Some(reason) =
-                    compat::sync_gate_reason(&kernel_type, &version, &confirmed_for)
-                {
-                    return Err(kernel_sync_error(&conn, kernel_id, anyhow!(reason)));
-                }
-            }
-        }
-    }
     let (node_id, req) = {
         let conn = state.db.get()?;
         // Credential heal is part of the sync: a read/write
@@ -18451,6 +18440,35 @@ pub async fn sync_node_kernel(state: &AppState, kernel_id: i64) -> Result<()> {
             }
         }
     };
+    // Version-compat gate on the exact request about to be
+    // dispatched (checked after render so a concurrent version
+    // change cannot slip a different, unconfirmed version past a
+    // gate that read the row earlier): known-bad ranges never
+    // reach a node; over-maximum/prerelease desired versions need
+    // a recorded explicit confirmation for exactly that version
+    // (import/restore rows have none; pre-gate stock rows were
+    // grandfather-confirmed at migration and keep syncing). The
+    // desired version is NOT reverted here — it stays visible so
+    // the admin can confirm it in the kernel page; the running
+    // kernel is untouched. A purely disabling dispatch (no
+    // download, nothing starts) is never gated: revocation must
+    // always go through.
+    if req.enabled || req.download.is_some() {
+        let conn = state.db.get()?;
+        let confirmed_for: String = conn
+            .query_row(
+                "SELECT COALESCE(version_risk_confirmed_for, '') FROM node_kernel WHERE id = ?1",
+                params![kernel_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+        if let Some(reason) =
+            compat::sync_gate_reason(&req.r#type, &req.version, &confirmed_for)
+        {
+            return Err(kernel_sync_error(&conn, kernel_id, anyhow!(reason)));
+        }
+    }
     // download_via_panel nodes cannot reach the official download
     // hosts: cache every kernel archive / geodata file on the panel
     // first and hand the agent per-file panel tokens. Any cache
@@ -18503,11 +18521,11 @@ pub async fn sync_node_kernel(state: &AppState, kernel_id: i64) -> Result<()> {
             } else {
                 "error"
             };
-            let saved_err = if status == "error" {
-                sanitize_kernel_last_error(&err_str)
-            } else {
-                String::new()
-            };
+            // Keep agent warnings on success too (snapshot
+            // degraded / pending-marker rewrite failed): clearing
+            // them here would hide exactly the honest-degrade
+            // notes the staged apply reports.
+            let saved_err = sanitize_kernel_last_error(&err_str);
             // An enabled kernel the agent reports not running
             // is a failed sync, however the command itself was
             // acked: callers (save/delete/toggle/rotate) must
@@ -18577,12 +18595,16 @@ pub async fn sync_node_kernel(state: &AppState, kernel_id: i64) -> Result<()> {
             &req.version.clone(),
             "",
         )),
-        Err(e) => Err(kernel_sync_error_reverting(
+        // Transport failure (offline / timeout / interrupted):
+        // the apply outcome is unknown — it may still land and
+        // succeed on the node. Reverting the desired version here
+        // would make the next inbound save downgrade a kernel
+        // that actually upgraded, so only record the error; a
+        // definitive agent rejection (above) still reverts.
+        Err(e) => Err(kernel_sync_error(
             &conn,
             kernel_id,
-            e,
-            &req.version.clone(),
-            "",
+            anyhow!("{e}（下发结果未知，未回退期望版本，请以节点实报版本为准）"),
         )),
     }
 }
@@ -24121,6 +24143,13 @@ mod tests {
             .unwrap();
         assert!(revert_desired_version_on_sync_failure(&conn, 1, "4.0", "3.0").is_none());
         assert_eq!(version(&conn), "4.0");
+
+        // A stale failure must not revert a newer desired version
+        // recorded after the failed sync started.
+        conn.execute("UPDATE node_kernel SET version = '6.0', installed_version = '5.0'", [])
+            .unwrap();
+        assert!(revert_desired_version_on_sync_failure(&conn, 1, "5.5", "").is_none());
+        assert_eq!(version(&conn), "6.0");
 
         // First install (nothing installed yet) keeps the desired
         // version: there is no previous version to revert to and

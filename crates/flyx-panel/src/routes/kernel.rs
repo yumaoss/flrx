@@ -130,11 +130,19 @@ pub async fn kernel_list(State(state): State<AppState>, Json(req): Json<Value>) 
                 // maximum / prerelease): display-only, never a
                 // teardown. Drift = measured binary version differs
                 // from the recorded installed version.
-                let risk_version = if inst_ver.trim().is_empty() { &ver } else { &inst_ver };
-                let version_risk = compat::version_risk_note(&ktype, risk_version)
-                    .unwrap_or_default();
                 let needs_confirm = compat::sync_gate_reason(&ktype, &ver, &confirmed_for)
                     .is_some();
+                // The prompt must name the version that needs the
+                // decision: an unconfirmed desired version (import
+                // shape, installed still in-range) is the blocker,
+                // otherwise the installed stock version is.
+                let risk_version = if needs_confirm || inst_ver.trim().is_empty() {
+                    &ver
+                } else {
+                    &inst_ver
+                };
+                let version_risk = compat::version_risk_note(&ktype, risk_version)
+                    .unwrap_or_default();
                 let drift = compat::version_drift(&inst_ver, &binary_version);
                 let warnings: Value =
                     serde_json::from_str(&deprecation_warnings).unwrap_or_else(|_| json!([]));
@@ -206,11 +214,19 @@ fn valid_kernel_version(version: &str) -> bool {
 /// later installs verify against the stored pin, so a re-published or
 /// tampered asset is rejected. An existing pin that disagrees with the
 /// fetched digest is a hard error, never silently overwritten.
+/// Resolve a version against the official release. Returns the
+/// concrete version, the upstream prerelease flag, and the release
+/// digests still to pin — pinning is deliberately deferred to
+/// `pin_kernel_hashes`, which the install path calls only AFTER
+/// the version-compat gate passes. Pinning first would let a
+/// NEEDS_CONFIRM answer be bypassed by resubmitting the resolved
+/// concrete version: the covered-pin fast path below cannot see
+/// the upstream prerelease flag of a tag without a semver suffix.
 async fn resolve_and_pin_kernel(
     state: &AppState,
     kernel_type: &str,
     version: &str,
-) -> Result<(String, bool), String> {
+) -> Result<(String, bool, Option<serde_json::Map<String, Value>>), String> {
     let (repo, assets): (&str, Vec<(&str, String)>) = match kernel_type {
         "xray" => (
             "XTLS/Xray-core",
@@ -237,9 +253,9 @@ async fn resolve_and_pin_kernel(
         // pinned default so the agent receives a concrete version
         // (it rejects unresolved "latest" at install time).
         "snell" if version.trim().is_empty() || version.trim() == "latest" => {
-            return Ok(("5.0.1".to_string(), false));
+            return Ok(("5.0.1".to_string(), false, None));
         }
-        _ => return Ok((version.to_string(), false)),
+        _ => return Ok((version.to_string(), false, None)),
     };
     let want_latest = version.trim().is_empty() || version.trim() == "latest";
     if !want_latest {
@@ -260,7 +276,7 @@ async fn resolve_and_pin_kernel(
                         .is_some_and(|h| h.len() == 64)
                 });
                 if covered {
-                    return Ok((ver.to_string(), false));
+                    return Ok((ver.to_string(), false, None));
                 }
             }
         }
@@ -396,7 +412,44 @@ async fn resolve_and_pin_kernel(
             }
         }
     }
-    root[kernel_type][&resolved] = Value::Object(hashes);
+    let _ = root;
+    Ok((resolved, upstream_prerelease, Some(hashes)))
+}
+
+/// Persist release digests resolved by `resolve_and_pin_kernel`
+/// into the overrides config. Called only after the compat gate
+/// passed (see there); re-checks pin conflicts at write time so a
+/// concurrent pin of different digests is never overwritten.
+fn pin_kernel_hashes(
+    state: &AppState,
+    kernel_type: &str,
+    resolved: &str,
+    hashes: serde_json::Map<String, Value>,
+) -> Result<(), String> {
+    let conn = state.db.get().map_err(|_| "数据库错误".to_string())?;
+    let existing = crate::db::get_config_value(&conn, crate::kernel::KERNEL_SHA256_OVERRIDES_KEY)
+        .unwrap_or_default();
+    let mut root: Value = if existing.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(&existing)
+            .map_err(|e| format!("现有 kernel_sha256_overrides 不是合法 JSON: {e}"))?
+    };
+    for (arch, hash) in &hashes {
+        if let Some(prev) = root
+            .get(kernel_type)
+            .and_then(|k| k.get(resolved))
+            .and_then(|v| v.get(arch))
+            .and_then(|h| h.as_str())
+        {
+            if !prev.eq_ignore_ascii_case(hash.as_str().unwrap_or_default()) {
+                return Err(format!(
+                    "{kernel_type} {resolved} {arch} 已 pin 的 sha256 与官方 Release digest 不一致，拒绝覆盖（资产可能已被替换）"
+                ));
+            }
+        }
+    }
+    root[kernel_type][resolved] = Value::Object(hashes);
     crate::db::set_config_value(
         &conn,
         crate::kernel::KERNEL_SHA256_OVERRIDES_KEY,
@@ -404,7 +457,7 @@ async fn resolve_and_pin_kernel(
     )
     .map_err(|e| e.to_string())?;
     tracing::info!(kernel = kernel_type, version = %resolved, "pinned kernel release sha256 digests");
-    Ok((resolved, upstream_prerelease))
+    Ok(())
 }
 
 pub async fn kernel_install(
@@ -453,7 +506,7 @@ pub async fn kernel_install(
     // "latest" (or an unpinned concrete version) is resolved against the
     // official release and pinned; the admin never hand-fills hashes.
     let requested_latest = version == "latest";
-    let (version, upstream_prerelease) =
+    let (version, upstream_prerelease, pending_pin) =
         match resolve_and_pin_kernel(&state, &kernel_type, &version).await {
             Ok(v) => v,
             Err(e) => return err_msg(e),
@@ -481,6 +534,13 @@ pub async fn kernel_install(
             ));
         }
         _ => {}
+    }
+    // Gate passed: only now pin the resolved digests (see
+    // resolve_and_pin_kernel for the bypass this ordering closes).
+    if let Some(hashes) = pending_pin {
+        if let Err(e) = pin_kernel_hashes(&state, &kernel_type, &version, hashes) {
+            return err_msg(e);
+        }
     }
     let confirmed_for = if confirm_risk {
         version.clone()
@@ -586,24 +646,44 @@ pub async fn kernel_control(
     if !kernel_control_action_valid(&action) {
         return err_msg("不支持的内核操作（start/stop/restart/remove）");
     }
-    let (node_id, ktype) = {
+    let (node_id, ktype, desired_version, installed_version, confirmed_for) = {
         let Ok(conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
-        let row: Option<(i64, String)> = conn
+        let row: Option<(i64, String, String, String, String)> = conn
             .query_row(
-                "SELECT node_id, kernel_type FROM node_kernel WHERE id = ?1",
+                "SELECT node_id, kernel_type, version, installed_version, COALESCE(version_risk_confirmed_for, '') FROM node_kernel WHERE id = ?1",
                 params![id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()
             .ok()
             .flatten();
-        let Some((nid, kt)) = row else {
+        let Some((nid, kt, ver, inst, confirmed)) = row else {
             return err_msg("内核记录不存在");
         };
-        (nid, kt)
+        (nid, kt, ver, inst, confirmed)
     };
+    // Starting/restarting must not bypass the version-compat
+    // gate: when the binary already on the node IS the desired
+    // version (e.g. swapped in by a disabled apply, or a restored
+    // row on a node that already runs it) and that version is
+    // known-bad or still unconfirmed, refuse before the agent
+    // stops anything. Stop/remove stay allowed (revocation), and
+    // starting a different, already-installed stock version is
+    // not torn down by a pending desired-version decision.
+    if matches!(action.as_str(), "start" | "restart") {
+        let norm = |v: &str| v.trim().trim_start_matches('v').to_string();
+        if !installed_version.trim().is_empty()
+            && norm(&installed_version) == norm(&desired_version)
+        {
+            if let Some(reason) =
+                compat::sync_gate_reason(&ktype, &desired_version, &confirmed_for)
+            {
+                return err_msg(reason);
+            }
+        }
+    }
     let now = Utc::now().timestamp_millis();
 
     if action == "remove" || action == "uninstall" {

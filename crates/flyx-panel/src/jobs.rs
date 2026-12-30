@@ -198,7 +198,15 @@ fn sanitize_deprecation_warnings(
 ) -> String {
     fn clean(raw: &str, cap: usize) -> String {
         raw.chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
+            .map(|c| {
+                if c.is_control()
+                    || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+                {
+                    ' '
+                } else {
+                    c
+                }
+            })
             .collect::<String>()
             .split_whitespace()
             .filter(|t| !t.contains("://"))

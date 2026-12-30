@@ -1096,12 +1096,17 @@ export function KernelPanel({
                           }
                           value={installForm.version}
                           variant="bordered"
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            // Editing the version invalidates any
+                            // confirmation given for the previous
+                            // one (incl. a resolved-latest prompt).
+                            setPendingConfirm(null);
+                            setConfirmRisk(false);
                             setInstallForm((p) => ({
                               ...p,
                               version: e.target.value,
-                            }))
-                          }
+                            }));
+                          }}
                         />
                       )}
                     </>
