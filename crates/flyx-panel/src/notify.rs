@@ -119,6 +119,7 @@ fn webhook_title(event_key: &str, text: &str) -> String {
         "tunnel_failover" => "入口故障切换 / 恢复",
         "route_change" => "回程线路变化",
         "kernel_error" => "内核运行出错",
+        "firewall_error" => "宿主机防火墙异常",
         "kernel_deprecation" => "内核弃用警告",
         "node_expiry" => "服务器即将到期",
         "user_quota" => "订阅流量 / 到期",

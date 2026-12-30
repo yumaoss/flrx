@@ -802,6 +802,18 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                         });
                     }
                     {
+                        // Firewall reconcile: retry failed
+                        // background syncs (5min pace) and
+                        // re-check confirmed firewalls at least
+                        // every 30min so stale managed/iperf
+                        // openings are reclaimed without waiting
+                        // for an unrelated change.
+                        let st = state.clone();
+                        tokio::spawn(async move {
+                            crate::routes::firewall::reconcile_confirmed_firewalls(&st).await;
+                        });
+                    }
+                    {
                         // Latency test points (~60s cadence): feeds
                         // node_latency_history for the monitor page,
                         // status page and latency_bad notifications.

@@ -7,7 +7,8 @@ use axum::{extract::State, Extension, Json};
 use chrono::Utc;
 use flyx_common::crypto::sha256_hex;
 use flyx_common::firewall::{
-    config_allows_any_ssh_port, render_firewall_script, unresolved_source_warnings,
+    config_allows_any_ssh_port, firewall_risk_warnings, render_firewall_script,
+    unresolved_source_warnings,
     validate_firewall_config,
     FirewallApplyResult, FirewallConfig, FirewallHostProbe, FirewallManagedPort, FirewallPlan,
     DEFAULT_CONFIRM_TIMEOUT_SECS, MAX_CONFIRM_TIMEOUT_SECS, MIN_CONFIRM_TIMEOUT_SECS,
@@ -739,6 +740,32 @@ fn inbound_uses_acme_http(security_json: &str) -> bool {
     acme_dns.is_empty()
 }
 
+/// Listen-address narrowing for a managed port: specific bind IP
+/// scopes to that destination, `0.0.0.0` to IPv4 only, empty /
+/// `::` stays dual-stack all-interfaces (kernels on `::` commonly
+/// accept v4-mapped traffic; narrowing to v6 would break them).
+/// Mieru's settings listen override wins like render.
+fn managed_listen_addrs(protocol: &str, listen: &str, settings_json: &str) -> Vec<String> {
+    let mut effective = listen.trim().to_string();
+    if protocol.eq_ignore_ascii_case("mieru") || protocol.eq_ignore_ascii_case("mierus") {
+        let settings = serde_json::from_str::<Value>(settings_json).unwrap_or(Value::Null);
+        if let Ok(Some(raw)) = aliased_string_value(&settings, &["listen", "listenIPAddress"]) {
+            let clean = raw.trim().trim_start_matches('[').trim_end_matches(']');
+            if let Ok(ip) = clean.parse::<IpAddr>() {
+                if !ip.is_unspecified() {
+                    effective = raw;
+                }
+            }
+        }
+    }
+    let clean = effective.trim().trim_start_matches('[').trim_end_matches(']');
+    match clean.parse::<IpAddr>() {
+        Ok(ip) if ip.is_unspecified() && ip.is_ipv4() => vec!["0.0.0.0".to_string()],
+        Ok(ip) if !ip.is_unspecified() && !ip.is_loopback() => vec![ip.to_string()],
+        _ => Vec::new(),
+    }
+}
+
 /// Collect all FLYX-managed ports on a node (enabled inbounds on
 /// enabled kernels with non-loopback listen, hop ranges, Mieru port
 /// ranges, SNI port-mux, and ACME HTTP-01 port 80 when needed).
@@ -778,6 +805,7 @@ pub fn collect_managed_ports_for_node(
                 row?;
             let kind = inbound_protocol_transport_kind(&proto, &transport, &settings);
             let public_listen = inbound_listen_is_public(&proto, &listen, &settings);
+            let listen_addrs = managed_listen_addrs(&proto, &listen, &settings);
             if public_listen && mux_port == 0 && (1..=65535).contains(&port) {
                 if let Some(kind) = kind {
                 ports.push(FirewallManagedPort {
@@ -785,6 +813,8 @@ pub fn collect_managed_ports_for_node(
                     port: port.to_string(),
                     source: format!("入站:{name}"),
                     allow_sources: Vec::new(),
+                    listen_addrs: listen_addrs.clone(),
+                    ..Default::default()
                 });
                 }
             }
@@ -805,6 +835,8 @@ pub fn collect_managed_ports_for_node(
                         port: pr,
                         source: format!("Mieru范围:{name}"),
                         allow_sources: Vec::new(),
+                        listen_addrs: listen_addrs.clone(),
+                        ..Default::default()
                     });
                 }
             }
@@ -817,10 +849,16 @@ pub fn collect_managed_ports_for_node(
                         port: format!("{from}-{to}"),
                         source: format!("端口跳跃:{name}"),
                         allow_sources: Vec::new(),
+                        listen_addrs: listen_addrs.clone(),
+                        ..Default::default()
                     });
                 }
             }
-            if inbound_uses_acme_http(&security) {
+            // ACME HTTP-01 port 80 only when the inbound itself
+            // is publicly reachable: a loopback inbound (behind
+            // a local proxy) must not drag a permanent any-source
+            // 80 opening onto the host.
+            if public_listen && inbound_uses_acme_http(&security) {
                 needs_acme_http = true;
             }
         }
@@ -841,6 +879,8 @@ pub fn collect_managed_ports_for_node(
                 port: mp.to_string(),
                 source: "SNI 端口复用".to_string(),
                 allow_sources: Vec::new(),
+                listen_addrs: managed_listen_addrs("", &mux_listen, "{}"),
+                ..Default::default()
             });
         }
     }
@@ -849,8 +889,9 @@ pub fn collect_managed_ports_for_node(
         ports.push(FirewallManagedPort {
             protocol: "tcp".to_string(),
             port: "80".to_string(),
-            source: "ACME HTTP-01 证书校验".to_string(),
+            source: "ACME HTTP-01 证书校验（80 永久放行，续期需要；可改 DNS-01 免放行）".to_string(),
             allow_sources: Vec::new(),
+            ..Default::default()
         });
     }
 
@@ -928,6 +969,12 @@ pub fn collect_managed_ports_for_node(
                 port: port.to_string(),
                 source: format!("iperf带宽测试:任务{task_id}"),
                 allow_sources,
+                listen_addrs: Vec::new(),
+                // Temporary opening: expires with the task
+                // freshness window and is stripped from the
+                // agent's persisted plan, so it cannot survive
+                // a reboot or a dead panel.
+                expires_at_ms: Utc::now().timestamp_millis() + 180 * 1000,
             });
         }
     }
@@ -968,7 +1015,7 @@ fn build_plan_from_config(
     // Source-resolution warnings (incl. the partial-reference
     // case) computed once, at plan build, so preview / apply /
     // confirm / background sync all surface the identical set.
-    let source_warnings = combined_source_warnings(&resolved_cfg, cfg, &node_ips);
+    let mut source_warnings = combined_source_warnings(&resolved_cfg, cfg, &node_ips);
     let (managed_ports, has_active_forwards) = collect_managed_ports_for_node(conn, node_id)?;
     let plan = FirewallPlan {
         generation: format!("fw{}", Utc::now().timestamp_millis()),
@@ -979,7 +1026,18 @@ fn build_plan_from_config(
         confirm_timeout_secs: confirm_timeout_secs
             .clamp(MIN_CONFIRM_TIMEOUT_SECS, MAX_CONFIRM_TIMEOUT_SECS),
         allow_ssh_lockout,
+        ssh_ports: Vec::new(),
     };
+    // Risk warnings (accept policies, Docker standard, sensitive
+    // collisions, ACME permanent 80, local-forward targets) ride
+    // the same channel as source warnings on every path. SSH
+    // ports are unknown here; preview/agent add the SSH-specific
+    // ones with detected ports.
+    for w in firewall_risk_warnings(&plan, &[]) {
+        if !source_warnings.contains(&w) {
+            source_warnings.push(w);
+        }
+    }
     Ok((
         plan,
         managed_ports,
@@ -1113,8 +1171,12 @@ fn store_background_sync_last_error(
             &existing,
         );
         let _ = conn.execute(
-            "UPDATE node_firewall SET last_error = ?1 WHERE node_id = ?2",
-            params![stored.chars().take(512).collect::<String>(), node_id],
+            "UPDATE node_firewall SET last_error = ?1, updated_time = ?3 WHERE node_id = ?2",
+            params![
+                stored.chars().take(512).collect::<String>(),
+                node_id,
+                Utc::now().timestamp_millis()
+            ],
         );
     }
 }
@@ -1417,6 +1479,70 @@ pub fn spawn_sync_firewalls_referencing_node(state: AppState, changed_node_id: i
     });
 }
 
+
+/// Failure markers in `last_error` that mean the confirmed
+/// firewall is not syncing / not live (as opposed to standing
+/// risk warnings). Shared by periodic reconcile pacing and the
+/// firewall_error notification evaluator.
+pub fn firewall_last_error_is_failure(last_error: &str) -> bool {
+    [
+        "后台同步防火墙失败",
+        "已暂停免确认后台同步",
+        "启动恢复防火墙失败",
+        "持久化防火墙规则无效",
+        "无 nftables 权限",
+        "重新应用失败",
+        "自动回滚失败",
+        "可能无防火墙防护",
+        "表缺失/为空",
+    ]
+    .iter()
+    .any(|m| last_error.contains(m))
+}
+
+/// Periodic reconcile: re-sync confirmed firewalls that are
+/// failing (retry, paced to 5 minutes by `updated_time`) or have
+/// not synced in 30 minutes (reclaims stale managed/iperf
+/// openings and re-checks agent state even when no inbound /
+/// forward / IP change triggered a sync). Offline nodes are
+/// skipped inside the sync; pending interactive changes are
+/// never trampled.
+pub async fn reconcile_confirmed_firewalls(state: &AppState) {
+    let now = Utc::now().timestamp_millis();
+    let ids: Vec<i64> = {
+        let Ok(conn) = state.db.get() else { return };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT node_id, COALESCE(last_error, ''), updated_time FROM node_firewall
+             WHERE enabled = 1 AND confirmed = 1
+               AND COALESCE(pending_config_json, '') = ''
+             ORDER BY node_id ASC LIMIT 200",
+        ) else {
+            return;
+        };
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+        });
+        let mut ids = Vec::new();
+        if let Ok(rows) = rows {
+            for row in rows.flatten() {
+                let (node_id, last_error, updated_time) = row;
+                let failing_retry = firewall_last_error_is_failure(&last_error)
+                    && updated_time < now - 5 * 60 * 1000;
+                let stale = updated_time < now - 30 * 60 * 1000;
+                if failing_retry || stale {
+                    ids.push(node_id);
+                }
+            }
+        }
+        ids
+    };
+    for node_id in ids {
+        if let Err(err) = sync_node_firewall_if_confirmed(state, node_id).await {
+            warn!(node_id, %err, "periodic firewall reconcile failed");
+        }
+    }
+}
+
 pub async fn node_firewall_get(
     State(state): State<AppState>,
     Json(req): Json<Value>,
@@ -1618,7 +1744,7 @@ pub async fn node_firewall_preview(
         })
         .unwrap_or_default();
 
-    let (plan, managed_ports, has_active_forwards, _source_nodes, source_warnings) = {
+    let (mut plan, managed_ports, has_active_forwards, _source_nodes, source_warnings) = {
         let Ok(conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
@@ -1637,6 +1763,7 @@ pub async fn node_firewall_preview(
             Err(e) => return err_code(-2, format!("构建防火墙计划失败: {e}")),
         }
     };
+    plan.ssh_ports = ssh_ports.clone();
     let script = match render_firewall_script(&plan) {
         Ok(s) => s,
         Err(e) => return err_msg(e.to_string()),
@@ -1645,6 +1772,11 @@ pub async fn node_firewall_preview(
     // Same combined set apply/confirm/background sync surface,
     // including the partial-reference case.
     let mut warnings = source_warnings;
+    for w in firewall_risk_warnings(&plan, &ssh_ports) {
+        if !warnings.contains(&w) {
+            warnings.push(w);
+        }
+    }
     if cfg.input_policy == "drop" && !ssh_ports.is_empty() && !ssh_covered {
         warnings.push(format!(
             "入站 drop 策略未放行 SSH 端口 {ssh_ports:?}，应用后可能锁定 SSH"
@@ -2450,8 +2582,27 @@ mod tests {
         )
         .unwrap();
 
+        // Loopback ACME inbound must not drag in permanent 80;
+        // v4-only listen narrows to IPv4.
+        conn.execute(
+            "INSERT INTO node_inbound (kernel_id, node_id, name, protocol, listen, port, mux_port, transport, security, settings, extra, enabled, created_time, updated_time)
+             VALUES (1, 2, 'LocalAcme', 'anytls', '127.0.0.1', 14443, 0, '{}', '{\"certMode\":\"acme\"}', '{}', '{}', 1, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO node_inbound (kernel_id, node_id, name, protocol, listen, port, mux_port, transport, security, settings, extra, enabled, created_time, updated_time)
+             VALUES (1, 2, 'V4Only', 'anytls', '0.0.0.0', 15443, 0, '{}', '{}', '{}', '{}', 1, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
         let (managed, _) = collect_managed_ports_for_node(&conn, 2).unwrap();
         let ports: Vec<&str> = managed.iter().map(|p| p.port.as_str()).collect();
+        assert!(!ports.contains(&"80"), "loopback ACME must not open 80: {ports:?}");
+        assert!(
+            managed.iter().any(|p| p.port == "15443" && p.listen_addrs == vec!["0.0.0.0".to_string()]),
+            "v4 listen narrowing: {managed:?}"
+        );
         assert!(ports.contains(&"8443"), "{ports:?}");
         assert!(ports.contains(&"20000-25000"), "{ports:?}");
         assert!(!ports.contains(&"9443"), "disabled kernel: {ports:?}");
@@ -2465,6 +2616,14 @@ mod tests {
                 .any(|p| p.protocol == "tcp" && p.port == "13000-14000"),
             "mierus portRange must be auto-allowed: {managed:?}"
         );
+    }
+
+    #[test]
+    fn firewall_failure_markers_distinguish_warnings() {
+        assert!(firewall_last_error_is_failure("后台同步防火墙失败：超时"));
+        assert!(firewall_last_error_is_failure("启动恢复防火墙失败: x"));
+        assert!(!firewall_last_error_is_failure("SSH 端口 22 对任意来源放行"));
+        assert!(!firewall_last_error_is_failure(""));
     }
 
     #[test]

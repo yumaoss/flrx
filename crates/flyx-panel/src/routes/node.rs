@@ -193,7 +193,7 @@ pub async fn node_list(State(state): State<AppState>) -> ApiResult {
             return err_code(-2, "数据库错误");
         };
         let mut stmt = match conn.prepare(
-            "SELECT n.id, n.name, n.remark, n.expiry_time, n.renewal_cycle, n.secret, n.server_ip, n.server_ip_v4, n.server_ip_v6, n.extra_ips, n.port, n.interface_name, n.version, n.status, n.tcp_listen_addr, n.udp_listen_addr, n.inx, n.expiry_reminder_dismissed, n.notify_events, n.nft_error, n.host_os, n.host_kernel, n.host_arch, n.host_cpu_name, n.host_virtualization, n.region, n.region_detected, n.group_name, n.public_note, n.status_visible, n.price, n.currency, n.traffic_quota_gb, n.traffic_calc, n.traffic_reset_day, n.traffic_adjust_up, n.traffic_adjust_down, COALESCE(n.traffic_adjust_period, 0), COALESCE(n.download_via_panel, 0), COALESCE(n.forward_mode, 'agent'), COALESCE(n.probe_port, 0), COALESCE(n.allow_private_targets, 0), COALESCE(fw.enabled, 0), COALESCE(fw.confirmed, 0)
+            "SELECT n.id, n.name, n.remark, n.expiry_time, n.renewal_cycle, n.secret, n.server_ip, n.server_ip_v4, n.server_ip_v6, n.extra_ips, n.port, n.interface_name, n.version, n.status, n.tcp_listen_addr, n.udp_listen_addr, n.inx, n.expiry_reminder_dismissed, n.notify_events, n.nft_error, n.host_os, n.host_kernel, n.host_arch, n.host_cpu_name, n.host_virtualization, n.region, n.region_detected, n.group_name, n.public_note, n.status_visible, n.price, n.currency, n.traffic_quota_gb, n.traffic_calc, n.traffic_reset_day, n.traffic_adjust_up, n.traffic_adjust_down, COALESCE(n.traffic_adjust_period, 0), COALESCE(n.download_via_panel, 0), COALESCE(n.forward_mode, 'agent'), COALESCE(n.probe_port, 0), COALESCE(n.allow_private_targets, 0), COALESCE(fw.enabled, 0), COALESCE(fw.confirmed, 0), fw.node_id IS NOT NULL, COALESCE(fw.last_error, '')
              FROM node n
              LEFT JOIN node_firewall fw ON fw.node_id = n.id
              ORDER BY n.inx ASC, n.id ASC",
@@ -250,6 +250,8 @@ pub async fn node_list(State(state): State<AppState>) -> ApiResult {
                 "allowPrivateTargets": r.get::<_, i64>(41)? != 0,
                 "firewallEnabled": r.get::<_, i64>(42)? != 0,
                 "firewallConfirmed": r.get::<_, i64>(43)? != 0,
+                "firewallConfigured": r.get::<_, i64>(44)? != 0,
+                "firewallLastError": r.get::<_, String>(45)?,
             }))
         }) {
             Ok(r) => r,
@@ -1597,6 +1599,7 @@ pub async fn agent_challenge(
 /// root with no AmbientCapabilities, no CAP_CHOWN and a thinner
 /// sandbox): embedding the file makes alignment structural.
 const AGENT_UNIT: &str = include_str!("../../../../scripts/flyx-agent.service");
+const FW_EARLY_UNIT: &str = include_str!("../../../../scripts/flyx-fw-early.service");
 
 /// Build the panel one-click agent install script.
 ///
@@ -2045,9 +2048,15 @@ chmod 600 "$CFG_DIR/config.json"
 cat > "$UNIT_PATH" <<'FLYX_AGENT_UNIT_EOF'
 {agent_unit}FLYX_AGENT_UNIT_EOF
 chmod 644 "$UNIT_PATH"
+# Early-boot firewall restore (confirmed-plan fragment before
+# network-pre.target); left in place on rollback.
+cat > /etc/systemd/system/flyx-fw-early.service <<'FLYX_FW_EARLY_UNIT_EOF'
+{fw_early_unit}FLYX_FW_EARLY_UNIT_EOF
+chmod 644 /etc/systemd/system/flyx-fw-early.service
 
 systemctl daemon-reload
 systemctl enable flyx-agent
+systemctl enable flyx-fw-early 2>/dev/null || true
 systemctl restart flyx-agent
 # Verify the agent is actually up as flyx-agent, not silently
 # still root or crash-looping; failure triggers the rollback.
@@ -2074,7 +2083,8 @@ if [ "$VERIFY_OK" != 1 ]; then
 fi
 echo "flyx-agent 已安装并启动（以 flyx-agent 用户运行）！"
 "#,
-        agent_unit = AGENT_UNIT
+        agent_unit = AGENT_UNIT,
+        fw_early_unit = FW_EARLY_UNIT
     )
 }
 

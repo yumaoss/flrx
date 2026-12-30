@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::nft::FLYX_DNAT_MARK;
+use crate::protocol::{STATS_PORT_RANGE_END, STATS_PORT_RANGE_START};
 
 /// Connection mark set on locally redirected packets from `table inet flyx_fw`
 /// (`prerouting` -> `input`), distinct from `FLYX_DNAT_MARK` (`0x464c5958`).
@@ -18,6 +19,10 @@ pub const DEFAULT_CONFIRM_TIMEOUT_SECS: u64 = 60;
 pub const MIN_CONFIRM_TIMEOUT_SECS: u64 = 15;
 pub const MAX_CONFIRM_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_MSS_CLAMP: u16 = 1420;
+/// Panel HTTP/WS port. A managed inbound / local forward must never
+/// silently expose or redirect to it on a node that also hosts the
+/// panel; explicit user rules are warned about instead.
+pub const PANEL_PORT: u16 = 6365;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -99,6 +104,22 @@ pub struct FirewallManagedPort {
     /// Absent on old panels/agents.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow_sources: Vec<String>,
+    /// Listen-address narrowing from the inbound/mux bind address:
+    /// empty = all interfaces (unspecified `::`/empty listen, kept
+    /// dual-stack), `["0.0.0.0"]` = IPv4 only, a specific IP =
+    /// only that destination address. Absent on old panels/agents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listen_addrs: Vec<String>,
+    /// Temporary openings (iperf3) carry an expiry; the agent
+    /// strips them from the persisted plan and rendering skips
+    /// expired entries, so a stale opening cannot survive a
+    /// reboot or a dead panel. 0 = no expiry (standing inbound).
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub expires_at_ms: i64,
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -168,6 +189,13 @@ pub struct FirewallPlan {
     pub confirm_timeout_secs: u64,
     #[serde(default)]
     pub allow_ssh_lockout: bool,
+    /// Detected SSH ports (panel probe / agent detection). Managed
+    /// auto-allow rendering subtracts these so an inbound/hop range
+    /// overlapping SSH cannot bypass a source-restricted or
+    /// rate-limited SSH rule. Absent on old panels/agents; the
+    /// agent fills it from its own detection before applying.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_ports: Vec<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -632,6 +660,24 @@ pub fn validate_firewall_config(cfg: &FirewallConfig) -> Result<()> {
         if lf.in_port == lf.to_port {
             bail!("本机端口转发 {label} 入口端口与目标端口不能相同");
         }
+        // Redirecting arbitrary sources onto the panel port or a
+        // kernel stats API port exposes a loopback-only service to
+        // the whole internet. Default-reject the any-source form;
+        // a source-restricted redirect stays possible and is
+        // surfaced as a strong warning at apply/preview time.
+        let lf_any_source = lf.sources.iter().all(|x| x.trim().is_empty())
+            && lf.resolved_sources.iter().all(|x| x.trim().is_empty())
+            && lf.source_node_ids.is_empty();
+        if lf.enabled
+            && lf_any_source
+            && (lf.to_port == PANEL_PORT
+                || (STATS_PORT_RANGE_START..=STATS_PORT_RANGE_END).contains(&lf.to_port))
+        {
+            bail!(
+                "本机端口转发 {label} 将任意来源重定向到敏感端口 {}（面板/内核 stats），已默认拒绝；如确需使用请先限制来源 IP/节点",
+                lf.to_port
+            );
+        }
         split_v4_v6_sources(&lf.sources).map_err(|e| anyhow!("本机端口转发 {label} {e}"))?;
         split_v4_v6_sources(&lf.resolved_sources)
             .map_err(|e| anyhow!("本机端口转发 {label} {e}"))?;
@@ -662,6 +708,19 @@ pub fn validate_firewall_plan(plan: &FirewallPlan) -> Result<()> {
             bail!("自动放行端口协议无效: {}", mp.protocol);
         }
         parse_port_expr(&mp.port)?;
+        if mp.expires_at_ms < 0 {
+            bail!("自动放行端口 {} 的过期时间无效", mp.port);
+        }
+        for addr in &mp.listen_addrs {
+            let clean = addr.trim().trim_start_matches('[').trim_end_matches(']');
+            match clean.parse::<IpAddr>() {
+                Ok(ip) if ip.is_loopback() => {
+                    bail!("自动放行端口 {} 的监听地址为回环地址，拒绝放行", mp.port)
+                }
+                Ok(_) => {}
+                Err(_) => bail!("自动放行端口 {} 的监听地址无效: {addr:?}", mp.port),
+            }
+        }
         if !mp.allow_sources.is_empty() {
             // Restricted managed port (temporary iperf3): sources
             // must be valid IPs/CIDRs and must not resolve to
@@ -797,6 +856,169 @@ pub fn unresolved_source_warnings(cfg: &FirewallConfig) -> Vec<String> {
     out
 }
 
+
+/// TCP ports a managed auto-allow must never open on its own:
+/// the panel port, the kernel stats API range, and detected SSH
+/// ports. An inbound/hop range overlapping them is narrowed by
+/// subtraction (with a warning) so it cannot bypass a
+/// source-restricted / rate-limited SSH rule or expose loopback
+/// services. UDP is unaffected (SSH/panel/stats are TCP).
+pub fn sensitive_tcp_ports(ssh_ports: &[u16]) -> BTreeSet<u16> {
+    let mut set: BTreeSet<u16> = ssh_ports.iter().copied().filter(|p| *p != 0).collect();
+    set.insert(PANEL_PORT);
+    set.extend(STATS_PORT_RANGE_START..=STATS_PORT_RANGE_END);
+    set
+}
+
+/// Remove single ports from port ranges, splitting ranges as
+/// needed. Returns the remaining ranges.
+pub fn subtract_ports(ranges: &[PortRange], excluded: &BTreeSet<u16>) -> Vec<PortRange> {
+    let mut out = Vec::new();
+    for r in ranges {
+        let mut start = r.start as u32;
+        let end = r.end as u32;
+        for &ex in excluded.iter().filter(|&&ex| r.contains(ex)) {
+            let ex = ex as u32;
+            if ex > start {
+                out.push(PortRange { start: start as u16, end: (ex - 1) as u16 });
+            }
+            start = ex + 1;
+        }
+        if start <= end {
+            out.push(PortRange { start: start as u16, end: end as u16 });
+        }
+    }
+    merge_port_ranges(out)
+}
+
+fn rule_covers_port(rule: &FirewallRule, proto: &str, port: u16) -> bool {
+    if !rule.enabled || rule.action != "accept" {
+        return false;
+    }
+    let proto_ok = rule.protocol == "any"
+        || rule.protocol == "both"
+        || rule.protocol == proto;
+    if !proto_ok {
+        return false;
+    }
+    if rule.protocol == "any" {
+        return true;
+    }
+    parse_port_expr(&rule.port)
+        .map(|rs| rs.iter().any(|r| r.contains(port)))
+        .unwrap_or(false)
+}
+
+fn rule_any_source(rule: &FirewallRule) -> bool {
+    rule.sources.iter().all(|x| x.trim().is_empty())
+        && rule.resolved_sources.iter().all(|x| x.trim().is_empty())
+        && rule.source_node_ids.is_empty()
+}
+
+/// Risk warnings for a plan that must be visible at preview /
+/// apply / background-sync time, not discovered from traffic:
+/// accept default policies, broad Docker standard mode, SSH
+/// open to any source, explicit rules or local forwards hitting
+/// sensitive ports, managed-port collisions that rendering
+/// narrows away, and the permanent ACME HTTP-01 opening.
+/// `ssh_ports` may be empty when the caller has not probed yet;
+/// panel-port/stats checks still run.
+pub fn firewall_risk_warnings(plan: &FirewallPlan, ssh_ports: &[u16]) -> Vec<String> {
+    let cfg = &plan.config;
+    if !cfg.enabled {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    if cfg.input_policy == "accept" {
+        out.push("入站默认策略为 accept（默认放行）：未被规则命中的入站流量全部放行，防火墙基本不提供入站保护；建议改回 drop".into());
+    }
+    if cfg.forward_policy == "accept" {
+        out.push("转发默认策略为 accept（默认放行）：未被规则命中的转发流量全部放行；建议改回 drop".into());
+    }
+    if cfg.docker_mode == "standard" {
+        out.push("Docker 模式为「标准放行」：容器桥可访问宿主机全部服务、任意已发布（-p）端口对任意来源放行；建议改用「严格」并按端口加规则".into());
+    }
+    if !cfg.custom_interfaces.is_empty() {
+        out.push(format!(
+            "信任网卡 {} 对入站与转发全部放行（包括 SSH/面板/stats）；请确认这些网卡只连接可信网络",
+            cfg.custom_interfaces.join(", ")
+        ));
+    }
+    let ssh: Vec<u16> = if ssh_ports.is_empty() { plan.ssh_ports.clone() } else { ssh_ports.to_vec() };
+    for rule in &cfg.rules {
+        if !rule.enabled || rule.action != "accept" || !rule_any_source(rule) {
+            continue;
+        }
+        let label = if rule.name.trim().is_empty() { "未命名规则" } else { rule.name.trim() };
+        for &sp in &ssh {
+            if rule_covers_port(rule, "tcp", sp) {
+                out.push(format!(
+                    "规则「{label}」将 SSH 端口 {sp} 对任意来源放行{}；建议限制来源 IP/节点，避免全网扫描与爆破",
+                    if rule.rate_limit.is_some() { "（已配置按来源限流）" } else { "且未配置限流" }
+                ));
+            }
+        }
+        if rule_covers_port(rule, "tcp", PANEL_PORT) {
+            out.push(format!("规则「{label}」将面板端口 {PANEL_PORT} 对任意来源放行；面板应只经隧道/反代访问，请确认这是有意为之"));
+        }
+        let stats_hit = (STATS_PORT_RANGE_START..=STATS_PORT_RANGE_END)
+            .any(|port| rule_covers_port(rule, "tcp", port));
+        if stats_hit {
+            out.push(format!("规则「{label}」覆盖内核 stats API 端口段 {STATS_PORT_RANGE_START}-{STATS_PORT_RANGE_END} 并对任意来源放行；stats 只应回环访问"));
+        }
+    }
+    for lf in &cfg.local_forwards {
+        if !lf.enabled {
+            continue;
+        }
+        let label = if lf.name.trim().is_empty() { "未命名转发" } else { lf.name.trim() };
+        let sensitive = lf.to_port == PANEL_PORT
+            || (STATS_PORT_RANGE_START..=STATS_PORT_RANGE_END).contains(&lf.to_port)
+            || ssh.contains(&lf.to_port);
+        if sensitive {
+            out.push(format!(
+                "本机端口转发「{label}」将 {} 端口重定向到敏感端口 {}（SSH/面板/stats）；请确认来源限制足够严格",
+                lf.in_port, lf.to_port
+            ));
+        }
+        if lf.in_port == PANEL_PORT
+            || (STATS_PORT_RANGE_START..=STATS_PORT_RANGE_END).contains(&lf.in_port)
+            || ssh.contains(&lf.in_port)
+        {
+            out.push(format!(
+                "本机端口转发「{label}」入口端口 {} 与 SSH/面板/stats 碰撞，会劫持该端口的入站流量；请确认这是有意为之",
+                lf.in_port
+            ));
+        }
+    }
+    let sensitive = sensitive_tcp_ports(&ssh);
+    for mp in &plan.managed_ports {
+        if mp.source.contains("ACME") {
+            out.push("ACME HTTP-01 需要 80/tcp 对任意来源永久放行（证书续期时机由内核决定，无法只在校验窗口开放）；不需要时请改用 DNS-01 验证".into());
+        }
+        if mp.protocol == "udp" {
+            continue;
+        }
+        if let Ok(ranges) = parse_port_expr(&mp.port) {
+            let hit: Vec<u16> = sensitive
+                .iter()
+                .copied()
+                .filter(|port| ranges.iter().any(|r| r.contains(*port)))
+                .collect();
+            if !hit.is_empty() {
+                let shown: Vec<String> = hit.iter().take(6).map(|p| p.to_string()).collect();
+                out.push(format!(
+                    "自动放行「{}」({}/{}) 与敏感端口 {} 碰撞，已从自动放行中剔除这些端口（SSH 仍由你的 SSH 规则决定，面板/stats 不经自动放行暴露）",
+                    mp.source, mp.protocol, mp.port, shown.join(", ")
+                ));
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn format_port_set(ranges: &[PortRange]) -> String {
     if ranges.len() == 1 {
         ranges[0].format_nft()
@@ -814,34 +1036,51 @@ fn format_addr_set(addrs: &[String]) -> String {
     }
 }
 
-/// Name of the shared named limit object for rule `idx`. Every line a
-/// rate-limited rule renders (IPv4/IPv6, TCP/UDP, input chain and the
-/// strict-Docker forward mirror) references this one object, so all of
-/// them draw from a single token bucket instead of each inline `limit`
-/// statement silently multiplying the effective rate.
-fn rate_limit_object_name(rule_idx: usize) -> String {
-    format!("rl_fw_{rule_idx}")
-}
-
+/// Per-source rate limiting via nftables meters: each source IP
+/// gets its own token bucket (`meter rl_fw_<idx>_v4 { ip saddr
+/// limit rate over ... }`), so one abusive source cannot exhaust
+/// a shared bucket and starve the administrator (the previous
+/// single named limit object did exactly that for SSH). The same
+/// meter name is reused on every line a rule renders (TCP/UDP,
+/// input chain, strict-Docker mirror) so the per-source budget is
+/// shared across them, not multiplied per line.
 fn render_rate_limit_action(
     prefix: &str,
     action: &str,
-    limit_name: Option<&str>,
+    rule_idx: usize,
+    rate_limit: Option<&FirewallRateLimit>,
     comment_suffix: &str,
 ) -> Vec<String> {
-    let Some(name) = limit_name else {
+    let Some(rl) = rate_limit else {
         return vec![format!("    {prefix}{action}{comment_suffix}\n")];
     };
-    // Named limit objects match when the shared bucket is over rate:
-    // drop over-rate new flows, accept under-rate ones. (The previous
-    // inline form let over-rate packets fall through to later rules in
-    // drop-policy chains, which could re-accept them past the cap.)
-    vec![
-        format!(
-            "    {prefix}ct state new limit name \"{name}\" drop{comment_suffix}\n"
-        ),
-        format!("    {prefix}ct state new accept{comment_suffix}\n"),
-    ]
+    let burst_part = if rl.burst > 0 {
+        format!(" burst {} packets", rl.burst)
+    } else {
+        String::new()
+    };
+    // Family from the source prefix: a v4-source line only needs
+    // the v4 meter, v6-source only v6, any-source needs both
+    // (a v4 packet never matches the ip6 meter line and vice
+    // versa, then falls through to the accept line).
+    let families: &[(&str, &str)] = if prefix.contains("ip6 saddr") {
+        &[("v6", "ip6 saddr")]
+    } else if prefix.contains("ip saddr") {
+        &[("v4", "ip saddr")]
+    } else {
+        &[("v4", "ip saddr"), ("v6", "ip6 saddr")]
+    };
+    let mut out: Vec<String> = families
+        .iter()
+        .map(|(fam, key)| {
+            format!(
+                "    {prefix}ct state new meter rl_fw_{rule_idx}_{fam} {{ {key} limit rate over {}/{}{burst_part} }} drop{comment_suffix}\n",
+                rl.count, rl.unit
+            )
+        })
+        .collect();
+    out.push(format!("    {prefix}ct state new accept{comment_suffix}\n"));
+    out
 }
 
 fn render_input_rule_lines(rule: &FirewallRule, rule_idx: usize) -> Result<Vec<String>> {
@@ -883,10 +1122,8 @@ fn render_input_rule_lines(rule: &FirewallRule, rule_idx: usize) -> Result<Vec<S
             out.extend(render_rate_limit_action(
                 ap,
                 &rule.action,
-                rule.rate_limit
-                    .as_ref()
-                    .map(|_| rate_limit_object_name(rule_idx))
-                    .as_deref(),
+                rule_idx,
+                rule.rate_limit.as_ref(),
                 &comment_suffix,
             ));
         }
@@ -907,10 +1144,8 @@ fn render_input_rule_lines(rule: &FirewallRule, rule_idx: usize) -> Result<Vec<S
             out.extend(render_rate_limit_action(
                 &prefix,
                 &rule.action,
-                rule.rate_limit
-                    .as_ref()
-                    .map(|_| rate_limit_object_name(rule_idx))
-                    .as_deref(),
+                rule_idx,
+                rule.rate_limit.as_ref(),
                 &comment_suffix,
             ));
         }
@@ -965,10 +1200,8 @@ fn render_strict_docker_rule_lines(
                 out.extend(render_rate_limit_action(
                     &prefix,
                     &rule.action,
-                    rule.rate_limit
-                        .as_ref()
-                        .map(|_| rate_limit_object_name(rule_idx))
-                        .as_deref(),
+                    rule_idx,
+                    rule.rate_limit.as_ref(),
                     "",
                 ));
             }
@@ -989,28 +1222,6 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
     out.push_str("add table inet flyx_fw\n");
     out.push_str("flush table inet flyx_fw\n");
     out.push_str("table inet flyx_fw {\n");
-    // Shared named limit objects, one per rate-limited rule (see
-    // rate_limit_object_name). Declared even if the rule currently
-    // renders no lines (unresolved sources): an unused limit object is
-    // valid nftables and keeps the script shape stable.
-    for (idx, rule) in cfg.rules.iter().enumerate() {
-        if rule.enabled {
-            if let Some(rl) = &rule.rate_limit {
-                let burst_part = if rl.burst > 0 {
-                    format!(" burst {} packets", rl.burst)
-                } else {
-                    String::new()
-                };
-                out.push_str(&format!(
-                    "  limit {} {{ rate over {}/{}{burst_part} }}\n",
-                    rate_limit_object_name(idx),
-                    rl.count,
-                    rl.unit
-                ));
-            }
-        }
-    }
-
     // 1. Optional prerouting chain for local port redirects
     let enabled_lfs: Vec<&FirewallLocalForward> =
         cfg.local_forwards.iter().filter(|lf| lf.enabled).collect();
@@ -1092,10 +1303,23 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
         ));
     }
     if cfg.docker_mode == "standard" {
-        // In standard Docker mode, allow containers on local bridges to reach
-        // host services (e.g. host DNS, host.docker.internal, host reverse proxy).
-        out.push_str("    iifname \"docker0\" accept\n");
-        out.push_str("    iifname \"br-*\" accept\n");
+        // Standard Docker mode lets containers reach host
+        // services (host DNS, host.docker.internal, host reverse
+        // proxy) — but never SSH / panel / stats: a compromised
+        // container must not get a free path to management ports.
+        let sensitive = sensitive_tcp_ports(&plan.ssh_ports);
+        let mut sens_ranges: Vec<PortRange> = sensitive
+            .iter()
+            .map(|port| PortRange { start: *port, end: *port })
+            .collect();
+        sens_ranges = merge_port_ranges(sens_ranges);
+        for iface in ["docker0", "br-*"] {
+            out.push_str(&format!(
+                "    iifname \"{iface}\" tcp dport {} drop comment \"flyx_docker_sensitive\"\n",
+                format_port_set(&sens_ranges)
+            ));
+            out.push_str(&format!("    iifname \"{iface}\" accept\n"));
+        }
     }
     for iface in &cfg.custom_interfaces {
         let trimmed = iface.trim();
@@ -1113,62 +1337,103 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
     // auto_allow_inbounds is off: they are explicit, short-lived
     // and source-limited, not a standing inbound opening. They
     // must never be merged into the unrestricted sets.
+    // Narrowing applied here, for every managed port:
+    //  - expired temporary openings render nothing;
+    //  - TCP ranges have sensitive ports (SSH/panel/stats)
+    //    subtracted, so a hop/inbound range cannot bypass a
+    //    source-restricted SSH rule or expose loopback services;
+    //  - listen_addrs scopes the opening to the bound address /
+    //    family instead of every interface and both stacks.
     if !plan.managed_ports.is_empty() {
-        let mut tcp_ranges: BTreeSet<PortRange> = BTreeSet::new();
-        let mut udp_ranges: BTreeSet<PortRange> = BTreeSet::new();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let sensitive = sensitive_tcp_ports(&plan.ssh_ports);
+        let mut lines: BTreeSet<String> = BTreeSet::new();
         for mp in &plan.managed_ports {
-            if !mp.allow_sources.is_empty() {
+            if mp.expires_at_ms > 0 && mp.expires_at_ms <= now_ms {
+                continue;
+            }
+            let restricted = !mp.allow_sources.is_empty();
+            if !restricted && !cfg.auto_allow_inbounds {
+                continue;
+            }
+            // Destination scopes from the listen address.
+            let mut scopes: Vec<String> = Vec::new();
+            if mp.listen_addrs.is_empty() {
+                scopes.push(String::new());
+            } else {
+                for addr in &mp.listen_addrs {
+                    let clean = addr.trim().trim_start_matches('[').trim_end_matches(']');
+                    match clean.parse::<IpAddr>() {
+                        Ok(IpAddr::V4(v4)) if v4.is_unspecified() => {
+                            scopes.push("meta nfproto ipv4 ".into())
+                        }
+                        Ok(IpAddr::V6(v6)) if v6.is_unspecified() => {
+                            scopes.push("meta nfproto ipv6 ".into())
+                        }
+                        Ok(IpAddr::V4(v4)) => scopes.push(format!("ip daddr {v4} ")),
+                        Ok(IpAddr::V6(v6)) => scopes.push(format!("ip6 daddr {v6} ")),
+                        Err(_) => {}
+                    }
+                }
+                if scopes.is_empty() {
+                    continue;
+                }
+            }
+            let mut src_prefixes: Vec<String> = vec![String::new()];
+            if restricted {
                 let (v4_srcs, v6_srcs) = split_v4_v6_sources(&mp.allow_sources)?;
-                let port_expr = format_port_set(&parse_port_expr(&mp.port)?);
-                let protos: &[&str] = match mp.protocol.as_str() {
-                    "tcp" => &["tcp"],
-                    "udp" => &["udp"],
-                    "both" => &["tcp", "udp"],
-                    _ => &[],
-                };
-                let mut prefixes = Vec::new();
+                src_prefixes.clear();
                 if !v4_srcs.is_empty() {
-                    prefixes.push(format!("ip saddr {} ", format_addr_set(&v4_srcs)));
+                    src_prefixes.push(format!("ip saddr {} ", format_addr_set(&v4_srcs)));
                 }
                 if !v6_srcs.is_empty() {
-                    prefixes.push(format!("ip6 saddr {} ", format_addr_set(&v6_srcs)));
+                    src_prefixes.push(format!("ip6 saddr {} ", format_addr_set(&v6_srcs)));
                 }
-                for prefix in &prefixes {
-                    for proto in protos {
-                        out.push_str(&format!(
-                            "    {prefix}{proto} dport {port_expr} accept comment \"flyx_managed_restricted\"\n"
+            }
+            let ranges = parse_port_expr(&mp.port)?;
+            let protos: &[&str] = match mp.protocol.as_str() {
+                "tcp" => &["tcp"],
+                "udp" => &["udp"],
+                "both" => &["tcp", "udp"],
+                _ => &[],
+            };
+            let comment = if restricted {
+                "flyx_managed_restricted"
+            } else {
+                "flyx_managed_inbounds"
+            };
+            for proto in protos {
+                let effective = if *proto == "tcp" {
+                    subtract_ports(&ranges, &sensitive)
+                } else {
+                    ranges.clone()
+                };
+                if effective.is_empty() {
+                    continue;
+                }
+                let port_expr = format_port_set(&effective);
+                for scope in &scopes {
+                    for src in &src_prefixes {
+                        // Skip family-mismatched saddr/daddr pairs.
+                        let src_v6 = src.starts_with("ip6 ");
+                        let src_v4 = src.starts_with("ip ");
+                        let scope_v6 = scope.contains("ipv6") || scope.starts_with("ip6 ");
+                        let scope_v4 = scope.contains("ipv4") || scope.starts_with("ip ");
+                        if (src_v6 && scope_v4) || (src_v4 && scope_v6) {
+                            continue;
+                        }
+                        lines.insert(format!(
+                            "    {src}{scope}{proto} dport {port_expr} accept comment \"{comment}\"\n"
                         ));
                     }
                 }
-                continue;
-            }
-            if !cfg.auto_allow_inbounds {
-                continue;
-            }
-            let ranges = parse_port_expr(&mp.port)?;
-            match mp.protocol.as_str() {
-                "tcp" => tcp_ranges.extend(ranges),
-                "udp" => udp_ranges.extend(ranges),
-                "both" => {
-                    tcp_ranges.extend(ranges.iter().copied());
-                    udp_ranges.extend(ranges);
-                }
-                _ => {}
             }
         }
-        if !tcp_ranges.is_empty() {
-            let v = merge_port_ranges(tcp_ranges.into_iter().collect());
-            out.push_str(&format!(
-                "    tcp dport {} accept comment \"flyx_managed_inbounds\"\n",
-                format_port_set(&v)
-            ));
-        }
-        if !udp_ranges.is_empty() {
-            let v = merge_port_ranges(udp_ranges.into_iter().collect());
-            out.push_str(&format!(
-                "    udp dport {} accept comment \"flyx_managed_inbounds\"\n",
-                format_port_set(&v)
-            ));
+        for line in lines {
+            out.push_str(&line);
         }
     }
     out.push_str("  }\n\n");
@@ -1202,10 +1467,12 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
     }
     match cfg.docker_mode.as_str() {
         "standard" => {
+            // Narrowed standard: container-initiated traffic and
+            // DNAT-published ports pass, but there is no blanket
+            // oifname bridge accept (that also forwarded
+            // arbitrary external traffic toward container IPs).
             out.push_str("    iifname \"docker0\" accept\n");
-            out.push_str("    oifname \"docker0\" accept\n");
             out.push_str("    iifname \"br-*\" accept\n");
-            out.push_str("    oifname \"br-*\" accept\n");
             out.push_str("    ct status dnat ct state new accept\n");
         }
         "strict" => {
@@ -1279,12 +1546,14 @@ mod tests {
                     port: "40001".into(),
                     source: "iperf:task-1".into(),
                     allow_sources: vec!["8.8.8.8".into(), "2001:db8::5".into()],
+                    ..Default::default()
                 },
                 FirewallManagedPort {
                     protocol: "tcp".into(),
                     port: "443".into(),
                     source: "inbound:AnyTLS".into(),
                     allow_sources: Vec::new(),
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -1365,18 +1634,21 @@ mod tests {
                     port: "443".into(),
                     source: "inbound:AnyTLS".into(),
                     allow_sources: Vec::new(),
+                    ..Default::default()
                 },
                 FirewallManagedPort {
                     protocol: "udp".into(),
                     port: "20000-30000".into(),
                     source: "hop:Hy2".into(),
                     allow_sources: Vec::new(),
+                    ..Default::default()
                 },
             ],
             has_active_forwards: true,
             require_confirm: true,
             confirm_timeout_secs: 60,
             allow_ssh_lockout: false,
+            ..Default::default()
         };
         let script = render_firewall_script(&plan).unwrap();
         assert!(script.contains("table inet flyx_fw {"));
@@ -1384,16 +1656,22 @@ mod tests {
         assert!(script.contains("tcp dport 8443 ct mark set 0x464c5957 redirect to :443"));
         assert!(script.contains("ct mark 0x464c5957 ct status dnat accept"));
         assert!(script.contains("ct mark 0x464c5958 ct status dnat ct state new accept"));
-        // Rate limit is a shared named object: one bucket for every line
-        // the rule renders (input + strict-Docker mirror), not per-line.
-        assert!(script.contains("limit rl_fw_0 { rate over 10/minute burst 5 packets }"));
+        // Rate limit is per-source (meter keyed by saddr): one
+        // abusive source cannot exhaust a shared bucket and
+        // starve the administrator. Any-source rule renders both
+        // family meters; the same meter name is reused on the
+        // strict-Docker mirrors.
         assert!(script.contains(
-            "tcp dport 52021 ct state new limit name \"rl_fw_0\" drop"
+            "tcp dport 52021 ct state new meter rl_fw_0_v4 { ip saddr limit rate over 10/minute burst 5 packets } drop"
+        ), "{script}");
+        assert!(script.contains(
+            "tcp dport 52021 ct state new meter rl_fw_0_v6 { ip6 saddr limit rate over 10/minute burst 5 packets } drop"
         ));
         assert!(script.contains("tcp dport 52021 ct state new accept"));
-        assert!(!script.contains("limit rate"));
-        // input line + both strict-Docker mirrors share the one object.
-        assert_eq!(script.matches("limit name \"rl_fw_0\"").count(), 3);
+        assert!(!script.contains("limit name"));
+        // input v4+v6 lines + both strict-Docker mirrors (v4+v6 each).
+        assert_eq!(script.matches("meter rl_fw_0_v4").count(), 3);
+        assert_eq!(script.matches("meter rl_fw_0_v6").count(), 3);
         assert!(script.contains("ip saddr 10.1.0.5 tcp dport { 31500, 50880 } accept"));
         assert!(script.contains("ip6 saddr 2001:db8::/64 udp dport { 31500, 50880 } accept"));
         assert!(script.contains("ip protocol icmp icmp type { destination-unreachable, time-exceeded, parameter-problem } accept"));
@@ -1539,6 +1817,111 @@ mod tests {
         assert!(unresolved_source_warnings(&cfg2).is_empty());
     }
 
+
+    #[test]
+    fn managed_ports_narrowed_by_collision_listen_and_expiry() {
+        let plan = FirewallPlan {
+            config: FirewallConfig { enabled: true, ..Default::default() },
+            ssh_ports: vec![52021],
+            managed_ports: vec![
+                // Hop-style range overlapping SSH + panel + stats:
+                // sensitive TCP ports are subtracted, UDP untouched.
+                FirewallManagedPort {
+                    protocol: "both".into(),
+                    port: "29098-29102".into(),
+                    source: "hop:x".into(),
+                    ..Default::default()
+                },
+                FirewallManagedPort {
+                    protocol: "tcp".into(),
+                    port: "52020-52022".into(),
+                    source: "inbound:y".into(),
+                    ..Default::default()
+                },
+                FirewallManagedPort {
+                    protocol: "tcp".into(),
+                    port: "6365".into(),
+                    source: "inbound:panel-collision".into(),
+                    ..Default::default()
+                },
+                // Listen narrowing: v4-only and specific daddr.
+                FirewallManagedPort {
+                    protocol: "tcp".into(),
+                    port: "8443".into(),
+                    source: "inbound:v4".into(),
+                    listen_addrs: vec!["0.0.0.0".into()],
+                    ..Default::default()
+                },
+                FirewallManagedPort {
+                    protocol: "tcp".into(),
+                    port: "9443".into(),
+                    source: "inbound:specific".into(),
+                    listen_addrs: vec!["203.0.113.9".into()],
+                    ..Default::default()
+                },
+                // Expired temporary opening renders nothing.
+                FirewallManagedPort {
+                    protocol: "both".into(),
+                    port: "40001".into(),
+                    source: "iperf:old".into(),
+                    allow_sources: vec!["8.8.8.8".into()],
+                    expires_at_ms: 1,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let script = render_firewall_script(&plan).unwrap();
+        assert!(script.contains("tcp dport 29098-29099 accept"), "{script}");
+        assert!(script.contains("udp dport 29098-29102 accept"), "{script}");
+        assert!(script.contains("tcp dport { 52020, 52022 } accept"), "{script}");
+        assert!(!script.contains("dport 6365"), "{script}");
+        assert!(!script.contains("52021 accept"), "{script}");
+        assert!(script.contains("meta nfproto ipv4 tcp dport 8443 accept"), "{script}");
+        assert!(script.contains("ip daddr 203.0.113.9 tcp dport 9443 accept"), "{script}");
+        assert!(!script.contains("40001"), "{script}");
+        let warnings = firewall_risk_warnings(&plan, &[52021]);
+        assert!(warnings.iter().any(|w| w.contains("碰撞")), "{warnings:?}");
+        // Wire compat: new fields omitted when empty/zero.
+        let wire = serde_json::to_string(&plan.managed_ports[0]).unwrap();
+        assert!(!wire.contains("listenAddrs") && !wire.contains("expiresAtMs"), "{wire}");
+    }
+
+    #[test]
+    fn risk_warnings_and_local_forward_sensitive_reject() {
+        let mut cfg = FirewallConfig {
+            enabled: true,
+            input_policy: "accept".into(),
+            docker_mode: "standard".into(),
+            rules: vec![sample_ssh_rule(22)],
+            ..Default::default()
+        };
+        let plan = FirewallPlan { config: cfg.clone(), ..Default::default() };
+        let warnings = firewall_risk_warnings(&plan, &[22]);
+        assert!(warnings.iter().any(|w| w.contains("入站默认策略为 accept")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("标准放行")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("SSH 端口 22 对任意来源")), "{warnings:?}");
+        // Standard Docker: bridges cannot reach SSH/panel/stats,
+        // and no blanket oifname bridge accept in forward.
+        let mut plan_std = plan.clone();
+        plan_std.ssh_ports = vec![22];
+        let script = render_firewall_script(&plan_std).unwrap();
+        assert!(script.contains("flyx_docker_sensitive"), "{script}");
+        assert!(script.contains("6365"), "{script}");
+        assert!(!script.contains("oifname \"docker0\" accept"), "{script}");
+        // Any-source redirect to panel/stats is rejected;
+        // source-restricted is allowed (warned at apply time).
+        cfg.local_forwards = vec![FirewallLocalForward {
+            id: "lf".into(), enabled: true, protocol: "tcp".into(),
+            in_port: 18080, to_port: PANEL_PORT, ..Default::default()
+        }];
+        assert!(validate_firewall_config(&cfg).is_err());
+        cfg.local_forwards[0].sources = vec!["203.0.113.1".into()];
+        assert!(validate_firewall_config(&cfg).is_ok());
+        let plan2 = FirewallPlan { config: cfg, ..Default::default() };
+        assert!(firewall_risk_warnings(&plan2, &[22]).iter().any(|w| w.contains("敏感端口 6365")));
+    }
+
     #[test]
     fn rendered_scripts_pass_real_nft_dry_run_when_available() {
         use std::io::Write;
@@ -1604,24 +1987,28 @@ mod tests {
                         port: "443".into(),
                         source: "inbound:AnyTLS".into(),
                         allow_sources: Vec::new(),
+                        ..Default::default()
                     },
                     FirewallManagedPort {
                         protocol: "udp".into(),
                         port: "20000-30000".into(),
                         source: "hop:Hy2".into(),
                         allow_sources: Vec::new(),
+                        ..Default::default()
                     },
                     FirewallManagedPort {
                         protocol: "udp".into(),
                         port: "20000".into(),
                         source: "inbound:Hy2".into(),
                         allow_sources: Vec::new(),
+                        ..Default::default()
                     },
                 ],
                 has_active_forwards: true,
                 require_confirm: true,
                 confirm_timeout_secs: 60,
                 allow_ssh_lockout: false,
+                ..Default::default()
             },
             FirewallPlan {
                 generation: "dry-strict".into(),
@@ -1657,6 +2044,7 @@ mod tests {
                 require_confirm: true,
                 confirm_timeout_secs: 60,
                 allow_ssh_lockout: false,
+                ..Default::default()
             },
         ];
 

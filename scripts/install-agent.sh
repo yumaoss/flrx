@@ -545,8 +545,16 @@ chown -h flyx-agent:flyx-agent /etc/flyx-agent/config.json
 chmod 600 /etc/flyx-agent/config.json
 
 install -m 0644 "$SCRIPT_DIR/flyx-agent.service" /etc/systemd/system/flyx-agent.service
+# Early-boot firewall restore: applies the agent-maintained
+# confirmed-plan fragment before network-pre.target. Left in
+# place on install rollback (it only ever holds the confirmed
+# plan or the delete script).
+if [ -f "$SCRIPT_DIR/flyx-fw-early.service" ]; then
+  install -m 0644 "$SCRIPT_DIR/flyx-fw-early.service" /etc/systemd/system/flyx-fw-early.service
+fi
 systemctl daemon-reload
 systemctl enable flyx-agent
+systemctl enable flyx-fw-early 2>/dev/null || true
 systemctl restart flyx-agent
 # Verify the agent is actually up as flyx-agent, not silently
 # still root or crash-looping; failure triggers the rollback.

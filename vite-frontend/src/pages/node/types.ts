@@ -49,6 +49,10 @@ export interface Node {
   /** 宿主机防火墙是否已启用并确认持久化。 */
   firewallEnabled?: boolean;
   firewallConfirmed?: boolean;
+  /** 是否配置过宿主机防火墙（区分新节点未配置与已关闭）。 */
+  firewallConfigured?: boolean;
+  /** 最近防火墙同步/恢复错误或警告（节点列表可见）。 */
+  firewallLastError?: string;
   expiryReminderDismissed?: number;
   ip: string;
   serverIp: string;

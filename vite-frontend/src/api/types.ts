@@ -22,6 +22,10 @@ export interface NodeApiItem {
   probePort?: number;
   firewallEnabled?: boolean;
   firewallConfirmed?: boolean;
+  /** 是否配置过宿主机防火墙（区分新节点未配置与已关闭）。 */
+  firewallConfigured?: boolean;
+  /** 最近防火墙同步/恢复错误或警告（节点列表可见）。 */
+  firewallLastError?: string;
   [key: string]: unknown;
 }
 
@@ -1118,6 +1122,9 @@ export interface FirewallManagedPort {
   protocol: "tcp" | "udp" | "both" | string;
   port: string;
   source: string;
+  allowSources?: string[];
+  listenAddrs?: string[];
+  expiresAtMs?: number;
 }
 
 export interface FirewallConfig {

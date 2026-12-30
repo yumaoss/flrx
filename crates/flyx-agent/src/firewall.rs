@@ -7,8 +7,8 @@ use anyhow::{anyhow, bail, Result};
 use chrono::Utc;
 use flyx_common::crypto::constant_time_eq;
 use flyx_common::firewall::{
-    config_allows_any_ssh_port, parse_cidr_or_ip, parse_port_expr, render_firewall_script,
-    unresolved_source_warnings, validate_firewall_plan,
+    config_allows_any_ssh_port, firewall_risk_warnings, parse_cidr_or_ip, parse_port_expr,
+    render_firewall_script, unresolved_source_warnings, validate_firewall_plan,
     FirewallApplyResult, FirewallConfig, FirewallHostProbe, FirewallPlan,
     MAX_CONFIRM_TIMEOUT_SECS, MIN_CONFIRM_TIMEOUT_SECS,
 };
@@ -59,7 +59,12 @@ impl FirewallManager {
 
     pub fn with_executor(data_dir: &Path, executor: Arc<dyn NftCommandExecutor>) -> Self {
         let state_path = data_dir.join("firewall-state.json");
-        let persisted = load_persisted_state(&state_path);
+        let mut persisted = load_persisted_state(&state_path);
+        // Temporary openings (iperf3 / expiring) never survive a
+        // restart, including ones persisted by older agents.
+        if let Some(plan) = persisted.confirmed_plan.take() {
+            persisted.confirmed_plan = Some(strip_temporary_managed_ports(plan));
+        }
         Self {
             executor,
             state_path,
@@ -83,6 +88,14 @@ impl FirewallManager {
     pub async fn restore_on_startup(&self) {
         let _guard = self.apply_mu.lock().await;
         let plan_opt = { self.runtime.lock().await.confirmed_plan.clone() };
+        // Keep the early-boot nft fragment in step with the
+        // confirmed plan (covers upgrades where the plan was
+        // confirmed before the fragment existed).
+        if let Err(e) = write_early_fragment(&self.state_path, plan_opt.as_ref()) {
+            warn!(%e, "failed to sync early-boot firewall fragment on startup");
+            self.runtime.lock().await.last_error =
+                format!("同步开机早期防火墙片段失败: {e}");
+        }
         let Some(plan) = plan_opt.filter(|p| p.config.enabled) else {
             self.delete_residual_table_on_startup().await;
             return;
@@ -522,7 +535,7 @@ impl FirewallManager {
         }
     }
 
-    pub async fn apply_plan(&self, plan: FirewallPlan) -> Result<FirewallApplyResult> {
+    pub async fn apply_plan(&self, mut plan: FirewallPlan) -> Result<FirewallApplyResult> {
         validate_firewall_plan(&plan)?;
         let _guard = self.apply_mu.lock().await;
 
@@ -534,11 +547,23 @@ impl FirewallManager {
         // sync pauses with an explicit reason instead of applying a
         // drop policy that locks SSH out with no rollback.
         let ssh_waiver = plan.allow_ssh_lockout && plan.require_confirm;
-        if plan.config.enabled && plan.config.input_policy == "drop" && !ssh_waiver {
-            let ssh_ports = tokio::task::spawn_blocking(detect_ssh_ports)
+        // Always detect SSH ports on an enabled apply (not only
+        // for the lockout guard): managed-port rendering subtracts
+        // them and risk warnings name them. Agent detection wins
+        // over a stale panel-supplied list.
+        let detected_ssh_ports: Vec<u16> = if plan.config.enabled {
+            tokio::task::spawn_blocking(detect_ssh_ports)
                 .await
-                .unwrap_or_else(|_| vec![22]);
-            if !config_allows_any_ssh_port(&plan.config, &ssh_ports) {
+                .unwrap_or_else(|_| vec![22])
+        } else {
+            Vec::new()
+        };
+        if !detected_ssh_ports.is_empty() {
+            plan.ssh_ports = detected_ssh_ports.clone();
+        }
+        if plan.config.enabled && plan.config.input_policy == "drop" && !ssh_waiver {
+            let ssh_ports = &detected_ssh_ports;
+            if !config_allows_any_ssh_port(&plan.config, ssh_ports) {
                 let list: Vec<String> = ssh_ports.iter().map(|p| p.to_string()).collect();
                 let unresolved = unresolved_source_warnings(&plan.config);
                 bail!(
@@ -556,7 +581,12 @@ impl FirewallManager {
         // Unresolved-source warnings ride the apply result and the
         // probe last_error surface in every direction (accept =
         // not allowing, drop = fail-open), never silently.
-        let source_warnings = unresolved_source_warnings(&plan.config);
+        let mut source_warnings = unresolved_source_warnings(&plan.config);
+        for w in firewall_risk_warnings(&plan, &detected_ssh_ports) {
+            if !source_warnings.contains(&w) {
+                source_warnings.push(w);
+            }
+        }
         let source_warning = if source_warnings.is_empty() {
             None
         } else {
@@ -597,8 +627,23 @@ impl FirewallManager {
             let snapshot = PersistedFirewallState {
                 confirmed_plan: rt.confirmed_plan.clone(),
             };
+            let generation = snapshot
+                .confirmed_plan
+                .as_ref()
+                .map(|p| p.generation.clone())
+                .unwrap_or_default();
+            let next_expiry = snapshot.confirmed_plan.as_ref().and_then(|p| {
+                p.managed_ports
+                    .iter()
+                    .map(|mp| mp.expires_at_ms)
+                    .filter(|e| *e > 0)
+                    .min()
+            });
             drop(rt);
             persist_state(&self.state_path, &snapshot)?;
+            if let Some(expires_at_ms) = next_expiry {
+                self.spawn_temporary_port_reaper(generation, expires_at_ms);
+            }
             return Ok(FirewallApplyResult {
                 applied: true,
                 pending_confirm: false,
@@ -722,6 +767,66 @@ impl FirewallManager {
         })
     }
 
+    /// Reclaim temporary managed openings at expiry even if the
+    /// panel never syncs again: after the deadline, if the live
+    /// confirmed plan is still the generation that carried the
+    /// temporary ports and no interactive change is pending,
+    /// re-apply it stripped. A newer sync (task heartbeat
+    /// extending the window, or task end) changes the generation
+    /// and makes this reaper a no-op.
+    fn spawn_temporary_port_reaper(&self, generation: String, expires_at_ms: i64) {
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            let now = Utc::now().timestamp_millis();
+            let wait_ms = (expires_at_ms - now).clamp(0, 3_600_000) as u64 + 1000;
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            let _guard = mgr.apply_mu.lock().await;
+            let stripped = {
+                let rt = mgr.runtime.lock().await;
+                if rt.pending.is_some() {
+                    return;
+                }
+                match &rt.confirmed_plan {
+                    Some(plan)
+                        if plan.generation == generation
+                            && plan
+                                .managed_ports
+                                .iter()
+                                .any(|mp| mp.expires_at_ms > 0 && mp.expires_at_ms <= Utc::now().timestamp_millis()) =>
+                    {
+                        strip_temporary_managed_ports(plan.clone())
+                    }
+                    _ => return,
+                }
+            };
+            match render_firewall_script(&stripped) {
+                Ok(script) => {
+                    if let Err(e) = mgr.executor.run(Some(&script), &["-f", "-"]).await {
+                        warn!(%e, "failed to reclaim expired temporary firewall ports");
+                        mgr.runtime.lock().await.last_error =
+                            format!("回收过期临时防火墙放行失败: {e}");
+                        return;
+                    }
+                }
+                Err(e) => {
+                    warn!(%e, "failed to render stripped firewall plan for expiry reclaim");
+                    return;
+                }
+            }
+            let snapshot = {
+                let mut rt = mgr.runtime.lock().await;
+                rt.confirmed_plan = Some(stripped);
+                PersistedFirewallState {
+                    confirmed_plan: rt.confirmed_plan.clone(),
+                }
+            };
+            if let Err(e) = persist_state(&mgr.state_path, &snapshot) {
+                warn!(%e, "failed to persist firewall state after expiry reclaim");
+            }
+            info!("reclaimed expired temporary firewall managed ports");
+        });
+    }
+
     pub async fn confirm(&self, token: &str) -> Result<flyx_common::firewall::FirewallConfig> {
         let _guard = self.apply_mu.lock().await;
         let (snapshot, confirmed_cfg) = {
@@ -766,7 +871,14 @@ impl FirewallManager {
             // Keep conntrack-cleanup / unresolved-source warnings
             // visible; confirming does not retroactively kill those
             // flows or resolve those sources.
-            let source_warnings = unresolved_source_warnings(&confirmed_cfg);
+            let mut source_warnings = unresolved_source_warnings(&confirmed_cfg);
+            if let Some(candidate) = &snapshot.confirmed_plan {
+                for w in firewall_risk_warnings(candidate, &candidate.ssh_ports) {
+                    if !source_warnings.contains(&w) {
+                        source_warnings.push(w);
+                    }
+                }
+            }
             let warning = join_warnings_opt(&[
                 if source_warnings.is_empty() {
                     None
@@ -1616,10 +1728,51 @@ fn load_persisted_state(path: &Path) -> PersistedFirewallState {
         .unwrap_or_default()
 }
 
+/// Plan as persisted: temporary managed openings (source-
+/// restricted iperf3 ports and anything with an expiry) are
+/// stripped, so they cannot reappear after a reboot or agent
+/// restart. The live table keeps them until expiry / the next
+/// sync; the panel's periodic reconcile re-adds them only while
+/// the task is actually active.
+fn strip_temporary_managed_ports(mut plan: FirewallPlan) -> FirewallPlan {
+    plan.managed_ports
+        .retain(|mp| mp.allow_sources.is_empty() && mp.expires_at_ms == 0);
+    plan
+}
+
+/// Early-boot nft fragment beside the state file, applied by
+/// `flyx-fw-early.service` before network-pre.target so a
+/// confirmed drop policy is live before interfaces come up
+/// (closing the fail-open window until the agent starts). Only
+/// ever holds the confirmed plan (temporary ports stripped) or
+/// the delete script when disabled/unconfirmed — a pending
+/// candidate is never written here.
+fn early_fragment_path(state_path: &Path) -> PathBuf {
+    state_path.with_file_name("firewall-early.nft")
+}
+
+fn write_early_fragment(state_path: &Path, plan: Option<&FirewallPlan>) -> Result<()> {
+    let script = match plan {
+        Some(p) if p.config.enabled => {
+            render_firewall_script(&strip_temporary_managed_ports(p.clone()))?
+        }
+        _ => FLYX_FW_DELETE_SCRIPT.to_string(),
+    };
+    write_file_atomic(&early_fragment_path(state_path), script.as_bytes())
+        .map_err(|e| anyhow!("写入开机早期防火墙片段失败: {e}"))
+}
+
 fn persist_state(path: &Path, state: &PersistedFirewallState) -> Result<()> {
-    let raw = serde_json::to_vec_pretty(state)?;
+    let stripped = PersistedFirewallState {
+        confirmed_plan: state
+            .confirmed_plan
+            .clone()
+            .map(strip_temporary_managed_ports),
+    };
+    let raw = serde_json::to_vec_pretty(&stripped)?;
     write_file_atomic(path, &raw)
-        .map_err(|e| anyhow!("保存防火墙持久化状态失败: {e}"))
+        .map_err(|e| anyhow!("保存防火墙持久化状态失败: {e}"))?;
+    write_early_fragment(path, stripped.confirmed_plan.as_ref())
 }
 
 fn random_token_hex() -> String {
@@ -1696,8 +1849,28 @@ pub fn parse_systemd_ssh_socket_ports(output: &str) -> Vec<u16> {
     ports.into_iter().collect()
 }
 
+/// Parse `sshd -T` effective-config output: one `port <n>` line
+/// per listening port, with Include directives and defaults
+/// already resolved by sshd itself.
+pub fn parse_sshd_t_ports(output: &str) -> Vec<u16> {
+    parse_sshd_config_ports(output)
+}
+
 fn detect_ssh_ports() -> Vec<u16> {
     let mut ports = BTreeSet::new();
+    // 0. `sshd -T` effective config (authoritative: resolves
+    // Include, multiple Port lines and defaults). May fail as
+    // the non-root agent (host keys / privilege-separation dir);
+    // the config-file and socket parses below are the fallback,
+    // and all sources are unioned so a socket-activated port is
+    // never missed either.
+    if let Some(mut cmd) = crate::privs::helper_std("sshd", crate::privs::MASK_NONE) {
+        if let Ok(out) = cmd.args(["-T", "-f", "/etc/ssh/sshd_config"]).output() {
+            if out.status.success() {
+                ports.extend(parse_sshd_t_ports(&String::from_utf8_lossy(&out.stdout)));
+            }
+        }
+    }
     // 1. sshd_config.d/*.conf (loaded first on Debian/Ubuntu OpenSSH)
     if let Ok(rd) = std::fs::read_dir("/etc/ssh/sshd_config.d") {
         let mut files: Vec<PathBuf> = rd
@@ -1884,6 +2057,7 @@ mod tests {
             require_confirm,
             confirm_timeout_secs: 60,
             allow_ssh_lockout: true,
+            ..Default::default()
         }
     }
 
@@ -1903,6 +2077,11 @@ Match User backup
     Port 9999
 "#;
         assert_eq!(parse_sshd_config_ports(conf), vec![22, 52021]);
+        // sshd -T effective output: every listening port, one per line.
+        assert_eq!(
+            parse_sshd_t_ports("port 22\nport 52021\nlistenaddress 0.0.0.0:22\npermitrootlogin without-password\n"),
+            vec![22, 52021]
+        );
         assert_eq!(
             parse_systemd_ssh_socket_ports("Listen=[::]:2222 (Stream)\nListen=0.0.0.0:22\n"),
             vec![22, 2222]
@@ -1912,6 +2091,42 @@ Match User backup
         );
         assert!(active);
         assert_eq!(others, vec!["inet firewalld", "ip my_fw"]);
+    }
+
+
+    #[test]
+    fn persist_strips_temporary_ports_and_writes_early_fragment() {
+        let dir = std::env::temp_dir().join(format!("flyx-fw-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("firewall-state.json");
+        let mut plan = enabled_plan(52021, false);
+        plan.managed_ports = vec![
+            flyx_common::firewall::FirewallManagedPort {
+                protocol: "tcp".into(), port: "443".into(), source: "inbound:x".into(),
+                ..Default::default()
+            },
+            flyx_common::firewall::FirewallManagedPort {
+                protocol: "both".into(), port: "40001".into(), source: "iperf:1".into(),
+                allow_sources: vec!["8.8.8.8".into()], expires_at_ms: 9999999999999,
+                ..Default::default()
+            },
+        ];
+        persist_state(&state_path, &PersistedFirewallState { confirmed_plan: Some(plan) }).unwrap();
+        let loaded = load_persisted_state(&state_path);
+        let ports = &loaded.confirmed_plan.as_ref().unwrap().managed_ports;
+        assert_eq!(ports.len(), 1);
+        assert_eq!(ports[0].port, "443");
+        let fragment = std::fs::read_to_string(dir.join("firewall-early.nft")).unwrap();
+        assert!(fragment.contains("tcp dport 443 accept"), "{fragment}");
+        assert!(!fragment.contains("40001"), "{fragment}");
+        // Disabled plan: fragment becomes the delete script.
+        let mut disabled = enabled_plan(52021, false);
+        disabled.config.enabled = false;
+        persist_state(&state_path, &PersistedFirewallState { confirmed_plan: Some(disabled) }).unwrap();
+        let fragment = std::fs::read_to_string(dir.join("firewall-early.nft")).unwrap();
+        assert!(fragment.contains("delete table inet flyx_fw"), "{fragment}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -2135,6 +2350,7 @@ Match User backup
             port: "443".into(),
             source: "inbound:x".into(),
             allow_sources: Vec::new(),
+            ..Default::default()
         }];
         mgr.apply_plan(same).await.unwrap();
         // Different config background sync refused.
@@ -2205,6 +2421,7 @@ Match User backup
             port: "443".into(),
             source: "inbound:x".into(),
             allow_sources: Vec::new(),
+            ..Default::default()
         }];
         let mut new = enabled_plan(52021, false);
         // Managed 443 removed + policy accept->drop.

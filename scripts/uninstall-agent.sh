@@ -223,6 +223,7 @@ done
 # tuned values live with no agent left to undo them.
 systemctl stop flyx-agent 2>/dev/null || true
 systemctl disable flyx-agent 2>/dev/null || true
+systemctl disable flyx-fw-early 2>/dev/null || true
 
 # Restore while the snapshot (in the data dir) still exists, i.e.
 # before any --purge deletion below.
@@ -240,7 +241,9 @@ if [ "$TUNE_RESTORE_FAILURES" -eq 0 ] && [ "$TUNE_GUARD_SKIPPED" -eq 0 ]; then
   rm -f "$TUNE_SNAPSHOT"
 fi
 
-rm -f /etc/systemd/system/flyx-agent.service
+rm -f /etc/systemd/system/flyx-agent.service /etc/systemd/system/flyx-fw-early.service
+# Early-boot fragment must not re-apply a drop policy after uninstall.
+rm -f /var/lib/flyx-agent/firewall-early.nft
 systemctl daemon-reload
 
 # Delete every FLYX nft table, flyx_fw (host firewall, possibly

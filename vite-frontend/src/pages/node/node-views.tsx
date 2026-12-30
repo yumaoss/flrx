@@ -1,4 +1,4 @@
-import { GripVertical, Shield, ShieldCheck } from "lucide-react";
+import { GripVertical, ShieldAlert, ShieldCheck } from "lucide-react";
 import { memo } from "react";
 
 import { LatencyCell, probePoints } from "@/components/latency-cell";
@@ -287,19 +287,20 @@ const NodeCardBody = memo(function NodeCardBody({
             {!node.external && (
               <button
                 aria-label={
-                  node.firewallEnabled && node.firewallConfirmed
+                  node.firewallEnabled && node.firewallConfirmed && !node.firewallLastError
                     ? t("宿主机防火墙已开启，点击管理")
-                    : t("宿主机防火墙未开启，点击配置")
+                    : t("宿主机防火墙未开启，宿主机端口未受保护，点击配置")
                 }
                 className={`inline-flex items-center justify-center rounded-md p-1 transition-colors ${
-                  node.firewallEnabled && node.firewallConfirmed
+                  node.firewallEnabled && node.firewallConfirmed && !node.firewallLastError
                     ? "bg-success/15 text-success-600 dark:text-success-400 hover:bg-success/25"
-                    : "text-default-300 dark:text-default-500 hover:bg-default-100 hover:text-default-600"
+                    : "bg-warning/15 text-warning-700 dark:text-warning-400 hover:bg-warning/25"
                 }`}
                 title={
-                  node.firewallEnabled && node.firewallConfirmed
+                  node.firewallEnabled && node.firewallConfirmed && !node.firewallLastError
                     ? t("宿主机防火墙已开启 · 点击管理")
-                    : t("宿主机防火墙未开启 · 点击配置")
+                    : node.firewallLastError ||
+                      t("宿主机防火墙未开启，宿主机端口未受保护 · 点击配置")
                 }
                 type="button"
                 onClick={(e) => {
@@ -307,10 +308,24 @@ const NodeCardBody = memo(function NodeCardBody({
                   actions.onOpenFirewall(node);
                 }}
               >
-                {node.firewallEnabled && node.firewallConfirmed ? (
+                {node.firewallEnabled && node.firewallConfirmed && !node.firewallLastError ? (
                   <ShieldCheck className="h-3.5 w-3.5" />
                 ) : (
-                  <Shield className="h-3.5 w-3.5" />
+                  <>
+                  <ShieldAlert className="h-3.5 w-3.5" />
+                  <span className="ml-1 text-[11px] font-medium">
+                    {node.firewallLastError &&
+                    /后台同步防火墙失败|已暂停免确认后台同步|启动恢复防火墙失败|无 nftables 权限|自动回滚失败/.test(
+                      node.firewallLastError,
+                    )
+                      ? t("防火墙异常")
+                      : node.firewallLastError
+                        ? t("防火墙提示")
+                      : node.firewallConfigured === false
+                        ? t("防火墙未配置")
+                        : t("防火墙未开启")}
+                  </span>
+                </>
                 )}
               </button>
             )}
@@ -628,19 +643,20 @@ export function NodeTable({
                     {!node.external && (
                       <button
                         aria-label={
-                          node.firewallEnabled && node.firewallConfirmed
+                          node.firewallEnabled && node.firewallConfirmed && !node.firewallLastError
                             ? t("宿主机防火墙已开启，点击管理")
-                            : t("宿主机防火墙未开启，点击配置")
+                            : t("宿主机防火墙未开启，宿主机端口未受保护，点击配置")
                         }
                         className={`inline-flex shrink-0 items-center justify-center rounded-md p-0.5 transition-colors ${
-                          node.firewallEnabled && node.firewallConfirmed
+                          node.firewallEnabled && node.firewallConfirmed && !node.firewallLastError
                             ? "bg-success/15 text-success-600 dark:text-success-400 hover:bg-success/25"
-                            : "text-default-300 dark:text-default-500 hover:bg-default-100 hover:text-default-600"
+                            : "bg-warning/15 text-warning-700 dark:text-warning-400 hover:bg-warning/25"
                         }`}
                         title={
-                          node.firewallEnabled && node.firewallConfirmed
+                          node.firewallEnabled && node.firewallConfirmed && !node.firewallLastError
                             ? t("宿主机防火墙已开启 · 点击管理")
-                            : t("宿主机防火墙未开启 · 点击配置")
+                            : node.firewallLastError ||
+                      t("宿主机防火墙未开启，宿主机端口未受保护 · 点击配置")
                         }
                         type="button"
                         onClick={(e) => {
@@ -648,10 +664,24 @@ export function NodeTable({
                           actions.onOpenFirewall(node);
                         }}
                       >
-                        {node.firewallEnabled && node.firewallConfirmed ? (
+                        {node.firewallEnabled && node.firewallConfirmed && !node.firewallLastError ? (
                           <ShieldCheck className="h-3.5 w-3.5" />
                         ) : (
-                          <Shield className="h-3.5 w-3.5" />
+                          <>
+                  <ShieldAlert className="h-3.5 w-3.5" />
+                  <span className="ml-1 text-[11px] font-medium">
+                    {node.firewallLastError &&
+                    /后台同步防火墙失败|已暂停免确认后台同步|启动恢复防火墙失败|无 nftables 权限|自动回滚失败/.test(
+                      node.firewallLastError,
+                    )
+                      ? t("防火墙异常")
+                      : node.firewallLastError
+                        ? t("防火墙提示")
+                      : node.firewallConfigured === false
+                        ? t("防火墙未配置")
+                        : t("防火墙未开启")}
+                  </span>
+                </>
                         )}
                       </button>
                     )}

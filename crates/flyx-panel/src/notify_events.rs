@@ -294,6 +294,7 @@ fn advance_streak(
 static INBOUND_STATES: Mutex<Option<HashMap<i64, StreakState>>> = Mutex::new(None);
 static LATENCY_STATES: Mutex<Option<HashMap<String, StreakState>>> = Mutex::new(None);
 static KERNEL_STATES: Mutex<Option<HashMap<String, StreakState>>> = Mutex::new(None);
+static FIREWALL_STATES: Mutex<Option<HashMap<i64, StreakState>>> = Mutex::new(None);
 
 fn claim_due(last: &AtomicI64, now_ms: i64, interval_ms: i64) -> bool {
     loop {
@@ -482,6 +483,78 @@ async fn evaluate_kernel_errors(state: &AppState) {
     }
     for text in notices {
         dispatch(state, "kernel_error", text);
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// firewall_error: a confirmed host firewall whose last_error is a
+// failure (startup restore failed, background sync failing, no
+// nftables permission) may be fail-open. Two consecutive minute
+// evaluations before alerting (reconcile retries every 5min and
+// may self-heal), recovery notice when it clears. Raw last_error
+// is not sent — it can embed addresses/paths.
+// ---------------------------------------------------------------------------
+
+async fn evaluate_firewall_errors(state: &AppState) {
+    if !global_enabled(state, "firewall_error") {
+        return;
+    }
+    let now = Utc::now().timestamp_millis();
+    let online: HashSet<i64> = state.ws.online_node_ids().await.into_iter().collect();
+    let rows: Vec<(i64, String, String, String)> = state
+        .db
+        .get()
+        .ok()
+        .and_then(|conn| {
+            conn.prepare(
+                "SELECT fw.node_id, COALESCE(n.name, ''), COALESCE(n.notify_events, ''),
+                        COALESCE(fw.last_error, '')
+                 FROM node_firewall fw JOIN node n ON n.id = fw.node_id
+                 WHERE fw.enabled = 1 AND fw.confirmed = 1",
+            )
+            .ok()
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .ok()
+                .map(|it| it.flatten().collect())
+            })
+        })
+        .unwrap_or_default();
+    let mut notices: Vec<String> = Vec::new();
+    {
+        let mut guard = FIREWALL_STATES.lock().unwrap_or_else(|e| e.into_inner());
+        let states = guard.get_or_insert_with(HashMap::new);
+        let ids: HashSet<i64> = rows.iter().map(|r| r.0).collect();
+        states.retain(|id, _| ids.contains(id));
+        for (node_id, node_name, notify_events, last_error) in &rows {
+            if !online.contains(node_id) {
+                continue;
+            }
+            if !node_event_enabled(notify_events, "firewall_error") {
+                states.remove(node_id);
+                continue;
+            }
+            let bad = crate::routes::firewall::firewall_last_error_is_failure(last_error);
+            let st = states.entry(*node_id).or_default();
+            let label = clean_name(node_name, "未命名服务器");
+            match advance_streak(st, bad, now, now, KERNEL_BAD_ROUNDS, 1, 50_000) {
+                Some(StreakAction::Anomaly) => notices.push(format!(
+                    "⚠️ 宿主机防火墙异常\n{label} 已确认防火墙恢复/同步失败，可能处于 fail-open（未受保护）状态，请打开节点防火墙页检查\n时间: {}",
+                    fmt_time(now)
+                )),
+                Some(StreakAction::Recovery) => notices.push(format!(
+                    "✅ 宿主机防火墙已恢复\n{label} 防火墙同步恢复正常\n时间: {}",
+                    fmt_time(now)
+                )),
+                None => {}
+            }
+        }
+    }
+    for text in notices {
+        dispatch(state, "firewall_error", text);
     }
 }
 
@@ -1646,6 +1719,7 @@ pub async fn evaluate_notify_events(state: &AppState) {
     }
     evaluate_node_offline(state).await;
     evaluate_kernel_errors(state).await;
+    evaluate_firewall_errors(state).await;
     evaluate_kernel_deprecations(state);
     evaluate_node_expiry(state).await;
     evaluate_user_quota(state).await;

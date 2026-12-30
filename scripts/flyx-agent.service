@@ -1,7 +1,12 @@
 [Unit]
 Description=FLYX Kernel-Mode nftables Agent (Rust)
-After=network-online.target
-Wants=network-online.target
+# Start early (before network is fully up) so the confirmed
+# host firewall is restored before services are reachable; the
+# agent restores flyx_fw before kernels/WebSocket, and
+# flyx-fw-early.service covers the window before the agent.
+After=network-pre.target
+Wants=network-pre.target
+Before=network.target
 
 [Service]
 Type=simple

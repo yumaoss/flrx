@@ -352,8 +352,10 @@ export function NodeFirewallModal({
         );
       }
       if (checked && prev.dockerMode === "off" && probe?.dockerInstalled) {
-        nextDockerMode = "standard";
-        toast("检测到 Docker，已自动选择「标准放行」模式");
+        // Default strict, never standard: standard lets bridges
+        // reach every host service and any published port.
+        nextDockerMode = "strict";
+        toast("检测到 Docker，已默认选择「严格模式」（-p 端口需按规则放行）");
       }
       return {
         ...prev,
@@ -654,7 +656,7 @@ export function NodeFirewallModal({
                   ? "warning"
                   : probe?.tableActive
                     ? "success"
-                    : "default"
+                    : "warning"
               }
               size="sm"
               variant="flat"
@@ -739,6 +741,14 @@ export function NodeFirewallModal({
                   color="danger"
                   description={data.lastError}
                   title="最近错误"
+                />
+              )}
+
+              {data && !data.enabled && !data.confirmed && !pendingToken && (
+                <Alert
+                  color="warning"
+                  description={`宿主机防火墙默认关闭：当前所有监听端口（SSH ${sshPorts.join(", ")}、面板/内核端口等）都未受 flrx 防火墙保护。首次启用引导：打开下方开关会自动预填检测到的 SSH 端口规则（按来源限流，建议再限制来源 IP），入站/转发默认 drop，Docker 默认严格模式；点击应用后有 60 秒确认窗口，失联会自动回滚，不会无确认自动启用。`}
+                  title="防火墙未启用（新节点首次上线请配置）"
                 />
               )}
 
@@ -917,10 +927,10 @@ export function NodeFirewallModal({
                       size="sm"
                       variant="flat"
                       onPress={() =>
-                        setCfg((p) => ({ ...p, dockerMode: "standard" }))
+                        setCfg((p) => ({ ...p, dockerMode: "strict" }))
                       }
                     >
-                      一键切换为「标准放行」
+                      一键切换为「严格模式」
                     </Button>
                   </div>
                 )}
@@ -996,13 +1006,67 @@ export function NodeFirewallModal({
                       >
                         <SelectItem key="off">关闭（无 Docker）</SelectItem>
                         <SelectItem key="standard">
-                          标准放行（docker0 / br-* 与 -p 端口）
+                          标准放行（桥可达宿主机全部服务、任意 -p 端口，不推荐）
                         </SelectItem>
                         <SelectItem key="strict">
                           严格模式（容器出网，-p 须配规则）
                         </SelectItem>
                       </Select>
                     </div>
+
+                    {(cfg.inputPolicy === "accept" ||
+                      cfg.forwardPolicy === "accept") && (
+                      <Alert
+                        color="danger"
+                        description="默认策略 accept 表示未被规则命中的流量全部放行，防火墙基本不提供保护；除非明确需要兼容未知服务，请改回 drop。"
+                        title="默认放行（accept）风险"
+                      />
+                    )}
+                    {cfg.dockerMode === "standard" && (
+                      <Alert
+                        color="warning"
+                        description="标准放行下容器桥可访问宿主机全部服务、任意已发布（-p）端口对任意来源放行。建议改用严格模式并按端口添加规则。"
+                        title="Docker 标准放行范围过宽"
+                      />
+                    )}
+                    {cfg.rules.some(
+                      (r) =>
+                        r.enabled &&
+                        r.action === "accept" &&
+                        !(sourcesTextMap[r.id] ?? r.sources.join(",")).trim() &&
+                        r.sourceNodeIds.length === 0 &&
+                        sshPorts.some((sp) =>
+                          r.port
+                            .split(",")
+                            .some((tok) => {
+                              const t = tok.trim();
+                              if (t.includes("-")) {
+                                const [a, b] = t.split("-").map(Number);
+                                return sp >= a && sp <= b;
+                              }
+                              return Number(t) === sp;
+                            }),
+                        ),
+                    ) && (
+                      <Alert
+                        color="warning"
+                        description={`SSH 端口（${sshPorts.join(", ")}）当前对任意来源放行（限流已按来源 IP 分桶，不会互相饿死）。建议在 SSH 规则的来源里填你的管理 IP/CIDR 或选择节点白名单。`}
+                        title="SSH 对任意来源开放"
+                      />
+                    )}
+                    {cfg.localForwards.some(
+                      (lf) =>
+                        lf.enabled &&
+                        (lf.toPort === 6365 ||
+                          (lf.toPort >= 29100 && lf.toPort <= 29200) ||
+                          sshPorts.includes(lf.toPort)),
+                    ) && (
+                      <Alert
+                        color="danger"
+                        description="有本机端口转发重定向到 SSH / 面板（6365）/ 内核 stats（29100-29200）敏感端口。任意来源转发到面板/stats 会被拒绝；请确认来源限制足够严格。"
+                        title="本机转发指向敏感端口"
+                      />
+                    )}
 
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                       <Input
@@ -1089,7 +1153,7 @@ export function NodeFirewallModal({
                         {managedPorts.map((mp, idx) => (
                           <Chip
                             key={`${mp.protocol}-${mp.port}-${idx}`}
-                            color="primary"
+                            color={mp.source.includes("ACME") ? "warning" : "primary"}
                             size="sm"
                             variant="flat"
                           >
@@ -1099,6 +1163,10 @@ export function NodeFirewallModal({
                               </span>
                               <span className="text-[11px] opacity-80">
                                 {mp.source}
+                                {mp.listenAddrs?.length
+                                  ? ` · 仅 ${mp.listenAddrs.join(",")}`
+                                  : ""}
+                                {mp.expiresAtMs ? " · 临时" : ""}
                               </span>
                             </span>
                           </Chip>

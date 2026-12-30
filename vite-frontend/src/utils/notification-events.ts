@@ -35,6 +35,11 @@ export const NODE_NOTIFY_EVENTS = [
     description: "Xray / sing-box / Snell / Mieru 报错时提醒",
   },
   {
+    key: "firewall_error",
+    label: "宿主机防火墙异常",
+    description: "已确认防火墙恢复/同步失败（可能 fail-open）时提醒，恢复时也通知",
+  },
+  {
     key: "node_expiry",
     label: "服务器即将到期",
     description: "到期前 3 天提醒一次",
