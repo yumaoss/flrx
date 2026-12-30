@@ -127,6 +127,44 @@ fn error_tier_text(text: &str) -> String {
         .join("；")
 }
 
+/// The `last_error` rewrite a firewall GET may persist.
+/// Warning segments are stripped only when the structured
+/// snapshot was actually stored this GET: during a pending
+/// candidate (snapshot deliberately not stored — candidate
+/// warnings must not badge), a plan-build failure, or a
+/// disabled/unconfirmed row, the legacy warning segments in
+/// `last_error` are their only durable copy, so stripping
+/// them would make the warning vanish after a pending
+/// rollback instead of reappearing under the confirmed
+/// config. When the snapshot is not stored the legacy
+/// segments are retained verbatim (display still partitions
+/// them out of the error tier).
+fn cleaned_last_error_for_get(
+    last_error: &str,
+    legacy_warning_segments: &[String],
+    snapshot_stored: bool,
+    ssh_key_only: bool,
+) -> String {
+    let cleaned = error_tier_text(last_error);
+    if snapshot_stored {
+        return if ssh_key_only {
+            filter_ssh_any_source_warning_text(&cleaned)
+        } else {
+            cleaned
+        };
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if !cleaned.is_empty() {
+        parts.push(cleaned);
+    }
+    for segment in legacy_warning_segments {
+        if !parts.iter().any(|p| p == segment) {
+            parts.push(segment.clone());
+        }
+    }
+    parts.join("；")
+}
+
 /// Descriptors of the ACME HTTP-01 inbounds behind the
 /// aggregated 80/tcp managed opening, for acknowledgement
 /// fingerprint binding: adding/removing/renaming an ACME
@@ -226,12 +264,18 @@ fn prune_warning_acks(
 /// longer present (see `prune_warning_acks`). Best-effort: a
 /// failed snapshot write must not fail the firewall
 /// operation itself.
-fn store_warning_snapshot(conn: &Connection, node_id: i64, warnings: &[FirewallWarning]) {
+/// Returns whether the snapshot row was actually written —
+/// callers that would strip legacy warning segments from
+/// `last_error` on the assumption the snapshot now holds
+/// them must check this.
+fn store_warning_snapshot(conn: &Connection, node_id: i64, warnings: &[FirewallWarning]) -> bool {
     let json = serde_json::to_string(warnings).unwrap_or_else(|_| "[]".into());
-    let _ = conn.execute(
-        "UPDATE node_firewall SET last_warnings_json = ?1 WHERE node_id = ?2",
-        params![json, node_id],
-    );
+    let stored = conn
+        .execute(
+            "UPDATE node_firewall SET last_warnings_json = ?1 WHERE node_id = ?2",
+            params![json, node_id],
+        )
+        .is_ok();
     if let Ok(raw) = conn.query_row(
         "SELECT COALESCE(warning_acks_json, '') FROM node_firewall WHERE node_id = ?1",
         params![node_id],
@@ -247,6 +291,7 @@ fn store_warning_snapshot(conn: &Connection, node_id: i64, warnings: &[FirewallW
             );
         }
     }
+    stored
 }
 
 /// Warning kinds whose computation depends on the probed SSH
@@ -2573,19 +2618,22 @@ pub async fn node_firewall_get(
         // Snapshot only the confirmed config's warning set: a
         // pending candidate's warnings must not badge the node
         // before confirmation.
-        if warnings_computed
+        let snapshot_stored = warnings_computed
             && active_pending.is_none()
             && effective_row.enabled
             && effective_row.confirmed
-        {
-            store_warning_snapshot(&conn, node_id, &structured_warnings);
-        }
-        let cleaned = error_tier_text(&effective_row.last_error);
-        let cleaned = if ssh_state.is_key_only() {
-            filter_ssh_any_source_warning_text(&cleaned)
-        } else {
-            cleaned
-        };
+            && store_warning_snapshot(&conn, node_id, &structured_warnings);
+        // Strip legacy warning segments from last_error only
+        // when the snapshot now holds them; with a pending
+        // candidate (or no snapshot for any other reason) they
+        // must survive in last_error so a pending rollback
+        // does not make the warning disappear.
+        let cleaned = cleaned_last_error_for_get(
+            &effective_row.last_error,
+            &legacy_warning_segments,
+            snapshot_stored,
+            ssh_state.is_key_only(),
+        );
         if cleaned != effective_row.last_error {
             let _ = conn.execute(
                 "UPDATE node_firewall SET last_error = ?1 WHERE node_id = ?2",
@@ -4005,6 +4053,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn get_pending_candidate_keeps_legacy_warning_until_snapshot_stored() {
+        // Legacy warning segment still only in last_error.
+        let legacy = "ACME HTTP-01 需要 80/tcp 对任意来源永久放行（证书续期时机由内核决定，无法只在校验窗口开放）；不需要时请改用 DNS-01 验证";
+        let last_error = format!("启动恢复防火墙失败: x；{legacy}");
+        let (_errors, legacy_segments, _notices) = partition_firewall_segments(&last_error);
+        assert_eq!(legacy_segments.len(), 1, "{legacy_segments:?}");
+        // Pending candidate GET: snapshot deliberately not
+        // stored, so the legacy segment must survive in
+        // last_error (a pending rollback must not make the
+        // warning disappear), while the error tier remains.
+        let cleaned = cleaned_last_error_for_get(&last_error, &legacy_segments, false, false);
+        assert!(cleaned.contains("启动恢复防火墙失败: x"), "{cleaned}");
+        let (_e, warnings_after, _n) = partition_firewall_segments(&cleaned);
+        assert_eq!(warnings_after, legacy_segments);
+        // Idempotent: a second pending GET rewrites nothing.
+        let (_e, segments2, _n) = partition_firewall_segments(&cleaned);
+        assert_eq!(
+            cleaned_last_error_for_get(&cleaned, &segments2, false, false),
+            cleaned
+        );
+        // After rollback the confirmed-config GET stores the
+        // snapshot; only then is the legacy segment stripped
+        // from last_error.
+        let cleaned = cleaned_last_error_for_get(&cleaned, &legacy_segments, true, false);
+        assert_eq!(cleaned, "启动恢复防火墙失败: x");
+        // Key-only SSH legacy segment: retained while no
+        // snapshot, stripped once stored.
+        let ssh_legacy = "规则「ssh」将 SSH 端口 52021 对任意来源放行且未配置限流";
+        let (_e, ssh_segments, _n) = partition_firewall_segments(ssh_legacy);
+        assert_eq!(ssh_segments.len(), 1, "{ssh_segments:?}");
+        assert_eq!(
+            cleaned_last_error_for_get(ssh_legacy, &ssh_segments, false, true),
+            ssh_legacy
+        );
+        assert_eq!(
+            cleaned_last_error_for_get(ssh_legacy, &ssh_segments, true, true),
+            ""
+        );
+    }
 
     #[test]
     fn warning_snapshot_merge_retains_unrecomputed_and_prunes_acks() {

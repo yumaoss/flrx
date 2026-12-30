@@ -439,7 +439,7 @@ pub fn classify_sshd_t_failure(stderr: &str) -> SshAuthProbeError {
         return SshAuthProbeError::new(
             "probe_key_invalid",
             with_excerpt(
-                "agent 的一次性探针 host key 无法被 sshd 加载（文件损坏或权限异常）；删除 agent 数据目录中的 sshd-probe-hostkey 后刷新检测会自动重新生成"
+                "agent 的一次性探针 host key 无法被 sshd 加载（文件损坏或权限异常）；agent 会自动重新生成一次并重试，仍失败请检查 agent 数据目录权限"
                     .to_string(),
             ),
         );
@@ -578,6 +578,33 @@ pub fn sshd_t_failure_allows_config_fallback(code: &str) -> bool {
             // is sshd-valid, so resolving from it is sound.
             | "auth_fields_missing"
     )
+}
+
+/// Whether the config fallback判定 may run given BOTH sshd -T
+/// attempts: the plain run (`plain_code`, `None` when it
+/// succeeded or was never retried past a missing/spawn-failed
+/// sshd) and the final reported failure (`final_code`, from
+/// the probe-key retry or probe-key generation). A probe-key
+/// failure (`probe_key_failed` / `probe_key_invalid`) says
+/// nothing about the config, so it is neutral: the plain
+/// error decides — if the plain run already rejected the
+/// config (`config_syntax` etc.), a probe-key failure on the
+/// retry must not launder that into a fallback判定. Any
+/// other final failure must itself be fallback-eligible, and
+/// a non-eligible plain error vetoes regardless of how the
+/// retry classified.
+pub fn sshd_t_fallback_allowed(plain_code: Option<&str>, final_code: &str) -> bool {
+    let probe_key = matches!(final_code, "probe_key_failed" | "probe_key_invalid");
+    let plain_ok = plain_code.is_none_or(|c| {
+        sshd_t_failure_allows_config_fallback(c)
+            && !matches!(c, "probe_key_failed" | "probe_key_invalid")
+    });
+    if probe_key {
+        // Neutral final: only a fallback-eligible plain error
+        // (privsep/host-key/permission) permits the判定.
+        return plain_code.is_some() && plain_ok;
+    }
+    plain_ok && sshd_t_failure_allows_config_fallback(final_code)
 }
 
 /// Split one sshd_config line into `(keyword, value)` with sshd
@@ -4140,6 +4167,39 @@ mod tests {
         ] {
             assert!(!sshd_t_failure_allows_config_fallback(code), "{code}");
         }
+        // Two-attempt gate: a probe-key failure on the retry is
+        // neutral — the plain error decides. A plain
+        // config_syntax must not be laundered into a fallback
+        //判定 by probe_key_failed/probe_key_invalid.
+        for plain in ["privsep_dir_missing", "host_key", "permission"] {
+            for fin in ["probe_key_failed", "probe_key_invalid"] {
+                assert!(sshd_t_fallback_allowed(Some(plain), fin), "{plain}/{fin}");
+            }
+        }
+        for plain in [
+            "config_syntax",
+            "config_unreadable",
+            "sshd_not_found",
+            "spawn_failed",
+            "unknown",
+        ] {
+            for fin in ["probe_key_failed", "probe_key_invalid", "permission"] {
+                assert!(!sshd_t_fallback_allowed(Some(plain), fin), "{plain}/{fin}");
+            }
+        }
+        // Retry revealing a config problem vetoes even when the
+        // plain failure was fallback-eligible.
+        assert!(!sshd_t_fallback_allowed(Some("host_key"), "config_syntax"));
+        assert!(sshd_t_fallback_allowed(
+            Some("host_key"),
+            "privsep_dir_missing"
+        ));
+        // No plain error: auth_fields_missing (sshd -T ran,
+        // config accepted) may fall back; a bare probe-key
+        // failure without a plain error may not.
+        assert!(sshd_t_fallback_allowed(None, "auth_fields_missing"));
+        assert!(!sshd_t_fallback_allowed(None, "probe_key_failed"));
+        assert!(!sshd_t_fallback_allowed(None, "config_syntax"));
         // stderr excerpt strips control/bidi characters.
         let e = classify_sshd_t_failure("boom\u{1b}[31m\u{202e}evil\u{7}\n");
         assert!(

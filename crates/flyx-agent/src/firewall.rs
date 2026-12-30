@@ -10,11 +10,11 @@ use flyx_common::firewall::{
     classify_sshd_t_failure, config_uncovered_ssh_ports, firewall_risk_warnings,
     parse_cidr_or_ip, parse_port_expr, parse_sshd_t_ssh_auth, partition_firewall_segments,
     render_firewall_script, resolve_sshd_config_auth, sanitize_stderr_excerpt,
-    scan_sshd_config_match_password, split_sshd_arguments,
+    scan_sshd_config_match_password, split_sshd_arguments, sshd_t_fallback_allowed,
     sshd_t_failure_allows_config_fallback, ssh_auth_key_only, unresolved_source_warnings,
-    validate_firewall_plan, FirewallApplyResult,
-    FirewallConfig, FirewallHostProbe, FirewallPlan, SshAuthProbe, SshAuthProbeError,
-    SshdConfigSegment, MAX_CONFIRM_TIMEOUT_SECS, MIN_CONFIRM_TIMEOUT_SECS,
+    validate_firewall_plan, FirewallApplyResult, FirewallConfig, FirewallHostProbe,
+    FirewallPlan, SshAuthProbe, SshAuthProbeError, SshdConfigSegment,
+    MAX_CONFIRM_TIMEOUT_SECS, MIN_CONFIRM_TIMEOUT_SECS,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -2428,20 +2428,45 @@ fn detect_ssh_with_source(probe_dir: &Path) -> SshDetection {
     // retry succeeds; when both fail, the retry's stderr is
     // the diagnostic one (host keys already taken care of).
     let mut sshd_t_output: Option<String> = None;
+    // The plain run's error is kept alongside the retry's: it
+    // decides whether a probe-key failure may fall back to
+    // config判定 (a plain config_syntax must not be laundered
+    // by probe_key_failed/probe_key_invalid) and is reported
+    // when it is the more fundamental failure.
+    let mut plain_error: Option<SshAuthProbeError> = None;
     match run_sshd_t(None) {
         Ok(text) => sshd_t_output = Some(text),
         Err(plain_err) => {
             if plain_err.code == "sshd_not_found" || plain_err.code == "spawn_failed" {
                 probe_error = Some(plain_err);
             } else {
-                match ensure_sshd_probe_hostkey(probe_dir) {
-                    Ok(probe_key) => match run_sshd_t(Some(&probe_key)) {
+                plain_error = Some(plain_err);
+                match ensure_sshd_probe_hostkey_existed(probe_dir) {
+                    Ok((probe_key, existed)) => match run_sshd_t(Some(&probe_key)) {
                         Ok(text) => sshd_t_output = Some(text),
+                        Err(retry_err) if retry_err.code == "probe_key_invalid" && existed => {
+                            // Pre-existing probe key is corrupt /
+                            // unloadable: regenerate it once and
+                            // retry, instead of leaving detection
+                            // broken until manual deletion.
+                            match regenerate_sshd_probe_hostkey(probe_dir) {
+                                Ok(probe_key) => match run_sshd_t(Some(&probe_key)) {
+                                    Ok(text) => sshd_t_output = Some(text),
+                                    Err(retry_err) => probe_error = Some(retry_err),
+                                },
+                                Err(key_err) => probe_error = Some(key_err),
+                            }
+                        }
                         Err(retry_err) => probe_error = Some(retry_err),
                     },
                     Err(key_err) => probe_error = Some(key_err),
                 }
             }
+        }
+    }
+    if sshd_t_output.is_none() {
+        if let (Some(plain), Some(final_err)) = (plain_error.clone(), probe_error.take()) {
+            probe_error = Some(reported_probe_error(plain, final_err));
         }
     }
     if let Some(text) = &sshd_t_output {
@@ -2504,9 +2529,15 @@ fn detect_ssh_with_source(probe_dir: &Path) -> SshDetection {
             ));
         }
     } else {
-        let fallback_allowed = probe_error
-            .as_ref()
-            .is_some_and(|e| sshd_t_failure_allows_config_fallback(&e.code));
+        // Gate on BOTH attempts: probe_key_failed/invalid is
+        // neutral and defers to the plain error (only a plain
+        // privsep/host-key/permission failure permits判定; a
+        // plain config_syntax etc. vetoes). The reported
+        // probe_error may already be the plain error merged
+        // back in, so pass plain_error explicitly.
+        let fallback_allowed = probe_error.as_ref().is_some_and(|e| {
+            sshd_t_fallback_allowed(plain_error.as_ref().map(|p| p.code.as_str()), &e.code)
+        });
         let segments = collect_sshd_config_auth_segments();
         let outcome = resolve_sshd_config_auth(&segments);
         if fallback_allowed {
@@ -2574,6 +2605,35 @@ fn detect_ssh_with_source(probe_dir: &Path) -> SshDetection {
     }
 }
 
+/// Which failure to report when both sshd -T attempts failed.
+/// A probe-key failure on the retry is the diagnostic one
+/// only when the plain failure was itself fallback-eligible
+/// (host key / privsep / permission — the retry was the
+/// expected remedy). When the plain run already rejected the
+/// config (config_syntax, config_unreadable, unknown, ...),
+/// that is the fundamental failure: report it, with the
+/// probe-key failure appended, instead of letting
+/// probe_key_failed/probe_key_invalid hide it.
+fn reported_probe_error(
+    plain: SshAuthProbeError,
+    final_err: SshAuthProbeError,
+) -> SshAuthProbeError {
+    let probe_key = matches!(
+        final_err.code.as_str(),
+        "probe_key_failed" | "probe_key_invalid"
+    );
+    if probe_key && !sshd_t_failure_allows_config_fallback(&plain.code) {
+        return SshAuthProbeError::new(
+            &plain.code,
+            format!(
+                "{}（探针 host key 重试亦失败：{}）",
+                plain.message, final_err.message
+            ),
+        );
+    }
+    final_err
+}
+
 /// Throwaway host key used only so a non-root agent can run
 /// `sshd -T -h <key>` (see detect_ssh_with_source). Generated
 /// once into the agent data dir (0600, agent-owned, clearly
@@ -2582,14 +2642,62 @@ fn detect_ssh_with_source(probe_dir: &Path) -> SshDetection {
 /// probes cannot race ssh-keygen's overwrite prompt. Failure
 /// carries its concrete reason for the panel instead of a
 /// silent unknown.
-fn ensure_sshd_probe_hostkey(dir: &Path) -> Result<PathBuf, SshAuthProbeError> {
+fn probe_hostkey_lock() -> &'static std::sync::Mutex<()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let fail = |message: String| SshAuthProbeError::new("probe_key_failed", message);
+    &LOCK
+}
+
+fn ensure_sshd_probe_hostkey(dir: &Path) -> Result<PathBuf, SshAuthProbeError> {
+    ensure_sshd_probe_hostkey_existed(dir).map(|(path, _)| path)
+}
+
+/// Like `ensure_sshd_probe_hostkey`, also reporting whether
+/// the key already existed (a pre-existing key sshd refuses
+/// to load is corrupt and gets regenerated once; a freshly
+/// generated one failing is a permissions/environment issue
+/// regeneration would not fix).
+fn ensure_sshd_probe_hostkey_existed(dir: &Path) -> Result<(PathBuf, bool), SshAuthProbeError> {
+    let _guard = probe_hostkey_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let path = dir.join("sshd-probe-hostkey");
     if path.is_file() {
-        return Ok(path);
+        return Ok((path, true));
     }
+    generate_sshd_probe_hostkey(dir).map(|path| (path, false))
+}
+
+/// Delete a corrupt pre-existing probe key and generate a
+/// fresh one, under the same lock so parallel probes cannot
+/// race the remove/generate pair.
+fn regenerate_sshd_probe_hostkey(dir: &Path) -> Result<PathBuf, SshAuthProbeError> {
+    let _guard = probe_hostkey_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let path = dir.join("sshd-probe-hostkey");
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(SshAuthProbeError::new(
+                "probe_key_failed",
+                format!(
+                    "无法删除损坏的 sshd 探针 host key {} 以重新生成: {e}",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    let _ = std::fs::remove_file(dir.join("sshd-probe-hostkey.pub"));
+    generate_sshd_probe_hostkey(dir)
+}
+
+/// Generate the probe key; caller holds `probe_hostkey_lock`
+/// and has removed any pre-existing key file (ssh-keygen
+/// would otherwise prompt to overwrite).
+fn generate_sshd_probe_hostkey(dir: &Path) -> Result<PathBuf, SshAuthProbeError> {
+    let fail = |message: String| SshAuthProbeError::new("probe_key_failed", message);
+    let path = dir.join("sshd-probe-hostkey");
     std::fs::create_dir_all(dir).map_err(|e| {
         fail(format!(
             "无法创建 agent 数据目录 {} 以生成 sshd 探针 host key: {e}",
@@ -2785,9 +2893,24 @@ fn walk_sshd_config_file(
 
 /// Whether a glob pattern is malformed in a way glob(7)
 /// would treat differently than this walker (unclosed or
-/// empty character class, trailing escape): the chain is
-/// then undeterminable rather than partially read.
+/// empty character class, trailing escape), or uses a form
+/// this walker cannot faithfully expand: a trailing slash
+/// (glob returns directories only, this walker would read
+/// files), a POSIX character class / collating / equivalence
+/// construct (`[[:alpha:]]`, `[[.ch.]]`, `[[=a=]]` — the
+/// class parser here would misread them), or an explicit-dot
+/// filename component (`[.]hidden.conf`, `[.a]hidden` — the
+/// leading-dot rule interaction is not reproduced). The
+/// chain is then undeterminable (unknown/incomplete) rather
+/// than partially read, over-read, or silently skipped.
 fn sshd_glob_malformed(pattern: &str) -> bool {
+    if pattern.ends_with('/') {
+        return true;
+    }
+    let filename = pattern.rsplit('/').next().unwrap_or(pattern);
+    if filename.starts_with("[.") {
+        return true;
+    }
     let chars: Vec<char> = pattern.chars().collect();
     let mut i = 0;
     while i < chars.len() {
@@ -2815,6 +2938,16 @@ fn sshd_glob_malformed(pattern: &str) -> bool {
                 if j >= chars.len() || j == start {
                     return true;
                 }
+                // POSIX class/collating/equivalence construct
+                // inside the class (`[[:alpha:]]` scans here
+                // as class content `[:alpha:`): cannot expand
+                // faithfully, never misread as literal chars.
+                if chars[start..j]
+                    .windows(2)
+                    .any(|w| w[0] == '[' && matches!(w[1], ':' | '.' | '='))
+                {
+                    return true;
+                }
                 i = j + 1;
             }
             _ => i += 1,
@@ -2825,6 +2958,47 @@ fn sshd_glob_malformed(pattern: &str) -> bool {
 
 fn sshd_glob_has_meta(name: &str) -> bool {
     name.contains(['*', '?', '[', '\\'])
+}
+
+/// Collect glob hits from directory entries, reporting
+/// whether the listing was faithful. A `read_dir` entry
+/// error or a non-UTF-8 filename makes it unfaithful: sshd's
+/// glob operates on bytes and could match such an entry
+/// (e.g. a non-UTF-8 `*.conf` drop-in), so silently skipping
+/// it could miss a file sshd reads. Hits found are still
+/// returned (sorted, as sshd expands) so callers can scan
+/// what is readable while marking the chain
+/// unknown/incomplete.
+fn glob_hits_from_entries(
+    entries: impl IntoIterator<Item = Result<(std::ffi::OsString, PathBuf), ()>>,
+    name_pattern: &str,
+) -> (Vec<PathBuf>, bool) {
+    let mut hits = Vec::new();
+    let mut faithful = true;
+    for entry in entries {
+        match entry {
+            Ok((file_name, path)) => match file_name.to_str() {
+                Some(name) => {
+                    if wildcard_match(name_pattern, name) {
+                        hits.push(path);
+                    }
+                }
+                None => faithful = false,
+            },
+            Err(()) => faithful = false,
+        }
+    }
+    hits.sort();
+    (hits, faithful)
+}
+
+/// `glob_hits_from_entries` over a real directory listing.
+fn read_dir_glob_hits(dir: &Path, name_pattern: &str) -> std::io::Result<(Vec<PathBuf>, bool)> {
+    let rd = std::fs::read_dir(dir)?;
+    Ok(glob_hits_from_entries(
+        rd.map(|e| e.map(|e| (e.file_name(), e.path())).map_err(|_| ())),
+        name_pattern,
+    ))
 }
 
 fn expand_sshd_include_for_auth(
@@ -2870,20 +3044,18 @@ fn expand_sshd_include_for_auth(
         unreadable(segments);
         return;
     }
-    match std::fs::read_dir(dir) {
-        Ok(rd) => {
-            let mut hits: Vec<PathBuf> = rd
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| wildcard_match(name, n))
-                })
-                .collect();
-            hits.sort();
+    match read_dir_glob_hits(dir, name) {
+        Ok((hits, faithful)) => {
             for hit in hits {
                 walk_sshd_config_file(&hit, false, conditional, depth + 1, stack, segments);
+            }
+            if !faithful {
+                // Entry error / non-UTF-8 filename in the
+                // include directory: sshd's byte glob could
+                // match an entry this walker cannot name, so
+                // the chain is undeterminable, never silently
+                // partial.
+                unreadable(segments);
             }
         }
         // A nonexistent include directory matches nothing,
@@ -2923,18 +3095,13 @@ fn collect_sshd_config_files_from(main: &Path, seed_dropin_dir: bool) -> SshdCon
     // (its Match blocks are inside the file).
     let mut queue: Vec<(PathBuf, bool, usize)> = vec![(main.to_path_buf(), false, 0)];
     if seed_dropin_dir {
-        match std::fs::read_dir("/etc/ssh/sshd_config.d") {
-            Ok(rd) => {
-                let mut files: Vec<PathBuf> = rd
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| wildcard_match("*.conf", n))
-                    })
-                    .collect();
-                files.sort();
+        match read_dir_glob_hits(Path::new("/etc/ssh/sshd_config.d"), "*.conf") {
+            Ok((files, faithful)) => {
+                if !faithful {
+                    // Entry error / non-UTF-8 filename: a
+                    // drop-in sshd reads may be unscanned.
+                    complete = false;
+                }
                 queue.extend(files.into_iter().map(|f| (f, false, 0)));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -2971,13 +3138,12 @@ fn collect_sshd_config_files_from(main: &Path, seed_dropin_dir: bool) -> SshdCon
             complete = false;
         } else {
             for (pattern, include_conditional) in &scan.includes {
-                match expand_sshd_include_pattern(pattern) {
-                    Some(targets) => {
-                        for target in targets {
-                            queue.push((target, *include_conditional, depth + 1));
-                        }
-                    }
-                    None => complete = false,
+                let (targets, faithful) = expand_sshd_include_pattern(pattern);
+                if !faithful {
+                    complete = false;
+                }
+                for target in targets {
+                    queue.push((target, *include_conditional, depth + 1));
                 }
             }
         }
@@ -2989,44 +3155,40 @@ fn collect_sshd_config_files_from(main: &Path, seed_dropin_dir: bool) -> SshdCon
     }
 }
 
-/// Expand one Include pattern for the union scan. `None` =
-/// cannot faithfully expand (malformed glob, glob in a
-/// directory component, unreadable include directory): the
-/// scan is incomplete, never silently partial. A glob whose
-/// directory does not exist matches nothing, like sshd.
-fn expand_sshd_include_pattern(pattern: &str) -> Option<Vec<PathBuf>> {
+/// Expand one Include pattern for the union scan, returning
+/// `(targets, faithful)`. Unfaithful = cannot faithfully
+/// expand (malformed glob incl. trailing slash / POSIX class
+/// / explicit-dot component, glob in a directory component,
+/// unreadable include directory, entry error or non-UTF-8
+/// filename in it): the scan is incomplete, never silently
+/// partial; readable hits are still returned for scanning.
+/// A glob whose directory does not exist matches nothing,
+/// like sshd.
+fn expand_sshd_include_pattern(pattern: &str) -> (Vec<PathBuf>, bool) {
     if sshd_glob_malformed(pattern) {
-        return None;
+        return (Vec::new(), false);
     }
     let path = if Path::new(pattern).is_absolute() {
         PathBuf::from(pattern)
     } else {
         Path::new("/etc/ssh").join(pattern)
     };
-    let name = path.file_name().and_then(|n| n.to_str())?;
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return (Vec::new(), false);
+    };
     if !sshd_glob_has_meta(name) {
-        return Some(vec![path]);
+        return (vec![path], true);
     }
-    let dir = path.parent()?;
+    let Some(dir) = path.parent() else {
+        return (Vec::new(), false);
+    };
     if sshd_glob_has_meta(&dir.to_string_lossy()) {
-        return None;
+        return (Vec::new(), false);
     }
-    match std::fs::read_dir(dir) {
-        Ok(rd) => {
-            let mut hits: Vec<PathBuf> = rd
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| wildcard_match(name, n))
-                })
-                .collect();
-            hits.sort();
-            Some(hits)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
-        Err(_) => None,
+    match read_dir_glob_hits(dir, name) {
+        Ok((hits, faithful)) => (hits, faithful),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), true),
+        Err(_) => (Vec::new(), false),
     }
 }
 
@@ -3036,75 +3198,121 @@ fn expand_sshd_include_pattern(pattern: &str) -> Option<Vec<PathBuf>> {
 /// leading `.` in the filename is matched only by an explicit
 /// `.` in the pattern (so `*.conf` never reads `.hidden.conf`
 /// or `.conf`, exactly like sshd).
+///
+/// Iterative DP over pattern tokens × filename characters —
+/// O(tokens × chars), never the exponential backtracking a
+/// recursive `*` split gives on a many-`*` pattern against a
+/// long filename (an Include pattern is operator config, but
+/// a pathological one must not hang detection).
 fn wildcard_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     if t.first() == Some(&'.') && p.first() != Some(&'.') {
         return false;
     }
-    fn class_match(p: &[char], start: usize, c: char) -> Option<(bool, usize)> {
-        // p[start] == '['; returns (matched, index past ']').
-        let mut i = start + 1;
-        let negate = i < p.len() && (p[i] == '!' || p[i] == '^');
-        if negate {
-            i += 1;
-        }
-        let mut matched = false;
-        let mut first = true;
-        while i < p.len() {
-            if p[i] == ']' && !first {
-                return Some((matched != negate, i + 1));
+    enum Token {
+        Star,
+        Any,
+        Lit(char),
+        /// (negate, inclusive ranges; single chars are
+        /// degenerate ranges).
+        Class(bool, Vec<(char, char)>),
+    }
+    impl Token {
+        fn matches(&self, c: char) -> bool {
+            match self {
+                Token::Any => true,
+                Token::Lit(l) => *l == c,
+                Token::Class(negate, ranges) => {
+                    ranges.iter().any(|(lo, hi)| *lo <= c && c <= *hi) != *negate
+                }
+                Token::Star => false,
             }
-            first = false;
-            if p[i] == '\\' && i + 1 < p.len() {
-                if p[i + 1] == c {
-                    matched = true;
-                }
-                i += 2;
-            } else if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
-                if p[i] <= c && c <= p[i + 2] {
-                    matched = true;
-                }
-                i += 3;
-            } else {
-                if p[i] == c {
-                    matched = true;
+        }
+    }
+    // Tokenize; a malformed class degrades to a literal '['
+    // (callers reject malformed patterns before here).
+    let mut tokens: Vec<Token> = Vec::new();
+    let mut i = 0;
+    while i < p.len() {
+        match p[i] {
+            '*' => {
+                if !matches!(tokens.last(), Some(Token::Star)) {
+                    tokens.push(Token::Star);
                 }
                 i += 1;
             }
-        }
-        None
-    }
-    fn rec(p: &[char], t: &[char]) -> bool {
-        if p.is_empty() {
-            return t.is_empty();
-        }
-        match p[0] {
-            '*' => {
-                // Collapse consecutive stars; try every split.
-                let rest = &p[p.iter().take_while(|c| **c == '*').count()..];
-                (0..=t.len()).any(|n| rec(rest, &t[n..]))
+            '?' => {
+                tokens.push(Token::Any);
+                i += 1;
             }
-            '?' => !t.is_empty() && rec(&p[1..], &t[1..]),
-            '\\' if p.len() > 1 => {
-                !t.is_empty() && t[0] == p[1] && rec(&p[2..], &t[1..])
+            '\\' if i + 1 < p.len() => {
+                tokens.push(Token::Lit(p[i + 1]));
+                i += 2;
             }
             '[' => {
-                if t.is_empty() {
-                    return false;
+                let mut j = i + 1;
+                let negate = j < p.len() && (p[j] == '!' || p[j] == '^');
+                if negate {
+                    j += 1;
                 }
-                match class_match(p, 0, t[0]) {
-                    Some((true, next)) => rec(&p[next..], &t[1..]),
-                    Some((false, _)) => false,
-                    // Malformed class: literal '[' (callers
-                    // reject malformed patterns before here).
-                    None => t[0] == '[' && rec(&p[1..], &t[1..]),
+                let mut ranges: Vec<(char, char)> = Vec::new();
+                let mut first = true;
+                let mut closed = false;
+                while j < p.len() {
+                    if p[j] == ']' && !first {
+                        closed = true;
+                        j += 1;
+                        break;
+                    }
+                    first = false;
+                    if p[j] == '\\' && j + 1 < p.len() {
+                        ranges.push((p[j + 1], p[j + 1]));
+                        j += 2;
+                    } else if j + 2 < p.len() && p[j + 1] == '-' && p[j + 2] != ']' {
+                        ranges.push((p[j], p[j + 2]));
+                        j += 3;
+                    } else {
+                        ranges.push((p[j], p[j]));
+                        j += 1;
+                    }
+                }
+                if closed {
+                    tokens.push(Token::Class(negate, ranges));
+                    i = j;
+                } else {
+                    tokens.push(Token::Lit('['));
+                    i += 1;
                 }
             }
-            c => !t.is_empty() && t[0] == c && rec(&p[1..], &t[1..]),
+            c => {
+                tokens.push(Token::Lit(c));
+                i += 1;
+            }
         }
     }
-    rec(&p, &t)
+    // dp[j] = tokens processed so far match t[..j].
+    let mut dp = vec![false; t.len() + 1];
+    dp[0] = true;
+    for token in &tokens {
+        let mut next = vec![false; t.len() + 1];
+        match token {
+            Token::Star => {
+                // Star matches empty (dp[j]) or consumes one
+                // more char (next[j-1]).
+                for j in 0..=t.len() {
+                    next[j] = dp[j] || (j > 0 && next[j - 1]);
+                }
+            }
+            _ => {
+                for j in 1..=t.len() {
+                    next[j] = dp[j - 1] && token.matches(t[j - 1]);
+                }
+            }
+        }
+        dp = next;
+    }
+    dp[t.len()]
 }
 
 fn scan_network_interfaces() -> (Vec<String>, Vec<String>) {
@@ -3484,6 +3692,41 @@ mod tests {
         assert!(sshd_glob_malformed("[]"));
         assert!(!sshd_glob_malformed("[0-9]*.conf"));
         assert!(!sshd_glob_malformed("*.conf"));
+        // Residual glob forms this walker cannot faithfully
+        // expand are malformed (unknown/incomplete), never
+        // partially read: explicit-dot component, POSIX
+        // class/collating/equivalence, trailing slash.
+        assert!(sshd_glob_malformed("[.]hidden.conf"));
+        assert!(sshd_glob_malformed("/etc/ssh/sshd_config.d/[.]hidden.conf"));
+        assert!(sshd_glob_malformed("[.a]hidden.conf"));
+        assert!(sshd_glob_malformed("[[:alpha:]]*.conf"));
+        assert!(sshd_glob_malformed("/etc/ssh/[[:digit:]]0-*.conf"));
+        assert!(sshd_glob_malformed("[[.ch.]]*.conf"));
+        assert!(sshd_glob_malformed("[[=a=]]*.conf"));
+        assert!(sshd_glob_malformed("*.conf/"));
+        assert!(sshd_glob_malformed("/etc/ssh/sshd_config.d/"));
+        assert!(sshd_glob_malformed("10-key-only.conf/"));
+        // Ordinary classes containing a dot stay faithful.
+        assert!(!sshd_glob_malformed("a[.]conf"));
+        assert!(!sshd_glob_malformed("[a.]x.conf"));
+        assert!(wildcard_match("a[.]conf", "a.conf"));
+    }
+
+    #[test]
+    fn wildcard_match_many_stars_long_name_no_exponential() {
+        // Regression: recursive *-split backtracking explodes
+        // on many stars against a long non-matching name; the
+        // DP matcher must answer immediately.
+        let pattern = "*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b";
+        let text = "a".repeat(255);
+        let started = std::time::Instant::now();
+        assert!(!wildcard_match(pattern, &text));
+        assert!(wildcard_match("*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*", &text));
+        assert!(!wildcard_match(
+            &format!("{}y", "*x".repeat(64)),
+            &"x".repeat(200)
+        ));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]
@@ -3652,6 +3895,148 @@ mod tests {
                 .match_password_enabled
         }));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sshd_include_glob_residual_forms_unknown_and_incomplete() {
+        let dir = std::env::temp_dir().join(format!(
+            "flyx-sshd-glob-residual-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let drop = dir.join("sshd_config.d");
+        std::fs::create_dir_all(&drop).unwrap();
+        std::fs::write(drop.join(".hidden.conf"), "PasswordAuthentication yes\n").unwrap();
+        std::fs::write(
+            drop.join("10-key-only.conf"),
+            "PasswordAuthentication no\nKbdInteractiveAuthentication no\n",
+        )
+        .unwrap();
+        let main = dir.join("sshd_config");
+        let walk_auth = |main: &Path| {
+            let mut segments = Vec::new();
+            let mut stack = Vec::new();
+            walk_sshd_config_file(main, false, false, 0, &mut stack, &mut segments);
+            resolve_sshd_config_auth(&segments)
+        };
+        // Explicit-dot, POSIX-class and trailing-slash
+        // patterns: auth verdict unknown (never a guessed
+        // key-only from a partial read, never over-reading
+        // the dotfile / files behind a trailing slash), and
+        // the Match union scan incomplete — same caliber.
+        for pattern in [
+            format!("{}/[.]hidden.conf", drop.display()),
+            format!("{}/[[:alpha:]]*.conf", drop.display()),
+            format!("{}/*.conf/", drop.display()),
+            format!("{}/10-key-only.conf/", drop.display()),
+            format!("{}/", drop.display()),
+        ] {
+            std::fs::write(
+                &main,
+                format!(
+                    "Include {pattern}\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n"
+                ),
+            )
+            .unwrap();
+            assert!(walk_auth(&main).auth.is_none(), "{pattern}");
+            assert!(
+                !collect_sshd_config_files_from(&main, false).complete,
+                "{pattern}"
+            );
+        }
+        // Entry error / non-UTF-8 filename in the include
+        // directory: unfaithful listing, hits still returned.
+        let (hits, faithful) = glob_hits_from_entries(
+            vec![
+                Ok((
+                    std::ffi::OsString::from("10-key-only.conf"),
+                    drop.join("10-key-only.conf"),
+                )),
+                Err(()),
+            ],
+            "*.conf",
+        );
+        assert_eq!(hits.len(), 1);
+        assert!(!faithful);
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let non_utf8 = std::ffi::OsString::from_vec(vec![0xff, b'.', b'c', b'o', b'n', b'f']);
+            let (hits, faithful) = glob_hits_from_entries(
+                vec![Ok((non_utf8.clone(), drop.join(&non_utf8)))],
+                "*.conf",
+            );
+            assert!(hits.is_empty());
+            assert!(!faithful);
+            // Real non-UTF-8 drop-in sshd's byte glob would
+            // read via *.conf: auth unknown + scan incomplete,
+            // not silently skipped into a key-only verdict.
+            std::fs::write(drop.join(&non_utf8), "PasswordAuthentication yes\n").unwrap();
+            std::fs::write(
+                &main,
+                format!(
+                    "Include {}/*.conf\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n",
+                    drop.display()
+                ),
+            )
+            .unwrap();
+            assert!(walk_auth(&main).auth.is_none());
+            assert!(!collect_sshd_config_files_from(&main, false).complete);
+            let _ = std::fs::remove_file(drop.join(&non_utf8));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sshd_probe_key_regenerate_and_reported_error() {
+        // Corrupt pre-existing probe key: regeneration
+        // replaces it with a fresh valid key; ensure then
+        // reuses the regenerated one.
+        let dir = std::env::temp_dir().join(format!(
+            "flyx-sshd-probe-regen-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("sshd-probe-hostkey"), b"corrupt").unwrap();
+        let (path, existed) = ensure_sshd_probe_hostkey_existed(&dir).unwrap();
+        assert!(existed);
+        assert_eq!(std::fs::read(&path).unwrap(), b"corrupt");
+        let regenerated = regenerate_sshd_probe_hostkey(&dir).unwrap();
+        let content = std::fs::read(&regenerated).unwrap();
+        assert!(
+            content.starts_with(b"-----BEGIN OPENSSH PRIVATE KEY-----"),
+            "{}",
+            String::from_utf8_lossy(&content)
+        );
+        let (again, existed) = ensure_sshd_probe_hostkey_existed(&dir).unwrap();
+        assert!(existed);
+        assert_eq!(std::fs::read(&again).unwrap(), content);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Reported error: probe-key failure must not hide a
+        // plain config rejection; with a fallback-eligible
+        // plain error the probe-key failure is diagnostic.
+        let plain = SshAuthProbeError::new("config_syntax", "plain syntax".into());
+        let fin = SshAuthProbeError::new("probe_key_failed", "keygen failed".into());
+        let reported = reported_probe_error(plain, fin);
+        assert_eq!(reported.code, "config_syntax");
+        assert!(reported.message.contains("plain syntax"));
+        assert!(reported.message.contains("keygen failed"));
+        let plain = SshAuthProbeError::new("host_key", "no hostkeys".into());
+        let fin = SshAuthProbeError::new("probe_key_invalid", "bad probe key".into());
+        let reported = reported_probe_error(plain, fin);
+        assert_eq!(reported.code, "probe_key_invalid");
+        // Non-probe-key retry failure is reported as-is.
+        let plain = SshAuthProbeError::new("host_key", "no hostkeys".into());
+        let fin = SshAuthProbeError::new("config_syntax", "retry syntax".into());
+        assert_eq!(reported_probe_error(plain, fin).code, "config_syntax");
     }
 
     #[test]
