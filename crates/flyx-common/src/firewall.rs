@@ -233,7 +233,10 @@ pub struct FirewallApplyResult {
 }
 
 /// Effective sshd authentication methods from `sshd -T`
-/// (global config; `Match` blocks are not reflected). `None`
+/// (global config; the agent additionally scans config files
+/// for `Match`-block password enables, which `sshd -T`
+/// without a connection spec does not reflect — see
+/// `scan_sshd_config_match_password`). `None`
 /// fields mean sshd -T did not report that key (older sshd /
 /// partial output); the whole probe is `None` on older agents
 /// or when sshd -T could not run at all. Unknown is never
@@ -304,6 +307,80 @@ pub fn parse_sshd_t_ssh_auth(output: &str) -> Option<SshAuthProbe> {
         }
     }
     seen.then_some(probe)
+}
+
+/// Result of scanning one sshd_config file for `Match`-block
+/// password enables (the blind spot of `sshd -T` without a
+/// connection spec: a global key-only config can still enable
+/// password login for a matched user/address).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SshdConfigMatchScan {
+    /// A `Match` block (or a file included from inside one)
+    /// sets `PasswordAuthentication`,
+    /// `KbdInteractiveAuthentication` or its alias
+    /// `ChallengeResponseAuthentication` to `yes`: a
+    /// password-based login path exists for some connection,
+    /// so the host must not be treated as key-only and a
+    /// manual confirmation must not cover it. Conservative:
+    /// match criteria are not evaluated (a localhost-only
+    /// `Match` also trips this), and first-obtained-value
+    /// ordering between `Match` blocks is not resolved.
+    pub match_password_enabled: bool,
+    /// `Include` patterns in order, each with whether the
+    /// include point sits inside a `Match` block (directives
+    /// in such a file are conditional on that match).
+    pub includes: Vec<(String, bool)>,
+}
+
+/// Scan sshd_config text for `Match`-block password enables
+/// and `Include` directives. `initial_in_match` is the match
+/// context of the including file. Global (non-`Match`)
+/// directives are deliberately not judged here: `sshd -T`
+/// settles those (first-obtained-value / `Include` ordering),
+/// and when it cannot run the state stays unknown for manual
+/// confirmation instead of a naive any-`yes` guess.
+pub fn scan_sshd_config_match_password(
+    content: &str,
+    initial_in_match: bool,
+) -> SshdConfigMatchScan {
+    let mut scan = SshdConfigMatchScan::default();
+    let mut in_match = initial_in_match;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // Directive and value are separated by whitespace or
+        // optional whitespace around `=`.
+        let (key, value) = match line.split_once('=') {
+            Some((k, v)) if !k.trim().contains(char::is_whitespace) => {
+                (k.trim(), v.trim())
+            }
+            _ => match line.split_once(char::is_whitespace) {
+                Some((k, v)) => (k.trim(), v.trim().trim_start_matches('=').trim()),
+                None => (line, ""),
+            },
+        };
+        match key.to_ascii_lowercase().as_str() {
+            "match" => {
+                in_match = !value.eq_ignore_ascii_case("all");
+            }
+            "include" => {
+                for pattern in value.split_whitespace() {
+                    scan.includes.push((pattern.to_string(), in_match));
+                }
+            }
+            "passwordauthentication"
+            | "kbdinteractiveauthentication"
+            | "challengeresponseauthentication"
+                if in_match && value.eq_ignore_ascii_case("yes") =>
+            {
+                scan.match_password_enabled = true;
+            }
+            _ => {}
+        }
+    }
+    scan
 }
 
 /// Key-only SSH login: password and keyboard-interactive are
@@ -385,12 +462,14 @@ pub fn ssh_auth_state(
 }
 
 /// Fingerprint of everything that decides who can reach SSH
-/// under `cfg`: the SSH port set, enabled accept rules
-/// covering an SSH port (protocol, port expression, literal
-/// sources, referenced source nodes), local forwards
-/// redirecting to an SSH port, trusted interfaces (blanket
-/// accept incl. SSH), the input default policy and the
-/// enabled flag. Rule names/ids and rate limits are excluded
+/// under `cfg`: the SSH port set, enabled rules covering an
+/// SSH port (action — a covering drop rule removed later
+/// widens exposure just as an accept change does — protocol,
+/// port expression, literal sources, referenced source
+/// nodes), local forwards redirecting to an SSH port, trusted
+/// interfaces (blanket accept incl. SSH), the input/forward
+/// default policies, Docker mode, the auto-allow flags and
+/// the enabled flag. Rule names/ids and rate limits are excluded
 /// (renaming or re-tuning the limiter does not change the
 /// source exposure a manual key-login confirmation was made
 /// under); unrelated rules are excluded too. Panel-resolved
@@ -431,10 +510,16 @@ pub fn ssh_source_rules_fingerprint(cfg: &FirewallConfig, ssh_ports: &[u16]) -> 
     let mut rules: Vec<String> = cfg
         .rules
         .iter()
-        .filter(|r| ports.iter().any(|p| rule_covers_port(r, "tcp", *p)))
+        .filter(|r| {
+            r.enabled
+                && ports
+                    .iter()
+                    .any(|p| rule_covers_port_any_action(r, "tcp", *p))
+        })
         .map(|r| {
             format!(
-                "rule|{}|{}|{}|{:?}",
+                "rule|{}|{}|{}|{}|{:?}",
+                r.action.trim().to_ascii_lowercase(),
                 r.protocol.trim().to_ascii_lowercase(),
                 norm_port_expr(&r.port),
                 norm_sources(&r.sources).join(","),
@@ -475,9 +560,13 @@ pub fn ssh_source_rules_fingerprint(cfg: &FirewallConfig, ssh_ports: &[u16]) -> 
     ifaces.sort();
     ifaces.dedup();
     let canonical = format!(
-        "v1|enabled={}|input={}|ports={:?}|ifaces={}|{}|{}",
+        "v2|enabled={}|input={}|forward={}|docker={}|auto_in={}|auto_fwd={}|ports={:?}|ifaces={}|{}|{}",
         cfg.enabled,
         cfg.input_policy.trim().to_ascii_lowercase(),
+        cfg.forward_policy.trim().to_ascii_lowercase(),
+        cfg.docker_mode.trim().to_ascii_lowercase(),
+        cfg.auto_allow_inbounds,
+        cfg.auto_allow_forwards,
         ports,
         ifaces.join(","),
         rules.join(";"),
@@ -1246,6 +1335,13 @@ fn rule_covers_port(rule: &FirewallRule, proto: &str, port: u16) -> bool {
     if !rule.enabled || rule.action != "accept" {
         return false;
     }
+    rule_covers_port_any_action(rule, proto, port)
+}
+
+/// Port coverage ignoring the rule action (and enabled flag,
+/// which callers check): a covering drop rule shapes SSH
+/// exposure just as an accept rule does.
+fn rule_covers_port_any_action(rule: &FirewallRule, proto: &str, port: u16) -> bool {
     let proto_ok = rule.protocol == "any"
         || rule.protocol == "both"
         || rule.protocol == proto;
@@ -2552,6 +2648,52 @@ mod tests {
     }
 
     #[test]
+    fn sshd_config_match_password_scan() {
+        // Global directives are sshd -T's job, not judged here.
+        let global = scan_sshd_config_match_password(
+            "PasswordAuthentication yes\nKbdInteractiveAuthentication yes\n",
+            false,
+        );
+        assert!(!global.match_password_enabled);
+        // Match-block enables (incl. alias and `=` spelling,
+        // case-insensitive) trip the scan.
+        for cfg in [
+            "PasswordAuthentication no\nMatch User admin\n    PasswordAuthentication yes\n",
+            "match address 203.0.113.0/24\n  KbdInteractiveAuthentication=yes\n",
+            "Match User backup\n  ChallengeResponseAuthentication YES\n",
+            "# comment\nMatch Group ops\n  passwordauthentication  yes\n",
+        ] {
+            assert!(
+                scan_sshd_config_match_password(cfg, false).match_password_enabled,
+                "{cfg}"
+            );
+        }
+        // Match all resets to global; a Match `no` does not trip.
+        assert!(!scan_sshd_config_match_password(
+            "Match User admin\n  PasswordAuthentication no\nMatch all\n  PasswordAuthentication yes\n",
+            false,
+        )
+        .match_password_enabled);
+        // Included from inside a Match: top-level directives in
+        // the included file are conditional on that match.
+        assert!(scan_sshd_config_match_password("PasswordAuthentication yes\n", true)
+            .match_password_enabled);
+        // Include patterns carry their match context.
+        let scan = scan_sshd_config_match_password(
+            "Include /etc/ssh/sshd_config.d/*.conf\nMatch User admin\nInclude extra.conf\n",
+            false,
+        );
+        assert_eq!(
+            scan.includes,
+            vec![
+                ("/etc/ssh/sshd_config.d/*.conf".to_string(), false),
+                ("extra.conf".to_string(), true),
+            ]
+        );
+        assert!(!scan.match_password_enabled);
+    }
+
+    #[test]
     fn ssh_key_only_suppresses_only_any_source_warning() {
         let cfg = FirewallConfig {
             enabled: true,
@@ -2654,6 +2796,29 @@ mod tests {
         });
         unrelated.rules[0].resolved_sources = vec!["198.51.100.1".into()];
         assert!(ssh_key_login_confirmation_valid(&[52021], &fp, &unrelated, &[52021]));
+        // A covering drop rule, forward policy, Docker mode and
+        // auto-allow flags shape SSH reachability too.
+        let mut drop_rule = base.clone();
+        drop_rule.rules.push(FirewallRule {
+            id: "drop-ssh".into(),
+            enabled: true,
+            action: "drop".into(),
+            protocol: "tcp".into(),
+            port: "52021".into(),
+            sources: vec!["198.51.100.0/24".into()],
+            ..Default::default()
+        });
+        assert!(!ssh_key_login_confirmation_valid(&[52021], &fp, &drop_rule, &[52021]));
+        for mutate in [
+            (|c: &mut FirewallConfig| c.forward_policy = "accept".into()) as fn(&mut FirewallConfig),
+            |c: &mut FirewallConfig| c.docker_mode = "standard".into(),
+            |c: &mut FirewallConfig| c.auto_allow_inbounds = false,
+            |c: &mut FirewallConfig| c.auto_allow_forwards = false,
+        ] {
+            let mut changed = base.clone();
+            mutate(&mut changed);
+            assert!(!ssh_key_login_confirmation_valid(&[52021], &fp, &changed, &[52021]));
+        }
         // Empty fingerprint / empty live ports never validate.
         assert!(!ssh_key_login_confirmation_valid(&[52021], "", &base, &[52021]));
         assert!(!ssh_key_login_confirmation_valid(&[52021], &fp, &base, &[]));

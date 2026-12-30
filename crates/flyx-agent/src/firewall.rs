@@ -8,7 +8,8 @@ use chrono::Utc;
 use flyx_common::crypto::constant_time_eq;
 use flyx_common::firewall::{
     config_uncovered_ssh_ports, firewall_risk_warnings, parse_cidr_or_ip, parse_port_expr,
-    parse_sshd_t_ssh_auth, render_firewall_script, ssh_auth_key_only,
+    parse_sshd_t_ssh_auth, render_firewall_script, scan_sshd_config_match_password,
+    ssh_auth_key_only,
     unresolved_source_warnings, validate_firewall_plan, FirewallApplyResult, FirewallConfig,
     FirewallHostProbe, FirewallPlan, SshAuthProbe, MAX_CONFIRM_TIMEOUT_SECS,
     MIN_CONFIRM_TIMEOUT_SECS,
@@ -2212,10 +2213,15 @@ fn detect_ssh_with_source() -> (Vec<u16>, String, Option<SshAuthProbe>) {
     // agent (host keys / privilege-separation dir); the
     // config-file and socket parses below are the fallback.
     // The auth probe comes from the same output: when sshd -T
-    // cannot run, auth stays unknown (None) — config files are
-    // not parsed for auth, because Include/Match/default
-    // resolution is exactly what sshd -T exists to settle, and
-    // a wrong key-only guess would silence a real warning.
+    // cannot run, auth stays unknown (None) — global config
+    // files are not parsed for auth, because Include/Match/
+    // default resolution is exactly what sshd -T exists to
+    // settle, and a wrong key-only guess would silence a real
+    // warning. The one exception is a `Match`-block password
+    // enable, which sshd -T without a connection spec cannot
+    // see at all: that is scanned from the config files and
+    // forces password-enabled (never key-only, never manually
+    // confirmable).
     let mut sshd_t: Option<Vec<u16>> = None;
     let mut ssh_auth: Option<SshAuthProbe> = None;
     if let Some(mut cmd) = crate::privs::helper_std("sshd", crate::privs::MASK_NONE) {
@@ -2227,24 +2233,21 @@ fn detect_ssh_with_source() -> (Vec<u16>, String, Option<SshAuthProbe>) {
             }
         }
     }
-    // 1. sshd_config.d/*.conf + main config (fallback union).
+    // 1. sshd_config + sshd_config.d/*.conf + Include targets:
+    // Match-password scan always, port fallback union when
+    // sshd -T gave nothing.
+    let config_files = collect_sshd_config_files();
+    if config_files.iter().any(|(content, in_match)| {
+        scan_sshd_config_match_password(content, *in_match).match_password_enabled
+    }) {
+        let mut auth = ssh_auth.unwrap_or_default();
+        auth.password_authentication = Some(true);
+        ssh_auth = Some(auth);
+    }
     let mut config_ports = BTreeSet::new();
     if sshd_t.as_ref().is_none_or(|v| v.is_empty()) {
-        if let Ok(rd) = std::fs::read_dir("/etc/ssh/sshd_config.d") {
-            let mut files: Vec<PathBuf> = rd
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("conf"))
-                .collect();
-            files.sort();
-            for f in files {
-                if let Ok(content) = std::fs::read_to_string(&f) {
-                    config_ports.extend(parse_sshd_config_ports(&content));
-                }
-            }
-        }
-        if let Ok(content) = std::fs::read_to_string("/etc/ssh/sshd_config") {
-            config_ports.extend(parse_sshd_config_ports(&content));
+        for (content, _) in &config_files {
+            config_ports.extend(parse_sshd_config_ports(content));
         }
     }
     // 2. Ubuntu 22.10+/24.04 systemd socket-activated ssh.socket
@@ -2268,6 +2271,121 @@ fn detect_ssh_with_source() -> (Vec<u16>, String, Option<SshAuthProbe>) {
         socket_ports,
     );
     (ports, source, ssh_auth)
+}
+
+/// sshd_config files reachable from the system config: the
+/// main file, `sshd_config.d/*.conf`, and `Include` targets
+/// (relative patterns resolve under `/etc/ssh`, `*`/`?` globs
+/// in the file-name component expand sorted, as sshd does).
+/// Each entry carries whether the file is included from
+/// inside a `Match` block. Bounded (depth, file count, file
+/// size) and deduplicated per (path, match context); unread-
+/// able files are skipped — the scan then simply sees less,
+/// it never fabricates a key-only verdict.
+fn collect_sshd_config_files() -> Vec<(String, bool)> {
+    const MAX_FILES: usize = 64;
+    const MAX_DEPTH: usize = 4;
+    const MAX_FILE_BYTES: u64 = 1024 * 1024;
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let mut visited: BTreeSet<(PathBuf, bool)> = BTreeSet::new();
+    let mut queue: Vec<(PathBuf, bool, usize)> =
+        vec![(PathBuf::from("/etc/ssh/sshd_config"), false, 0)];
+    if let Ok(rd) = std::fs::read_dir("/etc/ssh/sshd_config.d") {
+        let mut files: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("conf"))
+            .collect();
+        files.sort();
+        queue.extend(files.into_iter().map(|f| (f, false, 0)));
+    }
+    while let Some((path, in_match, depth)) = queue.pop() {
+        if out.len() >= MAX_FILES {
+            break;
+        }
+        let key = (
+            std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone()),
+            in_match,
+        );
+        if !visited.insert(key) {
+            continue;
+        }
+        if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > MAX_FILE_BYTES {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if depth < MAX_DEPTH {
+            for (pattern, include_in_match) in
+                scan_sshd_config_match_password(&content, in_match).includes
+            {
+                for target in expand_sshd_include_pattern(&pattern) {
+                    queue.push((target, include_in_match, depth + 1));
+                }
+            }
+        }
+        out.push((content, in_match));
+    }
+    out
+}
+
+fn expand_sshd_include_pattern(pattern: &str) -> Vec<PathBuf> {
+    let path = if Path::new(pattern).is_absolute() {
+        PathBuf::from(pattern)
+    } else {
+        Path::new("/etc/ssh").join(pattern)
+    };
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    if !name.contains(['*', '?']) {
+        return vec![path];
+    }
+    let Some(dir) = path.parent() else {
+        return Vec::new();
+    };
+    // A glob in a directory component is not expanded (the
+    // standard `sshd_config.d/*.conf` shape is covered).
+    if dir.to_string_lossy().contains(['*', '?']) {
+        return Vec::new();
+    }
+    let mut hits: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| wildcard_match(name, n))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    hits.sort();
+    hits
+}
+
+/// `*`/`?` wildcard match (sshd Include glob subset).
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
+    let mut dp = vec![vec![false; t.len() + 1]; p.len() + 1];
+    dp[0][0] = true;
+    for i in 1..=p.len() {
+        if p[i - 1] == '*' {
+            dp[i][0] = dp[i - 1][0];
+        }
+    }
+    for i in 1..=p.len() {
+        for j in 1..=t.len() {
+            dp[i][j] = match p[i - 1] {
+                '*' => dp[i - 1][j] || dp[i][j - 1],
+                '?' => dp[i - 1][j - 1],
+                c => dp[i - 1][j - 1] && c == t[j - 1],
+            };
+        }
+    }
+    dp[p.len()][t.len()]
 }
 
 fn scan_network_interfaces() -> (Vec<String>, Vec<String>) {
@@ -2442,6 +2560,17 @@ mod tests {
         let res = mgr.apply_plan(plan).await.unwrap();
         let token = res.confirm_token.unwrap();
         mgr.confirm(&token).await.unwrap();
+    }
+
+    #[test]
+    fn sshd_include_wildcard_match() {
+        assert!(wildcard_match("*.conf", "50-cloud-init.conf"));
+        assert!(wildcard_match("*.conf", ".conf"));
+        assert!(!wildcard_match("*.conf", "50-cloud-init.conf.bak"));
+        assert!(wildcard_match("?.conf", "a.conf"));
+        assert!(!wildcard_match("?.conf", "ab.conf"));
+        assert!(wildcard_match("sshd_*", "sshd_"));
+        assert!(!wildcard_match("sshd_*", "ssh_"));
     }
 
     #[test]
