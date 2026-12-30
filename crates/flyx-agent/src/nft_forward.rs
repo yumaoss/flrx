@@ -2227,7 +2227,7 @@ mod tests {
                         } else if s.contains("table inet flyx {") {
                             *self.table_applied.lock().unwrap() = true;
                         }
-                        if s.contains("table inet flyx_quota {") {
+                        if s.contains("set blocked_ports {") {
                             *self.quota_exists.lock().unwrap() = true;
                         } else if s.contains("delete table inet flyx_quota") {
                             *self.quota_exists.lock().unwrap() = false;
