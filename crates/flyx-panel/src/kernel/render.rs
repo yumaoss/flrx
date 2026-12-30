@@ -18019,6 +18019,90 @@ fn kernel_sync_error(
     }
 }
 
+
+fn normalize_kernel_version(v: &str) -> &str {
+    v.trim().trim_start_matches('v')
+}
+
+/// Install/upgrade sync failure: revert the desired-version row
+/// to the version actually running (agent-reported on rollback,
+/// else the recorded installed_version), so an arbitrary inbound
+/// save does not retry the same bad upgrade forever. Only a
+/// fresh kernel-install action re-attempts the target version.
+/// CAS on the read (version, installed_version) pair makes
+/// concurrent/duplicate syncs idempotent and prevents a stale
+/// failure writeback from reverting a version another sync has
+/// already installed successfully. Returns a note for the error
+/// message when a revert landed.
+fn revert_desired_version_on_sync_failure(
+    conn: &Connection,
+    kernel_id: i64,
+    req_version: &str,
+    agent_version: &str,
+) -> Option<String> {
+    let req_norm = normalize_kernel_version(req_version);
+    if req_norm.is_empty() || req_norm == "latest" {
+        return None;
+    }
+    let (version, installed) = conn
+        .query_row(
+            "SELECT version, installed_version FROM node_kernel WHERE id = ?1",
+            params![kernel_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .ok()?;
+    let installed_norm = normalize_kernel_version(&installed);
+    // A success already recorded this version as installed:
+    // never revert under it.
+    if installed_norm == req_norm {
+        return None;
+    }
+    let agent_norm = normalize_kernel_version(agent_version);
+    let target = if !agent_norm.is_empty() && agent_norm != req_norm {
+        agent_version.trim().trim_start_matches('v').to_string()
+    } else {
+        installed.trim().trim_start_matches('v').to_string()
+    };
+    if target.is_empty()
+        || normalize_kernel_version(&target) == req_norm
+        || normalize_kernel_version(&target) == normalize_kernel_version(&version)
+    {
+        return None;
+    }
+    let now = Utc::now().timestamp_millis();
+    match conn.execute(
+        "UPDATE node_kernel SET version = ?1, updated_time = ?2 WHERE id = ?3 AND version = ?4 AND installed_version = ?5",
+        params![target, now, kernel_id, version, installed],
+    ) {
+        Ok(1) => Some(format!(
+            "期望版本已回退到实际运行的 {target}，不会在入站保存时反复重试坏升级；修复后请在内核页重新安装/升级"
+        )),
+        _ => None,
+    }
+}
+
+/// Record an error outcome, revert the desired version when the
+/// failed sync was carrying a version change, and return the
+/// error (with the revert note appended when it landed).
+fn kernel_sync_error_reverting(
+    conn: &Connection,
+    kernel_id: i64,
+    err: anyhow::Error,
+    req_version: &str,
+    agent_version: &str,
+) -> anyhow::Error {
+    let err = match revert_desired_version_on_sync_failure(
+        conn,
+        kernel_id,
+        req_version,
+        agent_version,
+    ) {
+        Some(note) => anyhow!("{err}（{note}）"),
+        None => err,
+    };
+    kernel_sync_error(conn, kernel_id, err)
+}
+
 pub async fn sync_node_kernel(state: &AppState, kernel_id: i64) -> Result<()> {
     let (node_id, req) = {
         let conn = state.db.get()?;
@@ -18063,7 +18147,18 @@ pub async fn sync_node_kernel(state: &AppState, kernel_id: i64) -> Result<()> {
         // kept the previous config must be visible, not swallowed.
         match build_kernel_apply_request(&conn, kernel_id) {
             Ok(pair) => pair,
-            Err(e) => return Err(kernel_sync_error(&conn, kernel_id, e)),
+            Err(e) => {
+                let desired: String = conn
+                    .query_row(
+                        "SELECT version FROM node_kernel WHERE id = ?1",
+                        params![kernel_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or_default();
+                return Err(kernel_sync_error_reverting(
+                    &conn, kernel_id, e, &desired, "",
+                ));
+            }
         }
     };
     // download_via_panel nodes cannot reach the official download
@@ -18075,7 +18170,9 @@ pub async fn sync_node_kernel(state: &AppState, kernel_id: i64) -> Result<()> {
     let mut req = req;
     if let Err(e) = fill_panel_download_tokens(state, &mut req, node_id).await {
         return Err(match state.db.get() {
-            Ok(conn) => kernel_sync_error(&conn, kernel_id, e),
+            Ok(conn) => {
+                kernel_sync_error_reverting(&conn, kernel_id, e, &req.version.clone(), "")
+            }
             Err(db_err) => anyhow!("{e}（且同步状态回写失败: 数据库错误 {db_err}）"),
         });
     }
@@ -18125,27 +18222,78 @@ pub async fn sync_node_kernel(state: &AppState, kernel_id: i64) -> Result<()> {
             // is a failed sync, however the command itself was
             // acked: callers (save/delete/toggle/rotate) must
             // surface it, and applied_hash must not advance.
+            // Agent-reported state must match what was sent: a
+            // rolled-back apply reports the previous version /
+            // config hash, and must not advance applied_hash or
+            // keep the bad desired version.
+            let reported_hash = r
+                .data
+                .as_ref()
+                .and_then(|d| d.get("configHash"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let mismatch = req.enabled
+                && running
+                && ((!reported_hash.is_empty() && reported_hash != hash)
+                    || (!inst_ver.is_empty()
+                        && normalize_kernel_version(&req.version) != "latest"
+                        && normalize_kernel_version(&inst_ver)
+                            != normalize_kernel_version(&req.version)));
+            if mismatch {
+                let msg = if err_str.trim().is_empty() {
+                    format!(
+                        "内核 {kernel_id} agent 实报版本/配置与下发不一致（实报版本 {inst_ver}），已按同步失败处理"
+                    )
+                } else {
+                    err_str.clone()
+                };
+                return Err(kernel_sync_error_reverting(
+                    &conn,
+                    kernel_id,
+                    anyhow!("{msg}"),
+                    &req.version.clone(),
+                    &inst_ver.clone(),
+                ));
+            }
             let applied = (status != "error").then_some((inst_ver.as_str(), hash.as_str()));
-            writeback_kernel_sync(&conn, kernel_id, status, applied, &saved_err)?;
-            if req.enabled && !running {
-                return Err(anyhow!(
+            if status == "error" {
+                // Enabled but not running: record + revert the
+                // desired version like any install sync failure.
+                let msg = format!(
                     "内核 {kernel_id} 已下发但未运行{}",
                     if err_str.trim().is_empty() {
                         String::new()
                     } else {
                         format!(": {err_str}")
                     }
+                );
+                return Err(kernel_sync_error_reverting(
+                    &conn,
+                    kernel_id,
+                    anyhow!("{msg}"),
+                    &req.version.clone(),
+                    &inst_ver.clone(),
                 ));
             }
+            writeback_kernel_sync(&conn, kernel_id, status, applied, &saved_err)?;
             crate::routes::firewall::spawn_sync_node_firewall_if_confirmed(state.clone(), node_id);
             Ok(())
         }
-        Ok(r) => Err(kernel_sync_error(
+        Ok(r) => Err(kernel_sync_error_reverting(
             &conn,
             kernel_id,
             anyhow!("{}", r.message),
+            &req.version.clone(),
+            "",
         )),
-        Err(e) => Err(kernel_sync_error(&conn, kernel_id, e)),
+        Err(e) => Err(kernel_sync_error_reverting(
+            &conn,
+            kernel_id,
+            e,
+            &req.version.clone(),
+            "",
+        )),
     }
 }
 
@@ -23629,6 +23777,62 @@ mod tests {
             .unwrap();
         assert_eq!(applied, "new");
         assert!(writeback_kernel_sync(&conn, 999, "running", None, "").is_err());
+    }
+
+
+    #[test]
+    fn desired_version_reverts_on_install_sync_failure() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE node_kernel (
+                id INTEGER PRIMARY KEY, version TEXT NOT NULL,
+                installed_version TEXT NOT NULL DEFAULT '',
+                updated_time INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO node_kernel VALUES (1, '2.0', '1.0', 0);",
+        )
+        .unwrap();
+        let version = |conn: &Connection| -> String {
+            conn.query_row("SELECT version FROM node_kernel WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        // Bad upgrade sync fails: desired reverts to installed,
+        // so inbound saves stop retrying it. Repeat is a no-op.
+        let note = revert_desired_version_on_sync_failure(&conn, 1, "2.0", "");
+        assert!(note.is_some_and(|n| n.contains("回退到实际运行的 1.0")));
+        assert_eq!(version(&conn), "1.0");
+        assert!(revert_desired_version_on_sync_failure(&conn, 1, "2.0", "").is_none());
+        assert_eq!(version(&conn), "1.0");
+
+        // Agent-reported rollback version wins over stale DB.
+        conn.execute("UPDATE node_kernel SET version = '3.0', installed_version = '2.5'", [])
+            .unwrap();
+        assert!(
+            revert_desired_version_on_sync_failure(&conn, 1, "3.0", "2.0").is_some()
+        );
+        assert_eq!(version(&conn), "2.0");
+
+        // Config-only failure (same version) never reverts.
+        conn.execute("UPDATE node_kernel SET version = '2.0', installed_version = '2.0'", [])
+            .unwrap();
+        assert!(revert_desired_version_on_sync_failure(&conn, 1, "2.0", "").is_none());
+        assert_eq!(version(&conn), "2.0");
+
+        // A concurrent success already installed the target: a
+        // stale failure must not revert under it.
+        conn.execute("UPDATE node_kernel SET version = '4.0', installed_version = '4.0'", [])
+            .unwrap();
+        assert!(revert_desired_version_on_sync_failure(&conn, 1, "4.0", "3.0").is_none());
+        assert_eq!(version(&conn), "4.0");
+
+        // First install (nothing installed yet) keeps the desired
+        // version: there is no previous version to revert to and
+        // the install still needs to happen.
+        conn.execute("UPDATE node_kernel SET version = '5.0', installed_version = ''", [])
+            .unwrap();
+        assert!(revert_desired_version_on_sync_failure(&conn, 1, "5.0", "").is_none());
+        assert_eq!(version(&conn), "5.0");
     }
 
     #[test]

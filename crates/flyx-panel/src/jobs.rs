@@ -259,8 +259,12 @@ fn ingest_kernel_status_tx(
             "stopped"
         };
         tx.execute(
-            "UPDATE node_kernel SET status = ?1, installed_version = CASE WHEN ?2 != '' THEN ?2 ELSE installed_version END, applied_hash = CASE WHEN ?3 != '' THEN ?3 ELSE applied_hash END, last_error = ?4, updated_time = ?5 WHERE node_id = ?6 AND kernel_type = ?7",
-            params![status, k.version, k.config_hash, error, now, node_id, k.r#type],
+            // applied_hash advances from telemetry only for a
+            // kernel actually running (or stopped on request):
+            // an enabled-but-dead report must not mark the
+            // config applied.
+            "UPDATE node_kernel SET status = ?1, installed_version = CASE WHEN ?2 != '' THEN ?2 ELSE installed_version END, applied_hash = CASE WHEN ?3 != '' AND (?8 = 0 OR ?9 = 1) THEN ?3 ELSE applied_hash END, last_error = ?4, updated_time = ?5 WHERE node_id = ?6 AND kernel_type = ?7",
+            params![status, k.version, k.config_hash, error, now, node_id, k.r#type, k.enabled as i32, k.running as i32],
         )?;
     }
 

@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased（订阅面审计整批修复，未发版）
+## Unreleased（订阅面审计整批修复 + 内核预防第一批，未发版）
+
+- **内核 staged apply + 自动回滚（行为变化）**：四内核（xray/singbox/snell/mieru）下发改 staging 校验后切换——新二进制哈希校验后先落 staging，用新二进制对新配置跑校验（xray `run -test -c`、sing-box `check -c`；snell/mita 上游无离线 check 命令，改回环临时端口试启动探活、其余配置逐字保留），校验通过才快照上一版二进制+配置+meta 三件套（`.flyx-prev`，只留一代）并交换文件、meta 最后写入；同版本纯配置更新同样先校验。校验失败不停止旧进程、旧配置继续运行，原因记入内核 last_error；切换后启动/settle 失败自动回滚上一版一次并重启旧版，last_error 明示回滚。agent 重启发现上次切换未成功启动（meta pending 标记）且启动失败时同样回滚三件套。校验以每内核降权身份运行、固定 argv 无 shell、20 秒超时、输出截断；快照失败（如存量目录属主形态不允许读取）时明示降级为无自动回滚继续切换，不静默。注意：校验失败的配置不会生效（含删除最后一个 Mieru 用户这类撤销类变更），需按 last_error 修复后重新同步，或删除/停用入站（停用下发不走校验门、直接停止）
+- **内核安装 sync 失败回退期望版本（行为变化）**：安装/升级同步失败（渲染、下载、校验、启动、回滚）时面板 DB 期望版本自动回退到 agent 实报/实际运行版本，任意入站保存不再反复重试坏升级；修复后须在内核页重新安装/升级才再尝试目标版本。成功才推进 installed/applied；遥测 applied_hash 只在内核实际运行（或按要求停止）时推进，失败/回滚不推进。首次安装无上一版可回退时保留期望版本待重试
 
 - **sing-box 订阅（行为变化）**：`domain_strategy`（已移除字段）迁移为 `domain_resolver: {server: "local", strategy}`，带 detour 的节点不发（官方口径 detour 启用时其他 dial 字段全被忽略，不假装生效）；纯节点模式补最小 DNS + `route.default_domain_resolver`，不再悬空；geoip rule-set 的 `download_detour`（1.14 弃用、1.16 移除）迁移为顶层 `http_clients` + `http_client`，**sing-box 订阅最低版本抬到 1.14**；http/h2 transport headers 补发，grpc 带 headers 跳过给理由；导入认 `domain_resolver`（非 local server/额外字段给导入警告不吞）
 - **mihomo/Stash（行为变化）**：ss 的 restls/jls 改官方 `plugin: restls/jls` + 正确 plugin-opts（含 restls-script、jls alpn），snell obfs-opts 补齐；socks/http 官方无 sni/alpn/client-fingerprint/ECH/wrapper 键，无法表达的组合跳过给理由不再静默直连，ss ECH 同样跳过；transport headers 补发（http-opts/xhttp-opts 全量、grpc UA 映射、h2/grpc 无法表达的 header 跳过）；**mihomo naive 实现**（protocol/sni/congestion-controller/udp-over-tcp(-version)/extra-headers/ca，需 mihomo ≥1.19.36，老核心整份被拒风险见客户端版本声明）；Stash dialer-proxy 放行（iOS/tvOS 3.2.5+/macOS 4.1+），链式落地不再对 Stash 跳过

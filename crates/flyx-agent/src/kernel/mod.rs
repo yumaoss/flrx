@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use sni_mux::SniMuxManager;
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -837,12 +837,29 @@ struct PersistedKernelMeta {
     extra_versions: HashMap<String, String>,
     #[serde(default)]
     geo_sha256: HashMap<String, String>,
+    /// Staged-apply commit marker: true while the swapped-in
+    /// binary/config has not yet survived a start (apply settle
+    /// window). Written with the new meta at swap time, cleared
+    /// after a successful start. A restore that finds it set and
+    /// cannot start rolls back once to the `.flyx-prev` trio —
+    /// that is the crash-between-swap-and-start signature.
+    /// Absent (false) in legacy meta.
+    #[serde(default)]
+    pending_start: bool,
 }
 
 struct SupervisedKernel {
     kernel_type: String,
     version: String,
     config_hash: String,
+    /// Last version/config-hash that actually started (or was
+    /// restored as the running state). Telemetry reports these,
+    /// never the in-flight apply target: the panel advances
+    /// `applied_hash`/`installed_version` from telemetry, so an
+    /// apply that later fails check/start/rollback must not have
+    /// already advanced them during the settle window.
+    reported_version: String,
+    reported_config_hash: String,
     enabled: bool,
     running: bool,
     pid: u32,
@@ -878,8 +895,8 @@ impl SupervisedKernel {
             running: self.running,
             enabled: self.enabled,
             pid: self.pid,
-            version: self.version.clone(),
-            config_hash: self.config_hash.clone(),
+            version: self.reported_version.clone(),
+            config_hash: self.reported_config_hash.clone(),
             error: self.error.clone(),
             restarts: self.restarts,
             started_at: self.started_at,
@@ -1274,6 +1291,9 @@ impl KernelManager {
                 if !SUPPORTED_KERNELS.contains(&ktype.as_str()) {
                     continue;
                 }
+                // Crash residue from an interrupted staged apply:
+                // drop staging copies, recover prev rotation.
+                sweep_staged_scratch(&kdir);
                 let Some(meta) = read_meta(&kdir) else {
                     continue;
                 };
@@ -1300,7 +1320,9 @@ impl KernelManager {
                     continue;
                 }
                 let bin_path = kdir.join(&bin_name);
-                if !bin_path.exists() {
+                if !bin_path.exists()
+                    && !(meta.pending_start && read_prev_manifest(&kdir).is_some())
+                {
                     continue;
                 }
                 // Fail-closed: sync nft protection before starting; on failure
@@ -1317,6 +1339,8 @@ impl KernelManager {
                                 kernel_type: ktype.clone(),
                                 version: meta.installed_version.clone(),
                                 config_hash: meta.config_hash.clone(),
+                                reported_version: meta.installed_version.clone(),
+                                reported_config_hash: meta.config_hash.clone(),
                                 enabled: true,
                                 running: false,
                                 pid: 0,
@@ -1352,7 +1376,97 @@ impl KernelManager {
                     guard.running = false;
                     guard.pid = 0;
                     guard.error = err.to_string();
+                    // Crash-between-swap-and-start signature: the
+                    // swapped-in version never survived a start.
+                    // Roll back once to the previous trio instead
+                    // of crash-looping the unproven version.
+                    if meta.pending_start {
+                        if let Some(manifest) = read_prev_manifest(&kdir) {
+                            match restore_prev(&kdir, &manifest) {
+                                Ok(prev_meta) => {
+                                    let prev_enabled = manifest.meta_present
+                                        && prev_meta.enabled
+                                        && kernel_has_work(
+                                            &ktype,
+                                            prev_meta.processes.is_empty(),
+                                            prev_meta.args.is_empty(),
+                                        );
+                                    guard.version = prev_meta.installed_version.clone();
+                                    guard.config_hash = prev_meta.config_hash.clone();
+                                    guard.reported_version =
+                                        prev_meta.installed_version.clone();
+                                    guard.reported_config_hash =
+                                        prev_meta.config_hash.clone();
+                                    guard.enabled = prev_enabled;
+                                    guard.args = prev_meta.args.clone();
+                                    guard.processes = prev_meta.processes.clone();
+                                    guard.bin_path = kdir.join(
+                                        if prev_meta.bin_name.is_empty() {
+                                            default_bin_name(&ktype).to_string()
+                                        } else {
+                                            prev_meta.bin_name.clone()
+                                        },
+                                    );
+                                    guard.stats_port = prev_meta.stats_port;
+                                    guard.stats_users = prev_meta.stats_users.clone();
+                                    let nft_prev = self
+                                        .update_kernel_nft(
+                                            &ktype,
+                                            prev_enabled,
+                                            if prev_enabled {
+                                                prev_meta.ports.clone()
+                                            } else {
+                                                Vec::new()
+                                            },
+                                            if prev_enabled {
+                                                prev_meta.stats_port
+                                            } else {
+                                                0
+                                            },
+                                        )
+                                        .await;
+                                    let start_prev = if prev_enabled && nft_prev.is_ok() {
+                                        start_kernel_processes(&mut guard).await
+                                    } else {
+                                        Ok(())
+                                    };
+                                    match (nft_prev, start_prev) {
+                                        (Ok(()), Ok(())) => {
+                                            guard.reported_version =
+                                                prev_meta.installed_version.clone();
+                                            guard.reported_config_hash =
+                                                prev_meta.config_hash.clone();
+                                            let _ = commit_started(&mut guard);
+                                            guard.error = format!(
+                                                "内核 {ktype} 新版在 agent 重启后启动失败，已自动回滚到上一版 {}（{}）: {err}",
+                                                prev_meta.installed_version,
+                                                if guard.running {
+                                                    "旧版已恢复运行"
+                                                } else {
+                                                    "旧版未启用，保持停止"
+                                                }
+                                            );
+                                            warn!(kernel = %ktype, "rolled back to previous kernel trio after pending-start failure");
+                                        }
+                                        (Err(e), _) | (_, Err(e)) => {
+                                            guard.running = false;
+                                            guard.pid = 0;
+                                            guard.error = format!(
+                                                "内核 {ktype} 新版启动失败且自动回滚后仍无法启动，内核已停止: {err}；回滚启动错误: {e}"
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    guard.error = format!(
+                                        "内核 {ktype} 新版启动失败且自动回滚失败，内核已停止: {err}；回滚错误: {e}"
+                                    );
+                                }
+                            }
+                        }
+                    }
                 } else {
+                    let _ = commit_started(&mut guard);
                     info!(kernel = %ktype, pid = guard.pid, "restored persisted kernel");
                 }
                 any_kernel_registered = true;
@@ -1512,7 +1626,34 @@ impl KernelManager {
         Ok(())
     }
 
-    pub async fn apply(&self, mut req: KernelApplyRequest) -> Result<KernelState> {
+    /// Staged apply (see the staged-apply section below
+    /// `start_kernel_processes`): download/stage, check the new
+    /// config with the new binary, snapshot the previous trio,
+    /// swap, start with a settle window, roll back once on
+    /// failure. A failure before the swap never stops the old
+    /// process; the error is noted on the supervised entry so
+    /// telemetry keeps reporting it as last_error while the old
+    /// version keeps serving.
+    pub async fn apply(&self, req: KernelApplyRequest) -> Result<KernelState> {
+        let ktype = req.r#type.trim().to_ascii_lowercase();
+        match self.apply_inner(req).await {
+            Ok(state) => Ok(state),
+            Err(err) => {
+                if SUPPORTED_KERNELS.contains(&ktype.as_str()) {
+                    if let Some(entry) = {
+                        let map = self.kernels.read().await;
+                        map.get(&ktype).cloned()
+                    } {
+                        let mut guard = entry.lock().await;
+                        guard.error = err.to_string();
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn apply_inner(&self, mut req: KernelApplyRequest) -> Result<KernelState> {
         let ktype = req.r#type.trim().to_ascii_lowercase();
         if req.enabled && !kernel_has_work(&ktype, req.processes.is_empty(), req.args.is_empty()) {
             // No inbounds to serve: stopped, not a crash loop.
@@ -1528,6 +1669,15 @@ impl KernelManager {
             // partially.
             validate_kernel_ports(&req.ports)?;
         }
+        // The check/probe runs the new binary under the kernel's
+        // privilege shaping; a root agent that cannot drop refuses
+        // here, before anything is downloaded or stopped (the same
+        // fail-closed gate start would hit).
+        let kernel_ids = if req.enabled {
+            Some(kernel_privs::process_ids(&ktype)?)
+        } else {
+            None
+        };
 
         let apply_lock = self.kernel_apply_lock(&ktype).await;
         let _apply_guard = apply_lock.lock().await;
@@ -1539,16 +1689,40 @@ impl KernelManager {
         // TempFileGuard drop never ran); sweep it so repeated
         // crashes cannot accumulate up-to-cap-sized partials.
         sweep_stale_download_tmps(&kdir);
+        sweep_staged_scratch(&kdir);
+        let staging = staging_dir(&kdir);
+        std::fs::create_dir_all(&staging)
+            .with_context(|| format!("创建内核 staging 目录失败: {}", staging.display()))?;
+        // Traversable by the kernel uid for the sing-box version
+        // probe before prepare_permissions normalizes it to
+        // 0750/kernel-gid (the kernel dir itself contains it).
+        let _ = std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755));
+        // From here on, any early return must not leave the staged
+        // config copies (credentials) behind.
+        let result = self
+            .apply_staged(&ktype, req, &kdir, &staging, kernel_ids)
+            .await;
+        remove_scratch_path(&staging);
+        result
+    }
 
+    async fn apply_staged(
+        &self,
+        ktype: &str,
+        req: KernelApplyRequest,
+        kdir: &Path,
+        staging: &Path,
+        kernel_ids: Option<Option<(u32, u32)>>,
+    ) -> Result<KernelState> {
         let bin_name = req
             .download
             .as_ref()
             .map(|d| d.bin_name.clone())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| default_bin_name(&ktype).to_string());
+            .unwrap_or_else(|| default_bin_name(ktype).to_string());
         let bin_path = kdir.join(&bin_name);
 
-        let old_meta = read_meta(&kdir).unwrap_or_default();
+        let old_meta = read_meta(kdir).unwrap_or_default();
         let mut installed_version = old_meta.installed_version.clone();
         let mut installed_sha256 = old_meta.installed_sha256.clone();
         let mut archive_sha256 = old_meta.archive_sha256.clone();
@@ -1563,7 +1737,7 @@ impl KernelManager {
             req.version.trim().to_string()
         };
         check_version_change(
-            &ktype,
+            ktype,
             &installed_version,
             &target_version,
             req.download.is_some(),
@@ -1572,11 +1746,16 @@ impl KernelManager {
         // M11: one cumulative download budget for the whole apply, so many
         // extras/geodata cannot each spend the per-file cap and fill disk.
         let mut download_budget = MAX_APPLY_DOWNLOAD_BYTES;
+        // Files staged for the swap: (relative name, staged path).
+        let mut staged_files: Vec<(String, PathBuf)> = Vec::new();
 
         // Install when missing / version changed / installed file fails
         // re-verification against the recorded hash (M20). A tampered or
         // legacy-unrecorded binary is reinstalled from the pinned spec;
-        // without a spec it is refused rather than trusted.
+        // without a spec it is refused rather than trusted. The new
+        // binary lands in staging (archive hash verified inside
+        // install_binary) and only replaces the live one after the
+        // config check passes.
         let mut needs_install = !bin_path.exists()
             || (target_version != "latest" && installed_version != target_version);
         // Panel archive pin is authoritative on every apply: if the
@@ -1607,25 +1786,35 @@ impl KernelManager {
                 }
             }
         }
-        if needs_install {
+        let check_bin = if needs_install {
             if let Some(dl) = &req.download {
+                let staged_bin = staging.join(&bin_name);
+                if let Some(parent) = staged_bin.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
                 let cap = MAX_DOWNLOAD_BYTES.min(download_budget);
                 let (resolved_ver, used, bin_sha, archive_sha) = self
-                    .install_binary(dl, &target_version, &bin_path, cap)
+                    .install_binary(dl, &target_version, &staged_bin, cap)
                     .await
                     .with_context(|| format!("安装内核 {ktype} 失败"))?;
                 download_budget = download_budget.saturating_sub(used);
                 installed_version = resolved_ver;
                 installed_sha256 = bin_sha;
                 archive_sha256 = archive_sha;
+                staged_files.push((bin_name.clone(), staged_bin.clone()));
+                staged_bin
             } else if !bin_path.exists() {
                 bail!("内核 {ktype} 未安装且未提供下载地址");
             } else {
                 bail!("内核 {ktype} 需要重装但未提供下载规格，拒绝沿用现有二进制");
             }
-        }
+        } else {
+            bin_path.clone()
+        };
 
-        // Extra binaries: same pinned-hash + re-verification rules.
+        // Extra binaries: same pinned-hash + re-verification rules,
+        // staged like the main binary.
+        let mut staged_extras: HashMap<String, PathBuf> = HashMap::new();
         for extra in &req.extras {
             let extra_bin = kdir.join(&extra.name);
             let recorded_ver = extra_versions.get(&extra.name).cloned().unwrap_or_default();
@@ -1682,15 +1871,21 @@ impl KernelManager {
                     if download_budget == 0 {
                         bail!("本次 apply 下载配额已耗尽，拒绝继续下载附加程序 {}", extra.name);
                     }
+                    let staged_extra = staging.join(&extra.name);
+                    if let Some(parent) = staged_extra.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
                     let cap = MAX_EXTRA_DOWNLOAD_BYTES.min(download_budget);
                     let (resolved_ver, used, bin_sha, archive_sha) = self
-                        .install_binary(dl, &extra.version, &extra_bin, cap)
+                        .install_binary(dl, &extra.version, &staged_extra, cap)
                         .await
                         .with_context(|| format!("安装附加程序 {} 失败", extra.name))?;
                     download_budget = download_budget.saturating_sub(used);
                     extra_sha256.insert(extra.name.clone(), bin_sha);
                     extra_archive_sha256.insert(extra.name.clone(), archive_sha);
                     extra_versions.insert(extra.name.clone(), resolved_ver);
+                    staged_files.push((extra.name.clone(), staged_extra.clone()));
+                    staged_extras.insert(extra.name.clone(), staged_extra);
                 } else if !extra_bin.exists() {
                     bail!("附加程序 {} 未安装且未提供下载规格", extra.name);
                 } else {
@@ -1706,6 +1901,8 @@ impl KernelManager {
         // Geodata: download only against the panel-pinned SHA-256;
         // an existing file matching the pin is kept, a mismatched or
         // unrecorded one is re-downloaded (or refused without URL).
+        // Downloads land in staging so the config check sees the new
+        // data (xray via XRAY_LOCATION_ASSET) before the swap.
         for geo in &req.geo_data {
             if !is_safe_name(&geo.name) {
                 bail!("非法 geodata 文件名: {}", geo.name);
@@ -1716,6 +1913,9 @@ impl KernelManager {
                 if let Ok(actual) = hash_file_sha256(&dest) {
                     if actual == pinned {
                         geo_sha256.insert(geo.name.clone(), actual);
+                        // Mirror into staging so the check asset dir
+                        // is complete (hardlink, cheap).
+                        let _ = link_or_copy(&dest, &staging.join(&geo.name));
                         continue;
                     }
                 }
@@ -1741,6 +1941,7 @@ impl KernelManager {
                         );
                     }
                     geo_sha256.insert(geo.name.clone(), actual);
+                    let _ = link_or_copy(&dest, &staging.join(&geo.name));
                     continue;
                 }
                 bail!("geodata {} 不存在且未提供下载 URL", geo.name);
@@ -1765,7 +1966,8 @@ impl KernelManager {
                 info!(url = %redact_url_for_log(geo.url.trim()), "downloading geodata");
                 self.http.get(parsed).send().await?.error_for_status()?
             };
-            let mut tmp = TempFileGuard::new(unique_tmp_path(&dest));
+            let staged_geo = staging.join(&geo.name);
+            let mut tmp = TempFileGuard::new(unique_tmp_path(&staged_geo));
             let cap = MAX_EXTRA_DOWNLOAD_BYTES.min(download_budget);
             let (actual, used) =
                 stream_response_to_file_and_sha256(resp, tmp.path(), cap).await?;
@@ -1773,47 +1975,158 @@ impl KernelManager {
             if actual != pinned {
                 bail!("geodata {} SHA-256 校验失败: expected {pinned}, got {actual}", geo.name);
             }
-            rename_and_sync_dir(tmp.path(), &dest).await?;
+            rename_and_sync_dir(tmp.path(), &staged_geo).await?;
             tmp.disarm();
             geo_sha256.insert(geo.name.clone(), actual);
+            staged_files.push((geo.name.clone(), staged_geo));
         }
 
-        // Write config files
+        // Stage config files. sing-box metering degradation is
+        // decided here (against the staged/current binary) so the
+        // check validates exactly the config that will be swapped
+        // in, v2ray_api already stripped for tag-less builds.
+        let mut stats_error_note = String::new();
+        let mut staged_configs: HashMap<String, String> = HashMap::new();
         for f in &req.files {
             if !is_safe_name(&f.name) {
                 bail!("非法配置文件名: {}", f.name);
             }
-            let path = kdir.join(&f.name);
-            crate::config::write_file_atomic(&path, f.content.as_bytes())?;
+            let mut content = f.content.clone();
+            if req.enabled && ktype == "singbox" && req.stats_port > 0 && f.name == "config.json" {
+                if let Some(stripped) = strip_v2ray_api_content(&content) {
+                    let ids = kernel_ids.flatten();
+                    if !singbox_has_v2ray_api(&check_bin, kdir, ids).await {
+                        content = stripped;
+                        stats_error_note =
+                            "sing-box 二进制不含 with_v2ray_api，per-user 计量不可用（官方构建限制）"
+                                .into();
+                    }
+                } else if !req.stats_users.is_empty()
+                    && !singbox_has_v2ray_api(&check_bin, kdir, kernel_ids.flatten()).await
+                {
+                    stats_error_note =
+                        "sing-box 二进制不含 with_v2ray_api，per-user 计量不可用（官方构建限制）"
+                            .into();
+                }
+            }
+            crate::config::write_file_atomic(&staging.join(&f.name), content.as_bytes())?;
+            staged_configs.insert(f.name.clone(), content);
+            staged_files.push((f.name.clone(), staging.join(&f.name)));
         }
 
-        // Settle the outgoing kernel's stats counters BEFORE updating
-        // nftables rules (which may remove/replace old_port in
-        // stats_ports and block loopback replies on old_port).
+        // Check the new config with the new binary before anything
+        // live is touched. Disabled applies skip the gate: nothing
+        // will run, and refusing the swap would keep revoked
+        // inbounds serving; the next enable checks again.
+        if req.enabled {
+            let ids = kernel_ids.flatten();
+            let jobs = self.build_check_jobs(
+                ktype,
+                &req,
+                kdir,
+                staging,
+                &check_bin,
+                &staged_extras,
+                &staged_configs,
+            )?;
+            // Same permission shaping as start (incl. root-helper
+            // repair), so the kernel uid can read staged files and
+            // the acme/mita writable dirs exist. This only
+            // normalizes modes/ownership; the old process keeps
+            // running throughout.
+            // Mirror live auxiliary files (geodata, certs, rule-set
+            // cache, acme store) into staging so the check, run
+            // with staging as working directory, resolves relative
+            // paths exactly like the swapped-in kernel will —
+            // including staged self-cert files that do not exist
+            // live yet.
+            mirror_live_files_for_check(kdir, staging, &staged_files);
+            prepare_with_root_repair(kdir, ktype, ids, || {
+                kernel_privs::prepare_permissions(kdir, ids)?;
+                if ktype == "singbox" {
+                    ensure_acme_writable_dir(&kdir.join("acme"), ids)?;
+                }
+                if ktype == "mieru" {
+                    ensure_kernel_writable_dir(Path::new("/run/mita"), ids, 0o755, false)?;
+                }
+                Ok(())
+            })
+            .context("准备内核校验权限失败，未切换（旧版继续运行）")?;
+            fix_staged_acme_modes(staging, ids);
+            run_kernel_checks(&jobs, staging, ids).await.map_err(|e| {
+                anyhow::anyhow!("内核 {ktype} 新配置校验失败，未切换（旧版继续运行）: {e}")
+            })?;
+        }
+
+        // Snapshot the previous trio. Failure degrades honestly:
+        // the apply proceeds (check already passed) but without
+        // automatic rollback, and the stale generation is dropped
+        // so it can never be mistaken for the immediate previous.
+        let mut snapshot_names: Vec<String> = Vec::new();
+        let push_name = |name: &str, list: &mut Vec<String>| {
+            if !name.is_empty() && name != "meta.json" && !list.iter().any(|n| n == name) {
+                list.push(name.to_string());
+            }
+        };
+        let old_bin_name = if old_meta.bin_name.is_empty() {
+            default_bin_name(ktype).to_string()
+        } else {
+            old_meta.bin_name.clone()
+        };
+        push_name(&old_bin_name, &mut snapshot_names);
+        push_name(&bin_name, &mut snapshot_names);
+        for f in &req.files {
+            push_name(&f.name, &mut snapshot_names);
+        }
+        if let Ok(entries) = std::fs::read_dir(kdir) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if is_kernel_config_name(name) {
+                        push_name(name, &mut snapshot_names);
+                    }
+                }
+            }
+        }
+        for name in old_meta
+            .extra_versions
+            .keys()
+            .chain(old_meta.extra_sha256.keys())
+            .chain(req.extras.iter().map(|e| &e.name))
+            .chain(old_meta.geo_sha256.keys())
+            .chain(req.geo_data.iter().map(|g| &g.name))
+        {
+            push_name(name, &mut snapshot_names);
+        }
+        let (prev_manifest, snapshot_warning) = match snapshot_prev(kdir, &snapshot_names, &old_meta)
+        {
+            Ok(manifest) => (Some(manifest), String::new()),
+            Err(e) => {
+                warn!(kernel = %ktype, %e, "previous-version snapshot failed; apply proceeds without automatic rollback");
+                remove_scratch_path(&prev_dir(kdir));
+                (
+                    None,
+                    format!("上一版快照失败（{e}），本次切换无自动回滚"),
+                )
+            }
+        };
+
+        // Settle the outgoing kernel's stats counters BEFORE
+        // stopping it / updating nftables rules.
         if let Some(existing_entry) = {
             let map = self.kernels.read().await;
-            map.get(&ktype).cloned()
+            map.get(ktype).cloned()
         } {
             let (old_port, old_users, was_running) = {
                 let g = existing_entry.lock().await;
                 (g.stats_port, g.stats_users.clone(), g.running)
             };
             if was_running && old_port > 0 && !old_users.is_empty() {
-                if let Err(err) = self.collect_kernel_stats(&ktype, old_port, &old_users).await {
+                if let Err(err) = self.collect_kernel_stats(ktype, old_port, &old_users).await {
                     warn!(kernel = %ktype, %err, "stats collect before apply failed; tail traffic may be lost");
                 }
             }
         }
 
-        // Update nftables rules for kernel ports & stats port. Meta is still
-        // persisted on failure so a later restart/supervise retry can sync
-        // protection once nftables is fixed; the kernel is not started
-        // below if protection was required but could not be applied.
-        let nft_result = self
-            .update_kernel_nft(&ktype, req.enabled, req.ports.clone(), req.stats_port)
-            .await;
-
-        // Save metadata
         let meta = PersistedKernelMeta {
             version: target_version.clone(),
             installed_version: if installed_version.is_empty() {
@@ -1835,24 +2148,23 @@ impl KernelManager {
             extra_sha256,
             extra_versions,
             geo_sha256,
+            pending_start: req.enabled,
         };
-        if let Err(e) = crate::config::write_file_atomic(
-            &kdir.join("meta.json"),
-            &serde_json::to_vec_pretty(&meta).context("序列化 meta.json 失败")?,
-        ) {
-            return Err(e).context("写入 meta.json 失败");
-        }
 
-        // Get or create supervised kernel entry
+        // Get or create supervised kernel entry. Reported
+        // version/hash stay at the previous applied state until
+        // the new one survives its settle window.
         let entry = {
             let mut map = self.kernels.write().await;
-            map.entry(ktype.clone())
+            map.entry(ktype.to_string())
                 .or_insert_with(|| {
                     Arc::new(Mutex::new(SupervisedKernel {
-                        kernel_type: ktype.clone(),
-                        version: meta.installed_version.clone(),
-                        config_hash: req.hash.clone(),
-                        enabled: req.enabled,
+                        kernel_type: ktype.to_string(),
+                        version: old_meta.installed_version.clone(),
+                        config_hash: old_meta.config_hash.clone(),
+                        reported_version: old_meta.installed_version.clone(),
+                        reported_config_hash: old_meta.config_hash.clone(),
+                        enabled: old_meta.enabled,
                         running: false,
                         pid: 0,
                         error: String::new(),
@@ -1862,12 +2174,12 @@ impl KernelManager {
                         next_restart_at: None,
                         logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOGS))),
                         children: Vec::new(),
-                        args: req.args.clone(),
-                        processes: req.processes.clone(),
-                        bin_path: bin_path.clone(),
-                        dir: kdir.clone(),
-                        stats_port: req.stats_port,
-                        stats_users: req.stats_users.clone(),
+                        args: old_meta.args.clone(),
+                        processes: old_meta.processes.clone(),
+                        bin_path: kdir.join(&old_bin_name),
+                        dir: kdir.to_path_buf(),
+                        stats_port: old_meta.stats_port,
+                        stats_users: old_meta.stats_users.clone(),
                         stats_error: String::new(),
                         acme_first_seen: HashMap::new(),
                         acme_unknown_warned: HashMap::new(),
@@ -1877,51 +2189,370 @@ impl KernelManager {
         };
 
         let mut guard = entry.lock().await;
+        // Only now — check passed, trio snapshotted — does the old
+        // process stop.
         guard.pid = 0;
         stop_children(&mut guard.children).await;
+
+        // Swap staged files in, delete stale config files the new
+        // apply no longer sends, write meta last (commit point).
+        let swap_result = (|| -> Result<()> {
+            for (name, staged_path) in &staged_files {
+                let dest = kdir.join(name);
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::rename(staged_path, &dest)
+                    .with_context(|| format!("切换内核文件 {name} 失败"))?;
+            }
+            let new_config_names: std::collections::HashSet<&str> =
+                req.files.iter().map(|f| f.name.as_str()).collect();
+            if let Ok(entries) = std::fs::read_dir(kdir) {
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        if is_kernel_config_name(name) && !new_config_names.contains(name) {
+                            let _ = std::fs::remove_file(entry.path());
+                        }
+                    }
+                }
+            }
+            crate::config::write_file_atomic(
+                &kdir.join("meta.json"),
+                &serde_json::to_vec_pretty(&meta).context("序列化 meta.json 失败")?,
+            )
+            .context("写入 meta.json 失败")?;
+            if let Ok(dir) = std::fs::File::open(kdir) {
+                let _ = dir.sync_all();
+            }
+            Ok(())
+        })();
+
         guard.stats_port = req.stats_port;
-        guard.stats_users = req.stats_users;
-        guard.stats_error.clear();
-        guard.version = meta.installed_version;
-        guard.config_hash = req.hash;
+        guard.stats_users = req.stats_users.clone();
+        guard.stats_error = stats_error_note;
+        guard.version = meta.installed_version.clone();
+        guard.config_hash = req.hash.clone();
         guard.enabled = req.enabled;
-        guard.args = req.args;
-        guard.processes = req.processes;
-        guard.bin_path = bin_path;
-        guard.dir = kdir;
+        guard.args = req.args.clone();
+        guard.processes = req.processes.clone();
+        guard.bin_path = bin_path.clone();
+        guard.dir = kdir.to_path_buf();
         guard.error.clear();
         guard.consecutive_failures = 0;
         guard.next_restart_at = None;
 
-        if req.enabled {
-            if let Err(err) = nft_result {
-                // Fail-closed: old children were already stopped above and
-                // the new config is not started without its nft protection.
-                guard.running = false;
-                guard.pid = 0;
-                guard.error = err.to_string();
-                return Err(err);
-            }
-            if let Err(err) = start_kernel_processes(&mut guard).await {
-                guard.running = false;
-                guard.pid = 0;
-                guard.error = err.to_string();
-            }
-        } else {
+        if !req.enabled {
             guard.running = false;
             guard.pid = 0;
-            // Disabling direction: a failed nft sync means the old
-            // guard/hop rules may still be enforcing for a kernel
-            // that is now stopped. Report it instead of a clean
-            // disable (children are already stopped either way).
-            if let Err(err) = nft_result {
+            // Disabled swap is committed as-is (nothing runs);
+            // reported state advances with it. An nft failure
+            // still surfaces: old guard/hop rules may enforce
+            // for a stopped kernel.
+            if let Err(e) = swap_result {
+                guard.error = e.to_string();
+                return Err(e);
+            }
+            guard.reported_version = guard.version.clone();
+            guard.reported_config_hash = guard.config_hash.clone();
+            if !snapshot_warning.is_empty() {
+                guard.error = snapshot_warning;
+            }
+            if let Err(err) = self.update_kernel_nft(ktype, false, Vec::new(), 0).await {
                 guard.error = err.to_string();
                 return Err(err);
             }
+            let logs_snap = guard.logs.lock().await.iter().cloned().collect();
+            return Ok(guard.to_state(false, logs_snap));
         }
-        let logs_snap = guard.logs.lock().await.iter().cloned().collect();
-        Ok(guard.to_state(false, logs_snap))
+
+        // Enabled: nft protection first, then start + settle. Any
+        // failure rolls back to the trio once.
+        let start_result = async {
+            swap_result?;
+            self.update_kernel_nft(ktype, true, req.ports.clone(), req.stats_port)
+                .await?;
+            start_kernel_processes(&mut guard).await?;
+            settle_children(&mut guard, APPLY_SETTLE).await
+        }
+        .await;
+
+        match start_result {
+            Ok(()) => {
+                let mut warnings: Vec<String> = Vec::new();
+                if !snapshot_warning.is_empty() {
+                    warnings.push(snapshot_warning);
+                }
+                if let Some(w) = commit_started(&mut guard) {
+                    warnings.push(w);
+                }
+                guard.error = warnings.join("；");
+                let logs_snap = guard.logs.lock().await.iter().cloned().collect();
+                Ok(guard.to_state(false, logs_snap))
+            }
+            Err(err) => {
+                guard.running = false;
+                guard.pid = 0;
+                stop_children(&mut guard.children).await;
+                let Some(manifest) = prev_manifest else {
+                    // No trio (snapshot degraded): the new meta
+                    // stays pending and supervise retries; report
+                    // the failure plus the missing rollback.
+                    let msg = format!(
+                        "内核 {ktype} 新版启动失败且无上一版可回滚（{snapshot_warning}）: {err}"
+                    );
+                    guard.error = msg.clone();
+                    bail!("{msg}");
+                };
+                // Roll back once: trio files + meta, nft for the
+                // previous ports, previous process restarted.
+                let rollback = async {
+                    let prev_meta = restore_prev(kdir, &manifest)?;
+                    let prev_enabled = manifest.meta_present
+                        && prev_meta.enabled
+                        && kernel_has_work(
+                            ktype,
+                            prev_meta.processes.is_empty(),
+                            prev_meta.args.is_empty(),
+                        );
+                    guard.version = prev_meta.installed_version.clone();
+                    guard.config_hash = prev_meta.config_hash.clone();
+                    guard.enabled = prev_enabled;
+                    guard.args = prev_meta.args.clone();
+                    guard.processes = prev_meta.processes.clone();
+                    guard.bin_path = kdir.join(if prev_meta.bin_name.is_empty() {
+                        default_bin_name(ktype).to_string()
+                    } else {
+                        prev_meta.bin_name.clone()
+                    });
+                    guard.stats_port = prev_meta.stats_port;
+                    guard.stats_users = prev_meta.stats_users.clone();
+                    guard.stats_error.clear();
+                    guard.consecutive_failures = 0;
+                    guard.next_restart_at = None;
+                    self.update_kernel_nft(
+                        ktype,
+                        prev_enabled,
+                        if prev_enabled {
+                            prev_meta.ports.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        if prev_enabled { prev_meta.stats_port } else { 0 },
+                    )
+                    .await?;
+                    if prev_enabled {
+                        start_kernel_processes(&mut guard).await?;
+                        settle_children(&mut guard, ROLLBACK_SETTLE).await?;
+                    } else {
+                        guard.running = false;
+                        guard.pid = 0;
+                    }
+                    Ok::<PersistedKernelMeta, anyhow::Error>(prev_meta)
+                }
+                .await;
+                match rollback {
+                    Ok(prev_meta) => {
+                        guard.reported_version = prev_meta.installed_version.clone();
+                        guard.reported_config_hash = prev_meta.config_hash.clone();
+                        let prev_label = if manifest.meta_present {
+                            format!(
+                                "上一版 {}",
+                                if prev_meta.installed_version.is_empty() {
+                                    "（版本未知）".to_string()
+                                } else {
+                                    prev_meta.installed_version.clone()
+                                }
+                            )
+                        } else {
+                            "未安装状态".to_string()
+                        };
+                        let msg = format!(
+                            "内核 {ktype} 新版启动失败，已自动回滚到{prev_label}（{}）: {err}",
+                            if guard.running {
+                                "旧版已恢复运行"
+                            } else {
+                                "旧版未启用，保持停止"
+                            }
+                        );
+                        guard.error = msg.clone();
+                        bail!("{msg}");
+                    }
+                    Err(rollback_err) => {
+                        guard.running = false;
+                        guard.pid = 0;
+                        let msg = format!(
+                            "内核 {ktype} 新版启动失败且自动回滚失败，内核已停止: {err}；回滚错误: {rollback_err}"
+                        );
+                        guard.error = msg.clone();
+                        bail!("{msg}");
+                    }
+                }
+            }
+        }
     }
+
+    /// Build the check/probe jobs for an enabled apply. Fixed argv
+    /// per kernel (no shell, config names already validated as
+    /// safe names): xray `run -test -c <staged>`, sing-box
+    /// `check -c <staged>`, snell/mita trial-start probes with
+    /// loopback-ephemeral listen rewrites written into staging.
+    #[allow(clippy::too_many_arguments)]
+    fn build_check_jobs(
+        &self,
+        ktype: &str,
+        req: &KernelApplyRequest,
+        kdir: &Path,
+        staging: &Path,
+        check_bin: &Path,
+        staged_extras: &HashMap<String, PathBuf>,
+        staged_configs: &HashMap<String, String>,
+    ) -> Result<Vec<CheckJob>> {
+        let specs: Vec<ProcessSpec> = if req.processes.is_empty() {
+            vec![ProcessSpec {
+                name: ktype.to_string(),
+                bin: String::new(),
+                args: req.args.clone(),
+                env: HashMap::new(),
+            }]
+        } else {
+            req.processes.clone()
+        };
+        let mut jobs: Vec<CheckJob> = Vec::with_capacity(specs.len());
+        // Probe processes run in parallel: ephemeral ports must
+        // be distinct among them (bind-drop can repeat a port).
+        let mut used_probe_ports: std::collections::HashSet<u16> = std::collections::HashSet::new();
+        let mut next_probe_port = |udp: bool,
+                                   used: &mut std::collections::HashSet<u16>|
+         -> Result<u16> {
+            for _ in 0..64 {
+                let port = ephemeral_port(udp)?;
+                if used.insert(port) {
+                    return Ok(port);
+                }
+            }
+            bail!("无法分配互不冲突的探活端口")
+        };
+        for (idx, spec) in specs.iter().enumerate() {
+            let bin = if spec.bin.trim().is_empty() {
+                check_bin.to_path_buf()
+            } else if let Some(staged) = staged_extras.get(&spec.bin) {
+                staged.clone()
+            } else {
+                kdir.join(&spec.bin)
+            };
+            let mut env: HashMap<String, String> = spec
+                .env
+                .iter()
+                .filter(|(k, _)| ALLOWED_ENV_KEYS.contains(&k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let job = match ktype {
+                "xray" => {
+                    let cfg = check_config_name(&spec.args, ktype)?;
+                    if !staged_configs.contains_key(&cfg) {
+                        bail!("内核 {ktype} 配置 {cfg} 未随 apply 下发，无法校验，拒绝切换");
+                    }
+                    env.insert(
+                        "XRAY_LOCATION_ASSET".into(),
+                        staging.to_string_lossy().into_owned(),
+                    );
+                    CheckJob {
+                        label: format!("xray run -test ({})", spec.name),
+                        bin,
+                        args: vec![
+                            "run".into(),
+                            "-test".into(),
+                            "-c".into(),
+                            cfg.clone(),
+                        ],
+                        env,
+                        probe: false,
+                    }
+                }
+                "singbox" => {
+                    let cfg = check_config_name(&spec.args, ktype)?;
+                    if !staged_configs.contains_key(&cfg) {
+                        bail!("内核 {ktype} 配置 {cfg} 未随 apply 下发，无法校验，拒绝切换");
+                    }
+                    CheckJob {
+                        label: format!("sing-box check ({})", spec.name),
+                        bin,
+                        args: vec![
+                            "check".into(),
+                            "-c".into(),
+                            cfg.clone(),
+                        ],
+                        env,
+                        probe: false,
+                    }
+                }
+                "snell" => {
+                    let cfg = check_config_name(&spec.args, ktype)?;
+                    let Some(content) = staged_configs.get(&cfg) else {
+                        bail!("内核 {ktype} 配置 {cfg} 未随 apply 下发，无法校验，拒绝切换");
+                    };
+                    let probe_name = format!("probe-{idx}-{cfg}");
+                    let rewritten = rewrite_snell_probe(content, next_probe_port(false, &mut used_probe_ports)?)
+                        .map_err(|e| {
+                            anyhow::anyhow!("Snell 配置 {cfg} 校验失败，未切换: {e}")
+                        })?;
+                    crate::config::write_file_atomic(
+                        &staging.join(&probe_name),
+                        rewritten.as_bytes(),
+                    )?;
+                    CheckJob {
+                        label: format!("snell 试启动探活 ({})", spec.name),
+                        bin,
+                        args: vec!["-c".into(), probe_name.clone()],
+                        env,
+                        probe: true,
+                    }
+                }
+                "mieru" => {
+                    let cfg = spec
+                        .env
+                        .get("MITA_CONFIG_JSON_FILE")
+                        .cloned()
+                        .unwrap_or_default();
+                    let Some(content) = staged_configs.get(&cfg) else {
+                        bail!(
+                            "内核 {ktype} 配置 {cfg} 未随 apply 下发，无法校验，拒绝切换"
+                        );
+                    };
+                    let probe_name = format!("probe-{idx}-{cfg}");
+                    let udp = mieru_config_uses_udp(content);
+                    let rewritten =
+                        rewrite_mieru_probe(content, next_probe_port(udp, &mut used_probe_ports)?)
+                        .map_err(|e| {
+                            anyhow::anyhow!("Mieru 配置 {cfg} 校验失败，未切换: {e}")
+                        })?;
+                    crate::config::write_file_atomic(
+                        &staging.join(&probe_name),
+                        rewritten.as_bytes(),
+                    )?;
+                    env.insert("MITA_CONFIG_JSON_FILE".into(), probe_name.clone());
+                    env.insert(
+                        "MITA_UDS_PATH".into(),
+                        format!("/run/mita/flyx-probe-{}-{idx}.sock", std::process::id()),
+                    );
+                    CheckJob {
+                        label: format!("mita 试启动探活 ({})", spec.name),
+                        bin,
+                        args: vec!["run".into()],
+                        env,
+                        probe: true,
+                    }
+                }
+                other => bail!("不支持的内核类型: {other}"),
+            };
+            jobs.push(job);
+        }
+        if jobs.is_empty() {
+            bail!("内核 {ktype} 无可校验的进程规格，拒绝切换");
+        }
+        Ok(jobs)
+    }
+
 
     pub async fn control(&self, req: KernelControlRequest) -> Result<KernelState> {
         let ktype = req.r#type.trim().to_ascii_lowercase();
@@ -2001,6 +2632,8 @@ impl KernelManager {
                     guard.running = false;
                     guard.pid = 0;
                     guard.error = err.to_string();
+                } else if let Some(w) = commit_started(&mut guard) {
+                    guard.error = w;
                 }
             }
             "restart" => {
@@ -2023,6 +2656,8 @@ impl KernelManager {
                     guard.running = false;
                     guard.pid = 0;
                     guard.error = err.to_string();
+                } else if let Some(w) = commit_started(&mut guard) {
+                    guard.error = w;
                 }
             }
             "logs" => {}
@@ -2421,6 +3056,7 @@ impl KernelManager {
                 guard.next_restart_at = Some(Instant::now() + Duration::from_secs(backoff_secs));
             } else {
                 guard.error.clear();
+                let _ = commit_started(&mut guard);
                 // If it died repeatedly, enforce cooldown only if it exits again soon;
                 // consecutive_failures stays until 60s of stable uptime above.
                 guard.next_restart_at = if guard.consecutive_failures > 1 {
@@ -3618,6 +4254,845 @@ fn normalize_acme_dirfd(
         }
     }
     Ok(())
+}
+
+
+/// Extract the config file name from a validated `run -c <cfg>` /
+/// `-c <cfg>` arg shape for check construction.
+fn check_config_name(args: &[String], ktype: &str) -> Result<String> {
+    let shape: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+    let cfg = match shape.as_slice() {
+        ["run", "-c", cfg] => *cfg,
+        ["-c", cfg] => *cfg,
+        _ => bail!("内核 {ktype} 参数形态无法校验: {args:?}，拒绝切换"),
+    };
+    if !is_safe_name(cfg) {
+        bail!("内核 {ktype} 配置文件名非法: {cfg}，拒绝切换");
+    }
+    Ok(cfg.to_string())
+}
+
+// ─── Staged apply: check-before-swap + one-generation rollback ───
+//
+// A kernel apply never overwrites the live binary/config in place
+// any more. The new binary (hash-verified at download), extras,
+// geodata and config files land in `.flyx-staging/` inside the
+// kernel dir; the new binary then validates the new config
+// (xray `run -test -c`, sing-box `check -c`; snell/mita have no
+// offline check command upstream — `mita apply config` is an RPC
+// to the running daemon and mutates it — so they get a trial-start
+// probe on a loopback ephemeral port with every other config line
+// verbatim). Only after the check passes is the previous
+// binary+config+meta trio snapshotted to `.flyx-prev/` (exactly
+// one generation, hardlinks where possible) and the staged files
+// swapped in, meta last with `pending_start` set. A start/settle
+// failure rolls back to the trio once and reports it; a check
+// failure never stops the old process. Everything lives inside
+// the kernel dir, so the ownership/mode shaping (per-kernel uid,
+// non-root flyx-agent, capability-restricted root) is exactly the
+// one `prepare_permissions` already applies to the live files.
+
+const STAGING_DIR_NAME: &str = ".flyx-staging";
+const PREV_DIR_NAME: &str = ".flyx-prev";
+const PREV_NEW_DIR_NAME: &str = ".flyx-prev.new";
+const PREV_OLD_DIR_NAME: &str = ".flyx-prev.old";
+/// Per check-command bound. Config checks are local parses; the
+/// generous bound covers sing-box remote rule-set loading.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+/// Trial-start probe: how long a snell/mita probe process must
+/// stay alive to count as "config accepted".
+const PROBE_ALIVE: Duration = Duration::from_millis(900);
+/// Post-swap settle window in apply: a kernel that dies inside it
+/// (bind failure, removed-field rejection at init, ...) triggers
+/// the one-shot rollback instead of a crash loop under supervise.
+const APPLY_SETTLE: Duration = Duration::from_millis(1200);
+const ROLLBACK_SETTLE: Duration = Duration::from_millis(600);
+const CHECK_OUTPUT_CAP: usize = 64 * 1024;
+
+fn staging_dir(kdir: &Path) -> PathBuf {
+    kdir.join(STAGING_DIR_NAME)
+}
+fn prev_dir(kdir: &Path) -> PathBuf {
+    kdir.join(PREV_DIR_NAME)
+}
+
+/// Remove a staging/prev scratch path without following symlinks.
+fn remove_scratch_path(path: &Path) {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+            let _ = std::fs::remove_dir_all(path);
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_file(path);
+        }
+        Err(_) => {}
+    }
+}
+
+/// Sweep crash residue under the apply lock: a leftover staging
+/// dir (contains config copies with credentials) must not linger,
+/// and a prev rotation interrupted between renames recovers the
+/// old generation instead of losing the rollback trio.
+fn sweep_staged_scratch(kdir: &Path) {
+    let prev = prev_dir(kdir);
+    let prev_old = kdir.join(PREV_OLD_DIR_NAME);
+    if !prev.exists() && prev_old.exists() {
+        let _ = std::fs::rename(&prev_old, &prev);
+    }
+    remove_scratch_path(&staging_dir(kdir));
+    remove_scratch_path(&kdir.join(PREV_NEW_DIR_NAME));
+    if prev.exists() {
+        remove_scratch_path(&prev_old);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PrevEntry {
+    name: String,
+    present: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PrevManifest {
+    entries: Vec<PrevEntry>,
+    meta_present: bool,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    config_hash: String,
+}
+
+fn read_prev_manifest(kdir: &Path) -> Option<PrevManifest> {
+    let raw = std::fs::read_to_string(prev_dir(kdir).join("manifest.json")).ok()?;
+    let manifest: PrevManifest = serde_json::from_str(&raw).ok()?;
+    // A tampered manifest must never point the restore outside
+    // the kernel dir or at meta.json itself.
+    if manifest
+        .entries
+        .iter()
+        .any(|e| !is_safe_rel_path(&e.name) || e.name == "meta.json")
+    {
+        return None;
+    }
+    Some(manifest)
+}
+
+fn copy_preserve_mode(src: &Path, dst: &Path) -> Result<()> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mode = std::fs::metadata(src)?.permissions().mode() & 0o777;
+    std::fs::copy(src, dst)?;
+    std::fs::set_permissions(dst, std::fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+fn link_or_copy(src: &Path, dst: &Path) -> Result<()> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // Hardlink first: zero-copy and the live name is only ever
+    // replaced by rename, so the snapshot inode stays intact.
+    // protected_hardlinks / cross-device / ownership can refuse;
+    // a plain copy is the fallback (needs read permission).
+    if std::fs::hard_link(src, dst).is_ok() {
+        return Ok(());
+    }
+    let mode = std::fs::metadata(src)?.permissions().mode() & 0o777;
+    std::fs::copy(src, dst)?;
+    std::fs::set_permissions(dst, std::fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+/// Snapshot the current binary+config+meta trio into `.flyx-prev`
+/// (one generation; the previous generation is discarded only
+/// after the new snapshot is complete). `names` is every relative
+/// path the swap may create/overwrite/delete, so rollback also
+/// removes files the new apply added and restores files it
+/// deleted. Failure leaves the old prev untouched; the caller
+/// decides whether to proceed without rollback (honest degrade)
+/// and must then not use the stale generation.
+fn snapshot_prev(kdir: &Path, names: &[String], old_meta: &PersistedKernelMeta) -> Result<PrevManifest> {
+    let prev_new = kdir.join(PREV_NEW_DIR_NAME);
+    remove_scratch_path(&prev_new);
+    std::fs::create_dir_all(&prev_new)
+        .with_context(|| format!("创建上一版快照目录失败: {}", prev_new.display()))?;
+    let build = (|| -> Result<PrevManifest> {
+        let mut entries = Vec::with_capacity(names.len());
+        for name in names {
+            if !is_safe_rel_path(name) || name == "meta.json" {
+                bail!("快照文件名非法: {name}");
+            }
+            let src = kdir.join(name);
+            match std::fs::symlink_metadata(&src) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    bail!("内核文件 {name} 是符号链接，拒绝快照/切换")
+                }
+                Ok(meta) if meta.is_file() => {
+                    // Config-sized files are copied: a hardlinked
+                    // snapshot would be corrupted by any in-place
+                    // write to the live file. Only large
+                    // binaries/geodata take the hardlink path
+                    // (the swap itself is rename-only).
+                    let dst = prev_new.join(name);
+                    let result = if meta.len() > 4 * 1024 * 1024 {
+                        link_or_copy(&src, &dst)
+                    } else {
+                        copy_preserve_mode(&src, &dst)
+                    };
+                    result.with_context(|| format!("快照内核文件 {name} 失败"))?;
+                    entries.push(PrevEntry {
+                        name: name.clone(),
+                        present: true,
+                    });
+                }
+                Ok(_) => bail!("内核路径 {name} 不是普通文件，拒绝快照/切换"),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    entries.push(PrevEntry {
+                        name: name.clone(),
+                        present: false,
+                    });
+                }
+                Err(e) => return Err(e).with_context(|| format!("读取内核文件 {name} 状态失败")),
+            }
+        }
+        let meta_src = kdir.join("meta.json");
+        let meta_present = meta_src.is_file() && !meta_src.is_symlink();
+        if meta_present {
+            // Copy, not link: meta is small and must survive even
+            // an in-place edit of the live file.
+            let bytes = std::fs::read(&meta_src).context("快照 meta.json 失败")?;
+            crate::config::write_file_atomic(&prev_new.join("meta.json"), &bytes)
+                .context("写入快照 meta.json 失败")?;
+        }
+        let manifest = PrevManifest {
+            entries,
+            meta_present,
+            version: old_meta.installed_version.clone(),
+            config_hash: old_meta.config_hash.clone(),
+        };
+        crate::config::write_file_atomic(
+            &prev_new.join("manifest.json"),
+            &serde_json::to_vec_pretty(&manifest).context("序列化快照 manifest 失败")?,
+        )
+        .context("写入快照 manifest 失败")?;
+        Ok(manifest)
+    })();
+    let manifest = match build {
+        Ok(m) => m,
+        Err(e) => {
+            remove_scratch_path(&prev_new);
+            return Err(e);
+        }
+    };
+    // Rotate generations: prev -> prev.old, prev.new -> prev,
+    // then drop prev.old. A crash mid-rotation is recovered by
+    // sweep_staged_scratch (prev.old restored when prev missing).
+    let prev = prev_dir(kdir);
+    let prev_old = kdir.join(PREV_OLD_DIR_NAME);
+    remove_scratch_path(&prev_old);
+    if prev.exists() {
+        std::fs::rename(&prev, &prev_old).context("轮换上一版快照失败")?;
+    }
+    if let Err(e) = std::fs::rename(&prev_new, &prev) {
+        if prev_old.exists() && !prev.exists() {
+            let _ = std::fs::rename(&prev_old, &prev);
+        }
+        remove_scratch_path(&prev_new);
+        return Err(e).context("安装上一版快照失败");
+    }
+    remove_scratch_path(&prev_old);
+    Ok(manifest)
+}
+
+/// Restore the `.flyx-prev` trio over the live files. The prev
+/// generation is kept (copied, not moved) so a failed rollback
+/// start can be retried/inspected; the next successful apply
+/// snapshots afresh. Returns the restored meta (default when the
+/// snapshot predates any install).
+fn restore_prev(kdir: &Path, manifest: &PrevManifest) -> Result<PersistedKernelMeta> {
+    let prev = prev_dir(kdir);
+    for entry in &manifest.entries {
+        let dest = kdir.join(&entry.name);
+        if entry.present {
+            let src = prev.join(&entry.name);
+            let meta = std::fs::symlink_metadata(&src)
+                .with_context(|| format!("上一版快照缺少文件 {}", entry.name))?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                bail!("上一版快照文件 {} 不是普通文件，拒绝回滚恢复", entry.name);
+            }
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let tmp = unique_tmp_path(&dest);
+            let _guard = TempFileGuard::new(tmp.clone());
+            copy_preserve_mode(&src, &tmp)
+                .with_context(|| format!("恢复上一版文件 {} 失败", entry.name))?;
+            std::fs::rename(&tmp, &dest)
+                .with_context(|| format!("恢复上一版文件 {} 失败", entry.name))?;
+        } else {
+            match std::fs::symlink_metadata(&dest) {
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+                    bail!("回滚需删除的路径 {} 是目录，拒绝删除", entry.name)
+                }
+                Ok(_) => {
+                    std::fs::remove_file(&dest)
+                        .with_context(|| format!("回滚删除新增文件 {} 失败", entry.name))?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    if manifest.meta_present {
+        let bytes = std::fs::read(prev.join("meta.json")).context("读取上一版 meta.json 失败")?;
+        crate::config::write_file_atomic(&kdir.join("meta.json"), &bytes)
+            .context("恢复上一版 meta.json 失败")?;
+        Ok(serde_json::from_slice(&bytes).unwrap_or_default())
+    } else {
+        let _ = std::fs::remove_file(kdir.join("meta.json"));
+        Ok(PersistedKernelMeta::default())
+    }
+}
+
+/// Config-file shapes the panel renders; a stale one left by a
+/// deleted inbound is removed at swap (and restored on rollback).
+fn is_kernel_config_name(name: &str) -> bool {
+    is_safe_name(name)
+        && (name == "config.json"
+            || (name.starts_with("snell-") && name.ends_with(".conf"))
+            || (name.starts_with("mieru-") && name.ends_with(".json")))
+}
+
+/// Tail-truncate check/probe output for error reporting: the
+/// actionable line is at the end, and panel last_error is capped
+/// downstream anyway. Never echo a whole config back.
+fn truncate_check_output(raw: &str) -> String {
+    let cleaned: String = raw
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let chars: Vec<char> = cleaned.chars().collect();
+    if chars.len() > 800 {
+        format!("…{}", chars[chars.len() - 800..].iter().collect::<String>())
+    } else {
+        cleaned
+    }
+}
+
+fn ephemeral_port(udp: bool) -> Result<u16> {
+    if udp {
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        Ok(sock.local_addr()?.port())
+    } else {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        Ok(listener.local_addr()?.port())
+    }
+}
+
+/// Snell has no check flag: rewrite only the listen line to a
+/// loopback ephemeral port (the old process still holds the real
+/// port) and trial-start. Every other line is verbatim, so an
+/// unknown key / bad mode / empty PSK the new binary rejects
+/// still fails the probe. The original listen value is validated
+/// here since the probe no longer exercises it.
+fn rewrite_snell_probe(content: &str, port: u16) -> Result<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen_listen = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if !seen_listen && trimmed.starts_with("listen") {
+            let Some((key, value)) = trimmed.split_once('=') else {
+                bail!("Snell 配置 listen 行格式非法: {trimmed}");
+            };
+            if key.trim() != "listen" {
+                out.push(line.to_string());
+                continue;
+            }
+            for part in value.split(',') {
+                let part = part.trim();
+                let Some((host, port_s)) = part.rsplit_once(':') else {
+                    bail!("Snell 配置 listen 地址非法: {part}");
+                };
+                let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+                if host.parse::<std::net::IpAddr>().is_err() {
+                    bail!("Snell 配置 listen 必须是 IP 字面量: {part}");
+                }
+                match port_s.trim().parse::<u32>() {
+                    Ok(p) if (1..=65535).contains(&p) => {}
+                    _ => bail!("Snell 配置 listen 端口非法: {part}"),
+                }
+            }
+            seen_listen = true;
+            out.push(format!("listen = 127.0.0.1:{port}"));
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    if !seen_listen {
+        bail!("Snell 配置缺少 listen 行，拒绝切换");
+    }
+    Ok(out.join("\n") + "\n")
+}
+
+/// Mita has no offline check (`apply config` is a mutating RPC):
+/// rewrite only the port bindings to loopback ephemeral ports and
+/// trial-start. Users/dns/mtu/trafficPattern stay verbatim.
+fn rewrite_mieru_probe(content: &str, port: u16) -> Result<String> {
+    let mut cfg: serde_json::Value =
+        serde_json::from_str(content).context("Mieru 配置不是合法 JSON，拒绝切换")?;
+    let Some(obj) = cfg.as_object_mut() else {
+        bail!("Mieru 配置不是 JSON 对象，拒绝切换");
+    };
+    let Some(bindings) = obj.get_mut("portBindings").and_then(|v| v.as_array_mut()) else {
+        bail!("Mieru 配置缺少 portBindings，拒绝切换");
+    };
+    if bindings.is_empty() {
+        bail!("Mieru 配置 portBindings 为空，拒绝切换");
+    }
+    for (i, binding) in bindings.iter_mut().enumerate() {
+        let protocol = binding
+            .get("protocol")
+            .and_then(|v| v.as_str())
+            .unwrap_or("TCP")
+            .to_ascii_uppercase();
+        if protocol != "TCP" && protocol != "UDP" {
+            bail!("Mieru 配置 portBindings protocol 非法: {protocol}");
+        }
+        *binding = serde_json::json!({
+            "port": port.saturating_add(i as u16),
+            "protocol": protocol,
+        });
+    }
+    obj.insert(
+        "listenIPAddress".into(),
+        serde_json::Value::String("127.0.0.1".into()),
+    );
+    Ok(serde_json::to_string_pretty(&cfg)?)
+}
+
+/// Strip `experimental.v2ray_api` from a staged sing-box config
+/// when the binary lacks the build tag (same degradation the
+/// start path applies; without it `sing-box check` would reject
+/// every metered config on official builds). Returns the
+/// stripped text, or None when there is nothing to strip.
+fn strip_v2ray_api_content(content: &str) -> Option<String> {
+    let mut cfg: serde_json::Value = serde_json::from_str(content).ok()?;
+    cfg.get("experimental")?.get("v2ray_api")?;
+    if let Some(exp) = cfg.get_mut("experimental").and_then(|e| e.as_object_mut()) {
+        exp.remove("v2ray_api");
+        if exp.is_empty() {
+            if let Some(obj) = cfg.as_object_mut() {
+                obj.remove("experimental");
+            }
+        }
+    }
+    serde_json::to_string_pretty(&cfg).ok()
+}
+
+struct CheckJob {
+    label: String,
+    bin: PathBuf,
+    args: Vec<String>,
+    env: HashMap<String, String>,
+    probe: bool,
+}
+
+/// Environment for a check/probe child: same clean set as the
+/// kernel itself, plus the job's explicit overrides. Fixed argv,
+/// no shell anywhere in the check path.
+fn check_child_env(overrides: &HashMap<String, String>) -> HashMap<String, String> {
+    let mut env: HashMap<String, String> = HashMap::new();
+    for key in [
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "TZ",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+    ] {
+        if let Ok(value) = std::env::var(key) {
+            env.insert(key.to_string(), value);
+        }
+    }
+    for (k, v) in overrides {
+        env.insert(k.clone(), v.clone());
+    }
+    env
+}
+
+struct SpawnedCheck {
+    label: String,
+    child: Child,
+    out_task: tokio::task::JoinHandle<Vec<u8>>,
+    err_task: tokio::task::JoinHandle<Vec<u8>>,
+}
+
+async fn read_capped_drain<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> Vec<u8> {
+    let mut kept: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if kept.len() < cap {
+                    let take = (cap - kept.len()).min(n);
+                    kept.extend_from_slice(&chunk[..take]);
+                }
+                // Beyond the cap: drain and discard so the child
+                // never blocks on a full pipe.
+            }
+        }
+    }
+    kept
+}
+
+fn spawn_check(
+    job: &CheckJob,
+    cwd: &Path,
+    kernel_ids: Option<(u32, u32)>,
+) -> Result<SpawnedCheck> {
+    let mut cmd = Command::new(&job.bin);
+    cmd.env_clear()
+        .envs(check_child_env(&job.env))
+        .args(&job.args)
+        .current_dir(cwd)
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // The check runs the (possibly brand-new) kernel binary: it
+    // gets exactly the kernel's privilege shaping, never the
+    // agent's identity.
+    kernel_privs::configure_child(&mut cmd, kernel_ids);
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("启动内核校验进程 {} 失败", job.label))?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    Ok(SpawnedCheck {
+        label: job.label.clone(),
+        child,
+        out_task: tokio::spawn(read_capped_drain(stdout, CHECK_OUTPUT_CAP)),
+        err_task: tokio::spawn(read_capped_drain(stderr, CHECK_OUTPUT_CAP)),
+    })
+}
+
+fn kill_check_group(child: &Child) {
+    if let Some(pid) = child.id().filter(|&p| p > 0 && p <= i32::MAX as u32) {
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
+        }
+    }
+}
+
+async fn finish_check(mut spawned: SpawnedCheck) -> String {
+    let _ = timeout(Duration::from_secs(2), spawned.child.wait()).await;
+    if matches!(spawned.child.try_wait(), Ok(None)) {
+        if let Some(pid) = spawned.child.id().filter(|&p| p > 0 && p <= i32::MAX as u32) {
+            unsafe {
+                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+        let _ = spawned.child.start_kill();
+        let _ = timeout(Duration::from_secs(2), spawned.child.wait()).await;
+    }
+    let out = spawned.out_task.await.unwrap_or_default();
+    let err = spawned.err_task.await.unwrap_or_default();
+    let mut text = String::from_utf8_lossy(&err).into_owned();
+    if !out.is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&String::from_utf8_lossy(&out));
+    }
+    truncate_check_output(&text)
+}
+
+
+fn mieru_config_uses_udp(content: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(content)
+        .ok()
+        .and_then(|v| {
+            v.get("portBindings")?.as_array().map(|bindings| {
+                bindings.iter().any(|b| {
+                    b.get("protocol")
+                        .and_then(|p| p.as_str())
+                        .is_some_and(|p| p.eq_ignore_ascii_case("udp"))
+                })
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Mirror live auxiliary files into staging for the check's
+/// working directory (see apply). Best effort per file: a file
+/// that cannot be mirrored surfaces as a check error naming it,
+/// never as a silent skip of the check itself.
+fn mirror_live_files_for_check(
+    kdir: &Path,
+    staging: &Path,
+    staged_files: &[(String, PathBuf)],
+) {
+    let staged_names: std::collections::HashSet<&str> =
+        staged_files.iter().map(|(n, _)| n.as_str()).collect();
+    if let Ok(entries) = std::fs::read_dir(kdir) {
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if name == "meta.json"
+                || name == STAGING_DIR_NAME
+                || name == PREV_DIR_NAME
+                || staged_names.contains(name.as_str())
+                || is_download_tmp_name(&name)
+            {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_file() && !entry.path().is_symlink() {
+                let dst = staging.join(&name);
+                if !dst.exists() {
+                    let _ = link_or_copy(&entry.path(), &dst);
+                }
+            }
+        }
+    }
+    // sing-box ACME store: bounded recursive copy so an acme
+    // inbound check sees the issued certs/account.
+    fn mirror_acme(src: &Path, dst: &Path, depth: usize, budget: &mut usize) {
+        if depth > 4 || *budget == 0 {
+            return;
+        }
+        let _ = std::fs::create_dir_all(dst);
+        if let Ok(entries) = std::fs::read_dir(src) {
+            for entry in entries.flatten() {
+                if *budget == 0 {
+                    return;
+                }
+                let path = entry.path();
+                if path.is_symlink() {
+                    continue;
+                }
+                if path.is_dir() {
+                    mirror_acme(&path, &dst.join(entry.file_name()), depth + 1, budget);
+                } else if path.is_file() {
+                    *budget -= 1;
+                    let _ = copy_preserve_mode(&path, &dst.join(entry.file_name()));
+                }
+            }
+        }
+    }
+    let acme = kdir.join("acme");
+    if acme.is_dir() && !acme.is_symlink() {
+        let mut budget = 256usize;
+        mirror_acme(&acme, &staging.join("acme"), 0, &mut budget);
+    }
+}
+
+/// prepare_permissions deliberately skips `acme` subtrees, so
+/// the mirrored staging copy needs its own kernel-readable
+/// modes (group kernel gid when possible, else contained 0755).
+fn fix_staged_acme_modes(staging: &Path, ids: Option<(u32, u32)>) {
+    fn walk(path: &Path, ids: Option<(u32, u32)>, depth: usize) {
+        if depth > 4 {
+            return;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        if let Some((_, gid)) = ids {
+            let _ = std::os::unix::fs::chown(path, None, Some(gid));
+        }
+        let grouped = ids.is_some_and(|(_, gid)| {
+            std::fs::metadata(path).map(|m| m.gid() == gid).unwrap_or(false)
+        });
+        let mode = match (meta.is_dir(), grouped, ids.is_some()) {
+            (true, true, _) => 0o750,
+            (true, false, true) => 0o755,
+            (true, _, false) => 0o700,
+            (false, true, _) => 0o640,
+            (false, false, true) => 0o644,
+            (false, _, false) => 0o600,
+        };
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+        if meta.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    walk(&entry.path(), ids, depth + 1);
+                }
+            }
+        }
+    }
+    let acme = staging.join("acme");
+    if acme.exists() {
+        walk(&acme, ids, 0);
+    }
+}
+
+/// Run every check job. `run -test` / `check` jobs must exit 0
+/// within CHECK_TIMEOUT; probe jobs (snell/mita) are spawned
+/// together and must all still be alive after PROBE_ALIVE, then
+/// are stopped. Any failure is an error naming the job and the
+/// truncated output tail.
+async fn run_kernel_checks(
+    jobs: &[CheckJob],
+    cwd: &Path,
+    kernel_ids: Option<(u32, u32)>,
+) -> Result<()> {
+    for job in jobs.iter().filter(|j| !j.probe) {
+        let mut spawned = spawn_check(job, cwd, kernel_ids)?;
+        match timeout(CHECK_TIMEOUT, spawned.child.wait()).await {
+            Ok(Ok(status)) if status.success() => {
+                let _ = finish_check(spawned).await;
+            }
+            Ok(Ok(status)) => {
+                let tail = finish_check(spawned).await;
+                bail!(
+                    "内核配置校验失败（{}，{status}）{}",
+                    job.label,
+                    if tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {tail}")
+                    }
+                );
+            }
+            Ok(Err(e)) => {
+                let _ = finish_check(spawned).await;
+                bail!("内核配置校验进程 {} 等待失败: {e}", job.label);
+            }
+            Err(_) => {
+                kill_check_group(&spawned.child);
+                let tail = finish_check(spawned).await;
+                bail!(
+                    "内核配置校验超时（{}，{} 秒）{}",
+                    job.label,
+                    CHECK_TIMEOUT.as_secs(),
+                    if tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {tail}")
+                    }
+                );
+            }
+        }
+    }
+    let probe_jobs: Vec<&CheckJob> = jobs.iter().filter(|j| j.probe).collect();
+    if !probe_jobs.is_empty() {
+        let mut spawned: Vec<SpawnedCheck> = Vec::with_capacity(probe_jobs.len());
+        for job in &probe_jobs {
+            if let Some(uds) = job.env.get("MITA_UDS_PATH") {
+                let _ = std::fs::remove_file(uds);
+            }
+            match spawn_check(job, cwd, kernel_ids) {
+                Ok(s) => spawned.push(s),
+                Err(e) => {
+                    for s in spawned {
+                        kill_check_group(&s.child);
+                        let _ = finish_check(s).await;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        sleep(PROBE_ALIVE).await;
+        let mut failure: Option<String> = None;
+        for s in &mut spawned {
+            if let Ok(Some(status)) = s.child.try_wait() {
+                if failure.is_none() {
+                    failure = Some(format!(
+                        "内核试启动探活失败（{}，进程已退出 {status}）",
+                        s.label
+                    ));
+                }
+            }
+        }
+        for s in spawned {
+            kill_check_group(&s.child);
+            let tail = finish_check(s).await;
+            if let Some(msg) = &mut failure {
+                if !tail.is_empty() && !msg.contains(&tail) {
+                    *msg = format!("{msg}: {tail}");
+                }
+            }
+        }
+        for job in &probe_jobs {
+            if let Some(uds) = job.env.get("MITA_UDS_PATH") {
+                let _ = std::fs::remove_file(uds);
+            }
+        }
+        if let Some(msg) = failure {
+            bail!("{}", truncate_check_output(&msg));
+        }
+    }
+    Ok(())
+}
+
+/// Poll freshly started children for the settle window; an exit
+/// inside it is a start failure (children stopped, error carries
+/// the log tail).
+async fn settle_children(k: &mut SupervisedKernel, window: Duration) -> Result<()> {
+    let deadline = Instant::now() + window;
+    loop {
+        for child in &mut k.children {
+            if let Ok(Some(status)) = child.try_wait() {
+                stop_children(&mut k.children).await;
+                k.running = false;
+                k.pid = 0;
+                sleep(Duration::from_millis(30)).await;
+                let tail = k
+                    .logs
+                    .lock()
+                    .await
+                    .iter()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .cloned()
+                    .unwrap_or_default();
+                if tail.is_empty() {
+                    bail!("内核启动后立即退出: {status}");
+                } else {
+                    bail!("内核启动后立即退出: {status} ({tail})");
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return Ok(());
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Mark the current version/config as actually applied: telemetry
+/// may now report it, and the meta pending-start marker clears.
+/// Returns a warning when the meta rewrite fails (the kernel is
+/// running; a later restore may roll back if it then fails to
+/// start, which is the safe direction).
+fn commit_started(k: &mut SupervisedKernel) -> Option<String> {
+    k.reported_version = k.version.clone();
+    k.reported_config_hash = k.config_hash.clone();
+    if let Some(mut meta) = read_meta(&k.dir) {
+        if meta.pending_start {
+            meta.pending_start = false;
+            if let Err(e) = crate::config::write_file_atomic(
+                &k.dir.join("meta.json"),
+                &serde_json::to_vec_pretty(&meta).unwrap_or_default(),
+            ) {
+                return Some(format!(
+                    "内核已启动但清除 meta 待启动标记失败: {e}（agent 重启后若启动失败可能回滚上一版）"
+                ));
+            }
+        }
+    }
+    None
 }
 
 async fn start_kernel_processes(k: &mut SupervisedKernel) -> Result<()> {
@@ -5065,6 +6540,232 @@ mod tests {
         assert_eq!(restart_backoff_secs(9), 60);
         assert_eq!(restart_backoff_secs(10), 300);
         assert_eq!(restart_backoff_secs(1000), 300);
+    }
+
+
+    fn staged_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "flyx-staged-{tag}-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn staged_snapshot_restore_trio_added_and_removed_files() {
+        let kdir = staged_test_dir("snapshot");
+        std::fs::write(kdir.join("xray"), b"old-bin").unwrap();
+        std::fs::write(kdir.join("config.json"), b"old-config").unwrap();
+        std::fs::write(kdir.join("snell-1.conf"), b"stale").unwrap();
+        let old_meta = PersistedKernelMeta {
+            installed_version: "1.0".into(),
+            config_hash: "hash1".into(),
+            bin_name: "xray".into(),
+            ..Default::default()
+        };
+        crate::config::write_file_atomic(
+            &kdir.join("meta.json"),
+            &serde_json::to_vec(&old_meta).unwrap(),
+        )
+        .unwrap();
+        let names = vec![
+            "xray".to_string(),
+            "config.json".to_string(),
+            "snell-1.conf".to_string(),
+            "geoip.dat".to_string(),
+        ];
+        let manifest = snapshot_prev(&kdir, &names, &old_meta).unwrap();
+        assert!(manifest.meta_present);
+        // Simulate swap: overwrite, delete stale, add new file.
+        std::fs::write(kdir.join("xray"), b"new-bin").unwrap();
+        std::fs::write(kdir.join("config.json"), b"new-config").unwrap();
+        std::fs::remove_file(kdir.join("snell-1.conf")).unwrap();
+        std::fs::write(kdir.join("geoip.dat"), b"geo").unwrap();
+        std::fs::write(kdir.join("meta.json"), b"{}").unwrap();
+        let restored = restore_prev(&kdir, &manifest).unwrap();
+        assert_eq!(restored.installed_version, "1.0");
+        assert_eq!(std::fs::read(kdir.join("xray")).unwrap(), b"old-bin");
+        assert_eq!(
+            std::fs::read(kdir.join("config.json")).unwrap(),
+            b"old-config"
+        );
+        assert_eq!(std::fs::read(kdir.join("snell-1.conf")).unwrap(), b"stale");
+        assert!(!kdir.join("geoip.dat").exists());
+        // Prev generation kept for inspection/retry, exactly one.
+        assert!(read_prev_manifest(&kdir).is_some());
+        assert!(!kdir.join(PREV_NEW_DIR_NAME).exists());
+        assert!(!kdir.join(PREV_OLD_DIR_NAME).exists());
+        let _ = std::fs::remove_dir_all(&kdir);
+    }
+
+    #[test]
+    fn staged_probe_rewrites_and_output_truncation() {
+        let snell = "[snell-server]\nlisten = [::]:8443\npsk = secret\nmode = default\n";
+        let out = rewrite_snell_probe(snell, 19001).unwrap();
+        assert!(out.contains("listen = 127.0.0.1:19001"), "{out}");
+        assert!(out.contains("psk = secret"));
+        assert!(rewrite_snell_probe("[snell-server]\npsk = x\n", 1).is_err());
+        assert!(rewrite_snell_probe("listen = example.com:8443\n", 1).is_err());
+        assert!(rewrite_snell_probe("listen = 0.0.0.0:99999\n", 1).is_err());
+
+        let mieru = r#"{"portBindings":[{"portRange":"8000-8010","protocol":"UDP"}],"users":[{"name":"a","password":"p"}],"listenIPAddress":"0.0.0.0","mtu":1400}"#;
+        let out = rewrite_mieru_probe(mieru, 19002).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["portBindings"][0]["port"], 19002);
+        assert_eq!(v["portBindings"][0]["protocol"], "UDP");
+        assert_eq!(v["listenIPAddress"], "127.0.0.1");
+        assert_eq!(v["mtu"], 1400);
+        assert!(rewrite_mieru_probe("not json", 1).is_err());
+        assert!(rewrite_mieru_probe(r#"{"users":[]}"#, 1).is_err());
+
+        let long = "x".repeat(5000);
+        let truncated = truncate_check_output(&format!("first\n{long}\nlast line"));
+        assert!(truncated.chars().count() <= 801);
+        assert!(truncated.ends_with("last line"));
+
+        let cfg = r#"{"experimental":{"v2ray_api":{"listen":"127.0.0.1:1"}},"inbounds":[]}"#;
+        let stripped = strip_v2ray_api_content(cfg).unwrap();
+        assert!(!stripped.contains("v2ray_api"), "{stripped}");
+        assert!(strip_v2ray_api_content(r#"{"inbounds":[]}"#).is_none());
+    }
+
+    #[tokio::test]
+    async fn staged_check_probe_alive_and_exit() {
+        let dir = staged_test_dir("probe");
+        let alive = dir.join("alive.sh");
+        std::fs::write(&alive, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        let dead = dir.join("dead.sh");
+        std::fs::write(&dead, "#!/bin/sh\necho 'bad mode' >&2\nexit 3\n").unwrap();
+        for f in [&alive, &dead] {
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let job = |bin: &Path| CheckJob {
+            label: "probe".into(),
+            bin: bin.to_path_buf(),
+            args: vec![],
+            env: HashMap::new(),
+            probe: true,
+        };
+        run_kernel_checks(&[job(&alive)], &dir, None).await.unwrap();
+        let err = run_kernel_checks(&[job(&dead)], &dir, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("探活失败") && err.contains("bad mode"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fake xray: `-test` rejects configs containing BAD, the real
+    /// run dies on DIE and otherwise sleeps. Exercises the full
+    /// staged apply: check failure keeps the old process/config,
+    /// start failure rolls back to the previous trio.
+    #[tokio::test]
+    async fn staged_apply_check_fail_keeps_old_and_start_fail_rolls_back() {
+        if unsafe { libc::geteuid() } == 0 {
+            // Root test env would need the privilege-drop caps;
+            // the AsAgent path is what this exercises.
+            return;
+        }
+        let data = staged_test_dir("apply");
+        let kdir = data.join("kernels").join("xray");
+        std::fs::create_dir_all(&kdir).unwrap();
+        let bin = kdir.join("xray");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\n\
+             if [ \"$2\" = \"-test\" ]; then\n\
+             \x20 grep -q BAD \"$4\" && { echo 'unknown field BAD' >&2; exit 1; }\n\
+             \x20 exit 0\n\
+             fi\n\
+             grep -q DIE config.json && { echo 'bind failed DIE' >&2; exit 1; }\n\
+             exec sleep 1000\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bin_sha = hash_file_sha256(&bin).unwrap();
+        let meta = PersistedKernelMeta {
+            version: "1.0".into(),
+            installed_version: "1.0".into(),
+            config_hash: "hash0".into(),
+            enabled: true,
+            args: vec!["run".into(), "-c".into(), "config.json".into()],
+            bin_name: "xray".into(),
+            installed_sha256: bin_sha,
+            ..Default::default()
+        };
+        crate::config::write_file_atomic(
+            &kdir.join("meta.json"),
+            &serde_json::to_vec_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(kdir.join("config.json"), "{\"v\":0}").unwrap();
+
+        let manager = KernelManager::new(&data, None);
+        let apply = |content: &str, hash: &str| KernelApplyRequest {
+            r#type: "xray".into(),
+            version: "1.0".into(),
+            files: vec![flyx_common::protocol::KernelFile {
+                name: "config.json".into(),
+                content: content.into(),
+            }],
+            args: vec!["run".into(), "-c".into(), "config.json".into()],
+            hash: hash.into(),
+            enabled: true,
+            ..Default::default()
+        };
+
+        // Good apply 1 + 2: second snapshots the first as prev.
+        let st = manager.apply(apply("{\"v\":1}", "hash1")).await.unwrap();
+        assert!(st.running && st.config_hash == "hash1", "{st:?}");
+        let st = manager.apply(apply("{\"v\":2}", "hash2")).await.unwrap();
+        assert!(st.running && st.config_hash == "hash2", "{st:?}");
+        assert!(!read_meta(&kdir).unwrap().pending_start);
+
+        // Check failure: old process/config/meta untouched.
+        let err = manager
+            .apply(apply("{\"BAD\":true}", "hash-bad"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("校验失败") && err.contains("旧版继续运行"), "{err}");
+        let status = manager.status().await;
+        let k = &status.kernels[0];
+        assert!(k.running, "{k:?}");
+        assert_eq!(k.config_hash, "hash2");
+        assert!(k.error.contains("校验失败"), "{}", k.error);
+        assert_eq!(
+            std::fs::read_to_string(kdir.join("config.json")).unwrap(),
+            "{\"v\":2}"
+        );
+        assert_eq!(read_meta(&kdir).unwrap().config_hash, "hash2");
+        assert!(!staging_dir(&kdir).exists());
+
+        // Start failure after check passes: rollback to hash2 trio.
+        let err = manager
+            .apply(apply("{\"DIE\":true}", "hash-die"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("已自动回滚"), "{err}");
+        let status = manager.status().await;
+        let k = &status.kernels[0];
+        assert!(k.running, "{k:?}");
+        assert_eq!(k.config_hash, "hash2");
+        assert_eq!(k.version, "1.0");
+        assert!(k.error.contains("已自动回滚"), "{}", k.error);
+        assert_eq!(
+            std::fs::read_to_string(kdir.join("config.json")).unwrap(),
+            "{\"v\":2}"
+        );
+        let meta = read_meta(&kdir).unwrap();
+        assert_eq!(meta.config_hash, "hash2");
+        assert!(!meta.pending_start);
+        assert!(!staging_dir(&kdir).exists());
+        manager.stop_all().await;
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]
