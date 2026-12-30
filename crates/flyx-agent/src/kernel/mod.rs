@@ -1769,12 +1769,26 @@ impl KernelManager {
         } else {
             req.version.trim().to_string()
         };
-        check_version_change(
-            ktype,
-            &installed_version,
-            &target_version,
-            req.download.is_some(),
-        )?;
+        // A disabled / no-work apply (kernel disabled, or
+        // snell/mieru with no active inbounds — the panel strips
+        // the download spec and sends enabled=false with the
+        // desired version) must always land: stopping/revoking
+        // cannot fail on a version mismatch, a missing spec, or
+        // a tampered-binary hash. Nothing installs or swaps
+        // through this path; meta.version records the desired
+        // version while installed_version keeps the old value
+        // (empty when never installed), and the first enabled
+        // sync installs the desired version behind the check
+        // gate. The hard failures below therefore only guard
+        // applies that will actually run the binary.
+        if req.enabled {
+            check_version_change(
+                ktype,
+                &installed_version,
+                &target_version,
+                req.download.is_some(),
+            )?;
+        }
 
         // M11: one cumulative download budget for the whole apply, so many
         // extras/geodata cannot each spend the per-file cap and fill disk.
@@ -1789,15 +1803,16 @@ impl KernelManager {
         // binary lands in staging (archive hash verified inside
         // install_binary) and only replaces the live one after the
         // config check passes.
-        let mut needs_install = !bin_path.exists()
-            || (target_version != "latest" && installed_version != target_version);
+        let mut needs_install = req.enabled
+            && (!bin_path.exists()
+                || (target_version != "latest" && installed_version != target_version));
         // Panel archive pin is authoritative on every apply: if the
         // spec's pinned archive hash differs from the one recorded at
         // install time (pin corrected / TOFU replaced / legacy meta
         // without a recorded pin), reinstall even at the same
         // version. The meta self-record alone never authorizes the
         // installed binary.
-        if !needs_install {
+        if req.enabled && !needs_install {
             if let Some(dl) = &req.download {
                 let expected_archive = expected_archive_sha(dl)?;
                 if !archive_sha256.eq_ignore_ascii_case(&expected_archive) {
@@ -1806,7 +1821,7 @@ impl KernelManager {
                 }
             }
         }
-        if !needs_install {
+        if req.enabled && !needs_install {
             match verify_recorded_hash(&bin_path, &installed_sha256, &format!("内核 {ktype}")) {
                 Ok(actual) => installed_sha256 = actual,
                 Err(err) => {
@@ -1846,9 +1861,10 @@ impl KernelManager {
         };
 
         // Extra binaries: same pinned-hash + re-verification rules,
-        // staged like the main binary.
+        // staged like the main binary. Skipped entirely on a
+        // disabled apply (recorded hashes/versions carry over).
         let mut staged_extras: HashMap<String, PathBuf> = HashMap::new();
-        for extra in &req.extras {
+        for extra in req.extras.iter().filter(|_| req.enabled) {
             let extra_bin = kdir.join(&extra.name);
             let recorded_ver = extra_versions.get(&extra.name).cloned().unwrap_or_default();
             if !extra.version.trim().is_empty()
@@ -1936,7 +1952,8 @@ impl KernelManager {
         // unrecorded one is re-downloaded (or refused without URL).
         // Downloads land in staging so the config check sees the new
         // data (xray via XRAY_LOCATION_ASSET) before the swap.
-        for geo in &req.geo_data {
+        // Skipped on a disabled apply like the binary itself.
+        for geo in req.geo_data.iter().filter(|_| req.enabled) {
             if !is_safe_name(&geo.name) {
                 bail!("非法 geodata 文件名: {}", geo.name);
             }
@@ -2162,7 +2179,11 @@ impl KernelManager {
 
         let meta = PersistedKernelMeta {
             version: target_version.clone(),
-            installed_version: if installed_version.is_empty() {
+            // Disabled apply with nothing installed yet (fresh
+            // snell/mieru pre-install): installed stays empty —
+            // claiming the desired version would make the panel
+            // record a binary that does not exist on the node.
+            installed_version: if installed_version.is_empty() && req.enabled {
                 target_version.clone()
             } else {
                 installed_version.clone()
@@ -7348,6 +7369,111 @@ mod tests {
         assert!(!meta.pending_start);
         assert!(!staging_dir(&kdir).exists());
         manager.stop_all().await;
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// Disabled apply with a desired version that differs from
+    /// the installed one and no download spec (panel strips it
+    /// when the kernel will not run): the stop/config must land,
+    /// installed_version keeps the old value, and even a binary
+    /// failing hash re-verification cannot block the stop. The
+    /// desired version installs on the first enabled sync.
+    #[tokio::test]
+    async fn disabled_apply_version_mismatch_still_stops() {
+        let data = staged_test_dir("disabled-mismatch");
+        let kdir = data.join("kernels").join("xray");
+        std::fs::create_dir_all(&kdir).unwrap();
+        // Binary content deliberately disagrees with the
+        // recorded hash (tampered / legacy shape).
+        std::fs::write(kdir.join("xray"), b"tampered-bin").unwrap();
+        std::fs::write(kdir.join("config.json"), "{\"v\":0}").unwrap();
+        let meta = PersistedKernelMeta {
+            version: "1.0".into(),
+            installed_version: "1.0".into(),
+            config_hash: "hash0".into(),
+            enabled: true,
+            args: vec!["run".into(), "-c".into(), "config.json".into()],
+            bin_name: "xray".into(),
+            installed_sha256: "0".repeat(64),
+            ..Default::default()
+        };
+        crate::config::write_file_atomic(
+            &kdir.join("meta.json"),
+            &serde_json::to_vec_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+
+        let manager = KernelManager::new(&data, None);
+        let st = manager
+            .apply(KernelApplyRequest {
+                r#type: "xray".into(),
+                version: "2.0".into(),
+                download: None,
+                files: vec![flyx_common::protocol::KernelFile {
+                    name: "config.json".into(),
+                    content: "{\"v\":2}".into(),
+                }],
+                args: vec!["run".into(), "-c".into(), "config.json".into()],
+                hash: "hash-disabled".into(),
+                enabled: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!st.running && !st.enabled, "{st:?}");
+        // Reported version is the actually-installed one.
+        assert_eq!(st.version, "1.0");
+        assert_eq!(st.config_hash, "hash-disabled");
+        let meta = read_meta(&kdir).unwrap();
+        assert_eq!(meta.version, "2.0", "desired version recorded");
+        assert_eq!(meta.installed_version, "1.0", "installed keeps old value");
+        assert!(!meta.enabled && !meta.pending_start);
+        // Config landed, binary untouched.
+        assert_eq!(
+            std::fs::read_to_string(kdir.join("config.json")).unwrap(),
+            "{\"v\":2}"
+        );
+        assert_eq!(std::fs::read(kdir.join("xray")).unwrap(), b"tampered-bin");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// Fresh snell/mieru with no inbounds (pre-install): panel
+    /// sends enabled=false + desired version + no download spec
+    /// (mieru shape below also exercises the agent-side no-work
+    /// flip from enabled=true). Must succeed as stopped, create
+    /// no binary, and not claim the desired version installed —
+    /// so the panel neither errors nor reverts the desired
+    /// version, and the first inbound sync installs for real.
+    #[tokio::test]
+    async fn no_inbound_snell_mieru_preinstall_apply_stopped() {
+        let data = staged_test_dir("preinstall");
+        let manager = KernelManager::new(&data, None);
+        for (ktype, version, enabled) in
+            [("snell", "5.0.1", false), ("mieru", "3.41.0", true)]
+        {
+            let st = manager
+                .apply(KernelApplyRequest {
+                    r#type: ktype.into(),
+                    version: version.into(),
+                    download: None,
+                    hash: format!("hash-{ktype}"),
+                    enabled,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert!(!st.running && !st.enabled, "{ktype}: {st:?}");
+            assert_eq!(st.version, "", "{ktype} must not claim installed");
+            let kdir = data.join("kernels").join(ktype);
+            let meta = read_meta(&kdir).unwrap();
+            assert_eq!(meta.version, version);
+            assert_eq!(meta.installed_version, "");
+            assert!(!meta.enabled && !meta.pending_start);
+            assert!(
+                !kdir.join(default_bin_name(ktype)).exists(),
+                "{ktype} binary must not be created by a stopped apply"
+            );
+        }
         let _ = std::fs::remove_dir_all(&data);
     }
 

@@ -406,6 +406,59 @@ const PINNED_KERNEL_SHA256: &[(&str, &str, &str, &str)] = &[
 /// keyed by kernel type -> version (no leading v) -> mapped arch.
 pub const KERNEL_SHA256_OVERRIDES_KEY: &str = "kernel_sha256_overrides";
 
+/// Config key (vite_config) recording the upstream GitHub release
+/// `prerelease` flag per kernel version, learned at release
+/// resolution and persisted when its digests are pinned. JSON
+/// shape: `{"xray":{"26.13.0":true}}`. A tag can be a prerelease
+/// without a semver suffix, and the covered-pin install path does
+/// not consult GitHub — without this marker it cannot tell a
+/// no-suffix prerelease from a release and used to assume the
+/// latter, bypassing the confirm gate. Deliberately not a
+/// backup-importable config key: a restored pin without a marker
+/// reads as unknown and fails closed into a confirmation prompt
+/// (or a fresh release lookup), never as "not a prerelease".
+pub const KERNEL_PRERELEASE_FLAGS_KEY: &str = "kernel_release_prerelease";
+
+/// Persisted upstream prerelease flag for one kernel version.
+/// `None` = unknown (no marker, malformed config, non-bool
+/// value): callers must not read it as `false`.
+pub fn kernel_prerelease_flag(config_json: &str, kernel_type: &str, version: &str) -> Option<bool> {
+    let ver = version.trim().trim_start_matches('v');
+    if ver.is_empty() {
+        return None;
+    }
+    let root: Value = serde_json::from_str(config_json).ok()?;
+    root.get(kernel_type.trim().to_ascii_lowercase().as_str())?
+        .get(ver)?
+        .as_bool()
+}
+
+/// Merge one learned flag into the marker config JSON. A
+/// malformed existing value is an error (never silently reset:
+/// dropping known prerelease markers would reopen the bypass).
+pub fn merge_kernel_prerelease_flag(
+    config_json: &str,
+    kernel_type: &str,
+    version: &str,
+    prerelease: bool,
+) -> Result<String, String> {
+    let ver = version.trim().trim_start_matches('v');
+    if ver.is_empty() {
+        return Err("记录 prerelease 标志失败：版本号为空".into());
+    }
+    let mut root: Value = if config_json.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(config_json)
+            .map_err(|e| format!("现有 {KERNEL_PRERELEASE_FLAGS_KEY} 不是合法 JSON: {e}"))?
+    };
+    if !root.is_object() {
+        return Err(format!("现有 {KERNEL_PRERELEASE_FLAGS_KEY} 不是 JSON 对象"));
+    }
+    root[kernel_type.trim().to_ascii_lowercase().as_str()][ver] = json!(prerelease);
+    Ok(root.to_string())
+}
+
 /// Config key for geodata files: JSON array of
 /// `{"name":"geoip.dat","url":"https://...","sha256":"<sha256>"}`.
 pub const GEODATA_FILES_KEY: &str = "geodata_files";
@@ -824,6 +877,33 @@ mod download_spec_tests {
         assert_eq!(specs[0].name, "geoip.dat");
         assert_eq!(specs[0].url, "https://example.com/geoip.dat");
         assert!(specs[0].panel_token.is_empty());
+    }
+
+    #[test]
+    fn prerelease_flag_marker_roundtrip_and_unknown() {
+        // Unknown shapes never read as false.
+        assert_eq!(kernel_prerelease_flag("", "xray", "26.12.22"), None);
+        assert_eq!(kernel_prerelease_flag("not json", "xray", "26.12.22"), None);
+        assert_eq!(
+            kernel_prerelease_flag(r#"{"xray":{"26.12.22":"yes"}}"#, "xray", "26.12.22"),
+            None
+        );
+        assert_eq!(
+            kernel_prerelease_flag(r#"{"xray":{"26.12.22":true}}"#, "singbox", "26.12.22"),
+            None
+        );
+        // Merge + read back, v-prefix and case normalized, other
+        // entries preserved.
+        let merged = merge_kernel_prerelease_flag("", "xray", "v26.12.22", true).unwrap();
+        assert_eq!(kernel_prerelease_flag(&merged, "Xray", "26.12.22"), Some(true));
+        let merged = merge_kernel_prerelease_flag(&merged, "singbox", "1.14.9", false).unwrap();
+        assert_eq!(kernel_prerelease_flag(&merged, "xray", "26.12.22"), Some(true));
+        assert_eq!(kernel_prerelease_flag(&merged, "singbox", "1.14.9"), Some(false));
+        // Malformed existing marker config errors instead of
+        // silently dropping known prerelease markers.
+        assert!(merge_kernel_prerelease_flag("not json", "xray", "1.0", true).is_err());
+        assert!(merge_kernel_prerelease_flag("[1]", "xray", "1.0", true).is_err());
+        assert!(merge_kernel_prerelease_flag("", "xray", " ", true).is_err());
     }
 
     #[test]

@@ -3835,7 +3835,7 @@ pub async fn backup_import(
                     // backup cannot silently install an unverified
                     // kernel version.
                     if let crate::kernel::compat::VersionGate::Blocked(reason) =
-                        crate::kernel::compat::evaluate_version(kernel_type, version, false)
+                        crate::kernel::compat::evaluate_version(kernel_type, version, Some(false))
                     {
                         skipped_sensitive.push(skipped_entry(
                             "node_kernel",

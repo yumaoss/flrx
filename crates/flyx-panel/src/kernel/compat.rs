@@ -266,11 +266,15 @@ pub enum VersionGate {
 /// Evaluate a concrete (or unresolved) version against the rule.
 /// `upstream_prerelease` carries the GitHub release `prerelease`
 /// flag when the version came from release resolution — a tag can
-/// be a prerelease without a semver suffix.
+/// be a prerelease without a semver suffix. `None` means the flag
+/// is unknown (covered pin with no persisted marker and the
+/// release lookup failed / carried no flag): unknown is never
+/// read as "not a prerelease", it needs explicit confirmation
+/// like a known prerelease, with wording that says so.
 pub fn evaluate_version(
     kernel_type: &str,
     version: &str,
-    upstream_prerelease: bool,
+    upstream_prerelease: Option<bool>,
 ) -> VersionGate {
     evaluate_with_rule(compat_rule(kernel_type), kernel_type, version, upstream_prerelease)
 }
@@ -279,7 +283,7 @@ fn evaluate_with_rule(
     rule: Option<CompatRule>,
     kernel_type: &str,
     version: &str,
-    upstream_prerelease: bool,
+    upstream_prerelease: Option<bool>,
 ) -> VersionGate {
     let Some(rule) = rule else {
         return VersionGate::Unknown;
@@ -316,9 +320,13 @@ fn evaluate_with_rule(
             rule.verified_max_minor.0, rule.verified_max_minor.1
         ));
     }
-    if parsed.is_prerelease() || upstream_prerelease {
+    if parsed.is_prerelease() || upstream_prerelease == Some(true) {
         reasons.push(format!(
             "{name} {shown} 是预发布版（prerelease），未经正式版验证"
+        ));
+    } else if upstream_prerelease.is_none() {
+        reasons.push(format!(
+            "无法确认 {name} {shown} 是否为上游预发布版（prerelease 标志未知：已有 pin 但无已记录标志且官方 Release 查询未果），按预发布版口径需显式确认"
         ));
     }
     if reasons.is_empty() {
@@ -341,12 +349,19 @@ fn evaluate_with_rule(
 /// Below-min is deliberately not refused here: render/precheck
 /// already name it per inbound, and a no-inbound kernel below the
 /// floor syncing its stop/empty config is harmless.
+/// `known_upstream_prerelease` is the persisted release flag
+/// (kernel::kernel_prerelease_flag == Some(true)): a no-suffix
+/// upstream prerelease the panel has resolved before blocks sync
+/// like a semver prerelease. An unknown flag does not block sync
+/// (every stock row would stop); the install gate is where
+/// unknown fails closed into a confirmation prompt.
 pub fn sync_gate_reason(
     kernel_type: &str,
     version: &str,
     confirmed_for: &str,
+    known_upstream_prerelease: bool,
 ) -> Option<String> {
-    match evaluate_version(kernel_type, version, false) {
+    match evaluate_version(kernel_type, version, Some(known_upstream_prerelease)) {
         VersionGate::Blocked(reason) => {
             // Below-min Blocked wording starts with 当前渲染配置需要;
             // only known-bad ranges hard-block sync.
@@ -374,8 +389,12 @@ pub fn sync_gate_reason(
 /// Operator-facing risk summary for a stored/installed version, for
 /// kernel-list display (prompt-only for stock rows). `None` when
 /// the version is inside the verified range.
-pub fn version_risk_note(kernel_type: &str, version: &str) -> Option<String> {
-    match evaluate_version(kernel_type, version, false) {
+pub fn version_risk_note(
+    kernel_type: &str,
+    version: &str,
+    known_upstream_prerelease: bool,
+) -> Option<String> {
+    match evaluate_version(kernel_type, version, Some(known_upstream_prerelease)) {
         VersionGate::NeedsConfirm(reasons) => Some(reasons.join("；")),
         VersionGate::Blocked(reason) => Some(reason),
         VersionGate::Allow | VersionGate::Unknown => None,
@@ -440,49 +459,67 @@ mod tests {
 
     #[test]
     fn gate_verified_max_and_prerelease() {
-        assert_eq!(evaluate_version("singbox", "1.14.9", false), VersionGate::Allow);
+        assert_eq!(evaluate_version("singbox", "1.14.9", Some(false)), VersionGate::Allow);
         assert!(matches!(
-            evaluate_version("singbox", "1.15.0", false),
+            evaluate_version("singbox", "1.15.0", Some(false)),
             VersionGate::NeedsConfirm(_)
         ));
         assert!(matches!(
-            evaluate_version("singbox", "1.15.0-alpha", false),
+            evaluate_version("singbox", "1.15.0-alpha", Some(false)),
             VersionGate::NeedsConfirm(_)
         ));
         assert!(matches!(
-            evaluate_version("singbox", "1.14.0-beta.1", false),
+            evaluate_version("singbox", "1.14.0-beta.1", Some(false)),
             VersionGate::NeedsConfirm(_)
         ));
         // Upstream prerelease flag without a semver suffix.
         assert!(matches!(
-            evaluate_version("xray", "26.12.22", true),
+            evaluate_version("xray", "26.12.22", Some(true)),
             VersionGate::NeedsConfirm(_)
         ));
-        assert_eq!(evaluate_version("xray", "26.12.22", false), VersionGate::Allow);
+        assert_eq!(evaluate_version("xray", "26.12.22", Some(false)), VersionGate::Allow);
         assert!(matches!(
-            evaluate_version("xray", "26.13.0", false),
+            evaluate_version("xray", "26.13.0", Some(false)),
             VersionGate::NeedsConfirm(_)
         ));
-        assert_eq!(evaluate_version("mieru", "3.41.0", false), VersionGate::Allow);
+        assert_eq!(evaluate_version("mieru", "3.41.0", Some(false)), VersionGate::Allow);
         assert!(matches!(
-            evaluate_version("mieru", "3.42.0", false),
+            evaluate_version("mieru", "3.42.0", Some(false)),
             VersionGate::NeedsConfirm(_)
         ));
-        assert_eq!(evaluate_version("snell", "6.0.0", false), VersionGate::Allow);
+        assert_eq!(evaluate_version("snell", "6.0.0", Some(false)), VersionGate::Allow);
         assert!(matches!(
-            evaluate_version("snell", "6.1.0", false),
+            evaluate_version("snell", "6.1.0", Some(false)),
             VersionGate::NeedsConfirm(_)
         ));
-        assert_eq!(evaluate_version("singbox", "latest", false), VersionGate::Unknown);
+        assert_eq!(evaluate_version("singbox", "latest", Some(false)), VersionGate::Unknown);
+        // Unknown upstream flag (covered pin, no marker, lookup
+        // failed) is never read as "not a prerelease": it needs
+        // confirmation and says the flag is unknown.
+        match evaluate_version("xray", "26.12.22", None) {
+            VersionGate::NeedsConfirm(reasons) => {
+                assert!(reasons.join("；").contains("prerelease 标志未知"), "{reasons:?}")
+            }
+            other => panic!("unknown flag must need confirm, got {other:?}"),
+        }
+        // A semver prerelease stays a known prerelease even when
+        // the upstream flag is unknown (no double wording).
+        match evaluate_version("singbox", "1.14.0-beta.1", None) {
+            VersionGate::NeedsConfirm(reasons) => {
+                assert_eq!(reasons.len(), 1, "{reasons:?}");
+                assert!(reasons[0].contains("是预发布版"), "{reasons:?}");
+            }
+            other => panic!("semver prerelease must need confirm, got {other:?}"),
+        }
     }
 
     #[test]
     fn gate_min_and_block_ranges() {
         assert!(matches!(
-            evaluate_version("xray", "26.5.8", false),
+            evaluate_version("xray", "26.5.8", Some(false)),
             VersionGate::Blocked(_)
         ));
-        assert_eq!(evaluate_version("xray", "26.5.9", false), VersionGate::Allow);
+        assert_eq!(evaluate_version("xray", "26.5.9", Some(false)), VersionGate::Allow);
         // Synthetic known-bad range exercises the block structure.
         let rule = CompatRule {
             min: None,
@@ -490,7 +527,7 @@ mod tests {
             block: &[("1.13.0", "1.13.5", "test bad range")],
         };
         assert!(matches!(
-            evaluate_with_rule(Some(rule), "singbox", "1.13.3", false),
+            evaluate_with_rule(Some(rule), "singbox", "1.13.3", Some(false)),
             VersionGate::Blocked(_)
         ));
         let rule = CompatRule {
@@ -499,7 +536,7 @@ mod tests {
             block: &[("1.13.0", "1.13.5", "test bad range")],
         };
         assert_eq!(
-            evaluate_with_rule(Some(rule), "singbox", "1.13.6", false),
+            evaluate_with_rule(Some(rule), "singbox", "1.13.6", Some(false)),
             VersionGate::Allow
         );
     }
@@ -507,16 +544,24 @@ mod tests {
     #[test]
     fn sync_gate_confirmation_and_grandfather() {
         // Unconfirmed over-max (import/restore shape) blocks sync.
-        assert!(sync_gate_reason("singbox", "1.15.0", "").is_some());
+        assert!(sync_gate_reason("singbox", "1.15.0", "", false).is_some());
         // Confirmed for exactly this version passes.
-        assert!(sync_gate_reason("singbox", "1.15.0", "1.15.0").is_none());
-        assert!(sync_gate_reason("singbox", "v1.15.0", "1.15.0").is_none());
+        assert!(sync_gate_reason("singbox", "1.15.0", "1.15.0", false).is_none());
+        assert!(sync_gate_reason("singbox", "v1.15.0", "1.15.0", false).is_none());
         // Confirmation for another version does not carry over.
-        assert!(sync_gate_reason("singbox", "1.16.0", "1.15.0").is_some());
+        assert!(sync_gate_reason("singbox", "1.16.0", "1.15.0", false).is_some());
         // In-range and unresolved pass; below-min is render's call.
-        assert!(sync_gate_reason("singbox", "1.14.9", "").is_none());
-        assert!(sync_gate_reason("singbox", "latest", "").is_none());
-        assert!(sync_gate_reason("xray", "26.5.8", "").is_none());
+        assert!(sync_gate_reason("singbox", "1.14.9", "", false).is_none());
+        assert!(sync_gate_reason("singbox", "latest", "", false).is_none());
+        assert!(sync_gate_reason("xray", "26.5.8", "", false).is_none());
+        // Persisted upstream-prerelease marker: a no-suffix
+        // prerelease within the verified line blocks sync until
+        // confirmed for exactly that version.
+        assert!(sync_gate_reason("xray", "26.12.22", "", true).is_some());
+        assert!(sync_gate_reason("xray", "26.12.22", "26.12.22", true).is_none());
+        assert!(version_risk_note("xray", "26.12.22", true)
+            .is_some_and(|n| n.contains("预发布版")));
+        assert!(version_risk_note("xray", "26.12.22", false).is_none());
     }
 
     #[test]

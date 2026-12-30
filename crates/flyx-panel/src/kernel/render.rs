@@ -9,8 +9,9 @@ use crate::kernel::share::{
 };
 use crate::kernel::subscription::{collect_subscription_nodes, TEMPLATE_CATEGORIES};
 use crate::kernel::{
-    catalog, generate_ss2022_password, geo_data_specs,
-    kernel_download_spec, ss2022_key_len, GEODATA_FILES_KEY, KERNEL_SHA256_OVERRIDES_KEY,
+    catalog, generate_ss2022_password, geo_data_specs, kernel_download_spec,
+    kernel_prerelease_flag, ss2022_key_len, GEODATA_FILES_KEY, KERNEL_PRERELEASE_FLAGS_KEY,
+    KERNEL_SHA256_OVERRIDES_KEY,
 };
 use crate::state::AppState;
 use anyhow::{anyhow, Result};
@@ -14583,9 +14584,13 @@ pub fn precheck_enabled_inbounds(
         // Version-compat gate: known-bad / unconfirmed over-maximum
         // or prerelease desired versions sync-block; a confirmed or
         // grandfathered over-maximum stock version is prompt-only.
-        if let Some(reason) =
-            compat::sync_gate_reason(kernel_type, kernel_version, confirmed_for)
-        {
+        let known_prerelease = known_upstream_prerelease(conn, kernel_type, kernel_version);
+        if let Some(reason) = compat::sync_gate_reason(
+            kernel_type,
+            kernel_version,
+            confirmed_for,
+            known_prerelease,
+        ) {
             issues.push(json!({
                 "nodeId": node_id, "nodeName": node_name,
                 "kernelId": kernel_id, "kernelType": kernel_type,
@@ -14595,7 +14600,7 @@ pub fn precheck_enabled_inbounds(
                 "reason": reason,
             }));
         } else if let Some(note) =
-            compat::version_risk_note(kernel_type, kernel_version)
+            compat::version_risk_note(kernel_type, kernel_version, known_prerelease)
         {
             issues.push(json!({
                 "nodeId": node_id, "nodeName": node_name,
@@ -17981,6 +17986,14 @@ fn expand_kernel_download_url(template: &str, version: &str, arch: &str) -> Stri
         .replace("{ARCH}", arch)
 }
 
+/// Persisted upstream prerelease marker as the sync gates
+/// consume it: only a known `true` blocks (unknown does not stop
+/// stock sync; the install gate fails closed on unknown).
+fn known_upstream_prerelease(conn: &Connection, kernel_type: &str, version: &str) -> bool {
+    let flags = get_config_value(conn, KERNEL_PRERELEASE_FLAGS_KEY).unwrap_or_default();
+    kernel_prerelease_flag(&flags, kernel_type, version) == Some(true)
+}
+
 /// For an enabled kernel on a `download_via_panel` node, ensure every
 /// file the agent will need (each arch of the kernel archive, each
 /// geodata file) is in the panel kernel cache and fill in the
@@ -18004,24 +18017,31 @@ async fn fill_panel_download_tokens(
     // checks first; this is defense in depth at the distribution
     // point itself.)
     {
-        let confirmed_for: String = state
+        let (confirmed_for, known_prerelease): (String, bool) = state
             .db
             .get()
             .ok()
-            .and_then(|conn| {
-                conn.query_row(
-                    "SELECT COALESCE(version_risk_confirmed_for, '') FROM node_kernel WHERE node_id = ?1 AND kernel_type = ?2",
-                    params![node_id, req.r#type],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()
-                .ok()
-                .flatten()
+            .map(|conn| {
+                let confirmed = conn
+                    .query_row(
+                        "SELECT COALESCE(version_risk_confirmed_for, '') FROM node_kernel WHERE node_id = ?1 AND kernel_type = ?2",
+                        params![node_id, req.r#type],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let known = known_upstream_prerelease(&conn, &req.r#type, &req.version);
+                (confirmed, known)
             })
             .unwrap_or_default();
-        if let Some(reason) =
-            compat::sync_gate_reason(&req.r#type, &req.version, &confirmed_for)
-        {
+        if let Some(reason) = compat::sync_gate_reason(
+            &req.r#type,
+            &req.version,
+            &confirmed_for,
+            known_prerelease,
+        ) {
             return Err(anyhow!(reason));
         }
     }
@@ -18382,7 +18402,47 @@ fn kernel_sync_error_reverting(
     kernel_sync_error(conn, kernel_id, err)
 }
 
+/// Per-kernel sync serialization. Concurrent syncs of the same
+/// kernel (install + inbound save + sync_all + node-online
+/// auto-sync) used to interleave render/dispatch/writeback: a
+/// stale render could dispatch after a newer one and overwrite
+/// it on the node, and a failure revert could land while a
+/// newer sync was still in flight (the revert CAS only guards
+/// the DB row, not the in-flight dispatch). Holding one lock
+/// per kernel_id across the whole render -> dispatch ->
+/// writeback/revert makes each sync observe the previous
+/// sync's final DB + node state and re-render fresh state when
+/// its turn comes; a revert therefore only ever comes from the
+/// latest completed generation, and the CAS still stops it
+/// from reverting a desired version recorded meanwhile.
+/// Different kernels (incl. same node) still sync in parallel;
+/// the agent serializes applies per kernel type itself.
+/// Deadlock shape: the locked body never calls sync_node_kernel
+/// or sync_all_kernels (firewall follow-up is a detached spawn),
+/// and sync_all acquires one kernel lock at a time sequentially
+/// per node, so no nested acquisition exists. tokio's Mutex is
+/// FIFO-fair, so queued syncs run in arrival order. Registry
+/// entries are never pruned (bounded by kernel row count, same
+/// shape as agent_cache::version_lock).
+fn kernel_sync_lock(kernel_id: i64) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<i64, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let locks = LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = locks.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(kernel_id)
+        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
 pub async fn sync_node_kernel(state: &AppState, kernel_id: i64) -> Result<()> {
+    let lock = kernel_sync_lock(kernel_id);
+    let _sync_guard = lock.lock().await;
+    sync_node_kernel_locked(state, kernel_id).await
+}
+
+async fn sync_node_kernel_locked(state: &AppState, kernel_id: i64) -> Result<()> {
     let (node_id, req) = {
         let conn = state.db.get()?;
         // Credential heal is part of the sync: a read/write
@@ -18463,9 +18523,12 @@ pub async fn sync_node_kernel(state: &AppState, kernel_id: i64) -> Result<()> {
             )
             .optional()?
             .unwrap_or_default();
-        if let Some(reason) =
-            compat::sync_gate_reason(&req.r#type, &req.version, &confirmed_for)
-        {
+        if let Some(reason) = compat::sync_gate_reason(
+            &req.r#type,
+            &req.version,
+            &confirmed_for,
+            known_upstream_prerelease(&conn, &req.r#type, &req.version),
+        ) {
             return Err(kernel_sync_error(&conn, kernel_id, anyhow!(reason)));
         }
     }
@@ -24158,6 +24221,48 @@ mod tests {
             .unwrap();
         assert!(revert_desired_version_on_sync_failure(&conn, 1, "5.0", "").is_none());
         assert_eq!(version(&conn), "5.0");
+    }
+
+    /// Concurrent syncs of one kernel must serialize across the
+    /// whole render/dispatch/writeback (stale render overwriting
+    /// a newer dispatch, revert landing mid-flight); different
+    /// kernels stay parallel. Unique ids: the registry is
+    /// process-static.
+    #[tokio::test]
+    async fn kernel_sync_lock_serializes_same_kernel_only() {
+        let lock = kernel_sync_lock(910_001);
+        let guard = lock.lock().await;
+        // Same kernel: a second acquisition waits.
+        let waiter = tokio::spawn(async move {
+            let lock = kernel_sync_lock(910_001);
+            let _g = lock.lock().await;
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), async {
+                // Poll without consuming the handle on timeout.
+                loop {
+                    if waiter.is_finished() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .is_err(),
+            "second sync of the same kernel must wait for the first"
+        );
+        // Different kernel: no waiting.
+        assert!(kernel_sync_lock(910_002).try_lock().is_ok());
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("queued sync proceeds after release")
+            .unwrap();
+        // Same id returns the same lock instance.
+        assert!(std::sync::Arc::ptr_eq(
+            &kernel_sync_lock(910_001),
+            &kernel_sync_lock(910_001)
+        ));
     }
 
     #[test]

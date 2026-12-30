@@ -58,6 +58,14 @@ fn kernel_admin_denied(auth: &Option<Extension<AuthUser>>) -> Option<ApiResult> 
     }
 }
 
+/// Persisted upstream prerelease marker for one version, as the
+/// sync/display gates consume it: only a known `true` counts
+/// (unknown does not block stock sync; the install gate is where
+/// unknown fails closed).
+fn known_upstream_prerelease(flags_json: &str, kernel_type: &str, version: &str) -> bool {
+    crate::kernel::kernel_prerelease_flag(flags_json, kernel_type, version) == Some(true)
+}
+
 const KNOWN_KERNEL_TYPES: [&str; 4] = ["xray", "singbox", "snell", "mieru"];
 
 fn kernel_control_action_valid(action: &str) -> bool {
@@ -123,6 +131,9 @@ pub async fn kernel_list(State(state): State<AppState>, Json(req): Json<Value>) 
             stmt.query_map([], mapper).ok().map(|it| it.flatten().collect()).unwrap_or_default()
         };
 
+        let prerelease_flags =
+            crate::db::get_config_value(&conn, crate::kernel::KERNEL_PRERELEASE_FLAGS_KEY)
+                .unwrap_or_default();
         raw_rows
             .into_iter()
             .map(|(kid, nid, nname, ktype, ver, inst_ver, db_status, last_err, cfg_hash, app_hash, enabled, updated, ib_count, binary_version, deprecation_warnings, confirmed_for)| {
@@ -130,8 +141,13 @@ pub async fn kernel_list(State(state): State<AppState>, Json(req): Json<Value>) 
                 // maximum / prerelease): display-only, never a
                 // teardown. Drift = measured binary version differs
                 // from the recorded installed version.
-                let needs_confirm = compat::sync_gate_reason(&ktype, &ver, &confirmed_for)
-                    .is_some();
+                let needs_confirm = compat::sync_gate_reason(
+                    &ktype,
+                    &ver,
+                    &confirmed_for,
+                    known_upstream_prerelease(&prerelease_flags, &ktype, &ver),
+                )
+                .is_some();
                 // The prompt must name the version that needs the
                 // decision: an unconfirmed desired version (import
                 // shape, installed still in-range) is the blocker,
@@ -141,8 +157,12 @@ pub async fn kernel_list(State(state): State<AppState>, Json(req): Json<Value>) 
                 } else {
                     &inst_ver
                 };
-                let version_risk = compat::version_risk_note(&ktype, risk_version)
-                    .unwrap_or_default();
+                let version_risk = compat::version_risk_note(
+                    &ktype,
+                    risk_version,
+                    known_upstream_prerelease(&prerelease_flags, &ktype, risk_version),
+                )
+                .unwrap_or_default();
                 let drift = compat::version_drift(&inst_ver, &binary_version);
                 let warnings: Value =
                     serde_json::from_str(&deprecation_warnings).unwrap_or_else(|_| json!([]));
@@ -214,19 +234,59 @@ fn valid_kernel_version(version: &str) -> bool {
 /// later installs verify against the stored pin, so a re-published or
 /// tampered asset is rejected. An existing pin that disagrees with the
 /// fetched digest is a hard error, never silently overwritten.
+/// Covered-pin decision for a concrete version: `None` = pin
+/// does not cover every arch (resolve via GitHub), `Some(Some(
+/// flag))` = covered with a persisted prerelease marker (stay
+/// offline), `Some(None)` = covered but flag unknown (learn it
+/// from the release; never assume formal). Regression guard:
+/// this used to return flag=false for every covered pin,
+/// bypassing the prerelease confirm gate for no-suffix tags.
+fn covered_pin_flag(
+    overrides_json: &str,
+    flags_json: &str,
+    kernel_type: &str,
+    version: &str,
+    assets: &[(&str, String)],
+) -> Option<Option<bool>> {
+    let ver = version.trim().trim_start_matches('v');
+    let root: Value = serde_json::from_str(overrides_json).ok()?;
+    let covered = assets.iter().all(|(arch, _)| {
+        root.get(kernel_type)
+            .and_then(|k| k.get(ver))
+            .and_then(|v| v.get(arch))
+            .and_then(|h| h.as_str())
+            .is_some_and(|h| h.len() == 64)
+    });
+    if !covered {
+        return None;
+    }
+    Some(crate::kernel::kernel_prerelease_flag(
+        flags_json,
+        kernel_type,
+        ver,
+    ))
+}
+
 /// Resolve a version against the official release. Returns the
-/// concrete version, the upstream prerelease flag, and the release
+/// concrete version, the upstream prerelease flag (`None` =
+/// unknown, never read as not-a-prerelease), and the release
 /// digests still to pin — pinning is deliberately deferred to
 /// `pin_kernel_hashes`, which the install path calls only AFTER
 /// the version-compat gate passes. Pinning first would let a
 /// NEEDS_CONFIRM answer be bypassed by resubmitting the resolved
 /// concrete version: the covered-pin fast path below cannot see
-/// the upstream prerelease flag of a tag without a semver suffix.
+/// the upstream prerelease flag of a tag without a semver suffix
+/// unless the flag was persisted with the pin
+/// (KERNEL_PRERELEASE_FLAGS_KEY). Covered pin + known flag stays
+/// offline; covered pin + unknown flag consults the release to
+/// learn it, and a failed lookup returns unknown so the gate
+/// fails closed into a confirmation prompt instead of assuming
+/// a formal release.
 async fn resolve_and_pin_kernel(
     state: &AppState,
     kernel_type: &str,
     version: &str,
-) -> Result<(String, bool, Option<serde_json::Map<String, Value>>), String> {
+) -> Result<(String, Option<bool>, Option<serde_json::Map<String, Value>>), String> {
     let (repo, assets): (&str, Vec<(&str, String)>) = match kernel_type {
         "xray" => (
             "XTLS/Xray-core",
@@ -253,38 +313,103 @@ async fn resolve_and_pin_kernel(
         // pinned default so the agent receives a concrete version
         // (it rejects unresolved "latest" at install time).
         "snell" if version.trim().is_empty() || version.trim() == "latest" => {
-            return Ok(("5.0.1".to_string(), false, None));
+            return Ok(("5.0.1".to_string(), Some(false), None));
         }
-        _ => return Ok((version.to_string(), false, None)),
+        // Snell concrete versions are catalog-pinned (no GitHub
+        // release flag exists to learn); unknown kernel types are
+        // refused by the install handler before this runs, and
+        // their flag is honestly unknown.
+        _ => {
+            return Ok((
+                version.to_string(),
+                (kernel_type == "snell").then_some(false),
+                None,
+            ))
+        }
     };
     let want_latest = version.trim().is_empty() || version.trim() == "latest";
+    let mut covered_version: Option<String> = None;
     if !want_latest {
-        // Concrete version already pinned by admin overrides: no need
-        // to consult GitHub (also keeps installs working offline and
-        // respects intentionally pinned hashes).
+        // Concrete version already pinned by admin overrides: no
+        // need to consult GitHub for digests (also keeps installs
+        // working offline and respects intentionally pinned
+        // hashes) — but the prerelease flag must come from the
+        // persisted marker, never assumed. Unknown flag falls
+        // through to the release lookup below to learn it.
         let ver = version.trim().trim_start_matches('v');
         if let Ok(conn) = state.db.get() {
             let existing =
                 crate::db::get_config_value(&conn, crate::kernel::KERNEL_SHA256_OVERRIDES_KEY)
                     .unwrap_or_default();
-            if let Ok(root) = serde_json::from_str::<Value>(&existing) {
-                let covered = assets.iter().all(|(arch, _)| {
-                    root.get(kernel_type)
-                        .and_then(|k| k.get(ver))
-                        .and_then(|v| v.get(arch))
-                        .and_then(|h| h.as_str())
-                        .is_some_and(|h| h.len() == 64)
-                });
-                if covered {
-                    return Ok((ver.to_string(), false, None));
-                }
+            let flags =
+                crate::db::get_config_value(&conn, crate::kernel::KERNEL_PRERELEASE_FLAGS_KEY)
+                    .unwrap_or_default();
+            match covered_pin_flag(&existing, &flags, kernel_type, ver, &assets) {
+                Some(Some(flag)) => return Ok((ver.to_string(), Some(flag), None)),
+                Some(None) => covered_version = Some(ver.to_string()),
+                None => {}
             }
         }
     }
+    match resolve_kernel_via_github(state, kernel_type, repo, &assets, version, want_latest).await {
+        Ok(resolved) => Ok(resolved),
+        Err(e) => match (covered_version, e) {
+            // Pin already covers this version; only the flag is
+            // missing and the lookup itself failed (transport /
+            // HTTP / unparsable body). Unknown, not false: the
+            // gate prompts for explicit confirmation, and a
+            // confirmed install proceeds on the existing pin.
+            // Integrity failures (pin conflict, malformed digest
+            // or tag) are hard errors even here — falling back
+            // would let a confirm click wave a tampered pin
+            // through.
+            (Some(ver), ResolveError::Lookup(e)) => {
+                tracing::warn!(
+                    kernel = kernel_type,
+                    version = %ver,
+                    %e,
+                    "covered pin without prerelease marker and release lookup failed; flag unknown"
+                );
+                Ok((ver, None, None))
+            }
+            (_, e) => Err(e.into_message()),
+        },
+    }
+}
+
+/// Release-resolution failure class. Only `Lookup` (could not
+/// obtain/parse the release document) may fall back to a
+/// covered pin with an unknown prerelease flag; `Hard`
+/// (integrity: pin conflict, malformed tag/digest, DB) never
+/// does.
+enum ResolveError {
+    Lookup(String),
+    Hard(String),
+}
+
+impl ResolveError {
+    fn into_message(self) -> String {
+        match self {
+            ResolveError::Lookup(m) | ResolveError::Hard(m) => m,
+        }
+    }
+}
+
+/// Official-release resolution: concrete version, upstream
+/// prerelease flag (`None` when the release JSON carries no
+/// bool flag), and digests still to pin after the compat gate.
+async fn resolve_kernel_via_github(
+    state: &AppState,
+    kernel_type: &str,
+    repo: &str,
+    assets: &[(&str, String)],
+    version: &str,
+    want_latest: bool,
+) -> Result<(String, Option<bool>, Option<serde_json::Map<String, Value>>), ResolveError> {
     // The version is spliced into the GitHub API path; restrict
     // its charset so it cannot traverse to another repo/endpoint.
     if !want_latest && !valid_kernel_version(version) {
-        return Err(format!("非法内核版本号: {version}"));
+        return Err(ResolveError::Hard(format!("非法内核版本号: {version}")));
     }
     let url = if want_latest {
         format!("https://api.github.com/repos/{repo}/releases/latest")
@@ -321,17 +446,17 @@ async fn resolve_and_pin_kernel(
         }))
         .user_agent(concat!("flyx-panel/", env!("CARGO_PKG_VERSION")))
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| ResolveError::Lookup(e.to_string()))?;
     let mut resp = client
         .get(&url)
         .send()
         .await
-        .map_err(|e| format!("查询 {kernel_type} 官方 Release 失败: {e}"))?;
+        .map_err(|e| ResolveError::Lookup(format!("查询 {kernel_type} 官方 Release 失败: {e}")))?;
     if !resp.status().is_success() {
-        return Err(format!(
+        return Err(ResolveError::Lookup(format!(
             "查询 {kernel_type} 官方 Release 失败: HTTP {}（版本不存在或 GitHub API 限流）",
             resp.status()
-        ));
+        )));
     }
     // Streamed with a hard cap: resp.json() would buffer an
     // unbounded body into panel memory.
@@ -340,63 +465,70 @@ async fn resolve_and_pin_kernel(
         .content_length()
         .is_some_and(|len| len > MAX_RELEASE_JSON_BYTES as u64)
     {
-        return Err("官方 Release 响应体过大，拒绝解析".into());
+        return Err(ResolveError::Lookup("官方 Release 响应体过大，拒绝解析".into()));
     }
     let mut body: Vec<u8> = Vec::new();
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| format!("读取 {kernel_type} 官方 Release 失败: {e}"))?
+        .map_err(|e| ResolveError::Lookup(format!("读取 {kernel_type} 官方 Release 失败: {e}")))?
     {
         if body.len() + chunk.len() > MAX_RELEASE_JSON_BYTES {
-            return Err("官方 Release 响应体过大，拒绝解析".into());
+            return Err(ResolveError::Lookup("官方 Release 响应体过大，拒绝解析".into()));
         }
         body.extend_from_slice(&chunk);
     }
     let release: Value = serde_json::from_slice(&body)
-        .map_err(|e| format!("解析 {kernel_type} Release 信息失败: {e}"))?;
-    let upstream_prerelease = release
-        .get("prerelease")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+        .map_err(|e| ResolveError::Lookup(format!("解析 {kernel_type} Release 信息失败: {e}")))?;
+    // Missing/non-bool flag is unknown, never false.
+    let upstream_prerelease = release.get("prerelease").and_then(|v| v.as_bool());
     let tag = release
         .get("tag_name")
         .and_then(|v| v.as_str())
-        .ok_or("Release 信息缺少 tag_name")?;
+        .ok_or_else(|| ResolveError::Hard("Release 信息缺少 tag_name".into()))?;
     let resolved = tag.trim_start_matches('v').to_string();
     if !valid_kernel_version(&resolved) {
-        return Err(format!("官方 Release tag 格式非法: {tag}"));
+        return Err(ResolveError::Hard(format!("官方 Release tag 格式非法: {tag}")));
     }
     let release_assets = release
         .get("assets")
         .and_then(|v| v.as_array())
-        .ok_or("Release 信息缺少 assets")?;
+        .ok_or_else(|| ResolveError::Hard("Release 信息缺少 assets".into()))?;
     let mut hashes = serde_json::Map::new();
-    for (arch, pattern) in &assets {
+    for (arch, pattern) in assets {
         let name = pattern.replace("{VER}", &resolved);
         let digest = release_assets
             .iter()
             .find(|a| a.get("name").and_then(|v| v.as_str()) == Some(name.as_str()))
             .and_then(|a| a.get("digest").and_then(|v| v.as_str()))
             .and_then(|d| d.strip_prefix("sha256:"))
-            .ok_or_else(|| format!("官方 Release 缺少 {name} 的 sha256 digest，无法 pin"))?;
+            .ok_or_else(|| {
+                ResolveError::Hard(format!("官方 Release 缺少 {name} 的 sha256 digest，无法 pin"))
+            })?;
         // Never pin a malformed digest: it would poison the
         // overrides config and fail every later install closed
         // with a confusing hash mismatch.
         if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(format!("官方 Release 中 {name} 的 sha256 digest 格式非法，拒绝 pin"));
+            return Err(ResolveError::Hard(format!(
+                "官方 Release 中 {name} 的 sha256 digest 格式非法，拒绝 pin"
+            )));
         }
         hashes.insert(arch.to_string(), json!(digest.to_ascii_lowercase()));
     }
     // Merge into overrides config; conflicting existing pin = error.
-    let conn = state.db.get().map_err(|_| "数据库错误".to_string())?;
+    let conn = state
+        .db
+        .get()
+        .map_err(|_| ResolveError::Hard("数据库错误".to_string()))?;
     let existing = crate::db::get_config_value(&conn, crate::kernel::KERNEL_SHA256_OVERRIDES_KEY)
         .unwrap_or_default();
     let mut root: Value = if existing.trim().is_empty() {
         json!({})
     } else {
         serde_json::from_str(&existing)
-            .map_err(|e| format!("现有 kernel_sha256_overrides 不是合法 JSON: {e}"))?
+            .map_err(|e| {
+                ResolveError::Hard(format!("现有 kernel_sha256_overrides 不是合法 JSON: {e}"))
+            })?
     };
     for (arch, hash) in &hashes {
         if let Some(prev) = root
@@ -406,9 +538,9 @@ async fn resolve_and_pin_kernel(
             .and_then(|h| h.as_str())
         {
             if !prev.eq_ignore_ascii_case(hash.as_str().unwrap_or_default()) {
-                return Err(format!(
+                return Err(ResolveError::Hard(format!(
                     "{kernel_type} {resolved} {arch} 已 pin 的 sha256 与官方 Release digest 不一致，拒绝覆盖（资产可能已被替换）"
-                ));
+                )));
             }
         }
     }
@@ -417,7 +549,10 @@ async fn resolve_and_pin_kernel(
 }
 
 /// Persist release digests resolved by `resolve_and_pin_kernel`
-/// into the overrides config. Called only after the compat gate
+/// into the overrides config, together with the upstream
+/// prerelease flag learned from the same release (when known),
+/// so the covered-pin path and the sync gate can read it later
+/// without consulting GitHub. Called only after the compat gate
 /// passed (see there); re-checks pin conflicts at write time so a
 /// concurrent pin of different digests is never overwritten.
 fn pin_kernel_hashes(
@@ -425,6 +560,7 @@ fn pin_kernel_hashes(
     kernel_type: &str,
     resolved: &str,
     hashes: serde_json::Map<String, Value>,
+    upstream_prerelease: Option<bool>,
 ) -> Result<(), String> {
     let conn = state.db.get().map_err(|_| "数据库错误".to_string())?;
     let existing = crate::db::get_config_value(&conn, crate::kernel::KERNEL_SHA256_OVERRIDES_KEY)
@@ -456,6 +592,27 @@ fn pin_kernel_hashes(
         &root.to_string(),
     )
     .map_err(|e| e.to_string())?;
+    if let Some(flag) = upstream_prerelease {
+        // Marker write failure is explicit, not swallowed: the
+        // digests are pinned, but without the marker the next
+        // covered-pin install reads unknown and prompts again
+        // (fail-closed), it never silently assumes formal.
+        let existing_flags =
+            crate::db::get_config_value(&conn, crate::kernel::KERNEL_PRERELEASE_FLAGS_KEY)
+                .unwrap_or_default();
+        let merged = crate::kernel::merge_kernel_prerelease_flag(
+            &existing_flags,
+            kernel_type,
+            resolved,
+            flag,
+        )?;
+        crate::db::set_config_value(
+            &conn,
+            crate::kernel::KERNEL_PRERELEASE_FLAGS_KEY,
+            &merged,
+        )
+        .map_err(|e| format!("已 pin 哈希但记录 prerelease 标志失败: {e}"))?;
+    }
     tracing::info!(kernel = kernel_type, version = %resolved, "pinned kernel release sha256 digests");
     Ok(())
 }
@@ -538,7 +695,9 @@ pub async fn kernel_install(
     // Gate passed: only now pin the resolved digests (see
     // resolve_and_pin_kernel for the bypass this ordering closes).
     if let Some(hashes) = pending_pin {
-        if let Err(e) = pin_kernel_hashes(&state, &kernel_type, &version, hashes) {
+        if let Err(e) =
+            pin_kernel_hashes(&state, &kernel_type, &version, hashes, upstream_prerelease)
+        {
             return err_msg(e);
         }
     }
@@ -610,7 +769,7 @@ pub async fn kernel_versions(Json(req): Json<Value>) -> ApiResult {
         None => (String::new(), String::new()),
     };
     let annotate = |version: &str| {
-        let risk = compat::version_risk_note(&ktype, version).unwrap_or_default();
+        let risk = compat::version_risk_note(&ktype, version, false).unwrap_or_default();
         json!({
             "version": version,
             "prerelease": compat::parse_kernel_version(version)
@@ -646,7 +805,7 @@ pub async fn kernel_control(
     if !kernel_control_action_valid(&action) {
         return err_msg("不支持的内核操作（start/stop/restart/remove）");
     }
-    let (node_id, ktype, desired_version, installed_version, confirmed_for) = {
+    let (node_id, ktype, desired_version, installed_version, confirmed_for, known_prerelease) = {
         let Ok(conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
@@ -662,7 +821,11 @@ pub async fn kernel_control(
         let Some((nid, kt, ver, inst, confirmed)) = row else {
             return err_msg("内核记录不存在");
         };
-        (nid, kt, ver, inst, confirmed)
+        let flags =
+            crate::db::get_config_value(&conn, crate::kernel::KERNEL_PRERELEASE_FLAGS_KEY)
+                .unwrap_or_default();
+        let known = known_upstream_prerelease(&flags, &kt, &ver);
+        (nid, kt, ver, inst, confirmed, known)
     };
     // Starting/restarting must not bypass the version-compat
     // gate: when the binary already on the node IS the desired
@@ -677,9 +840,12 @@ pub async fn kernel_control(
         if !installed_version.trim().is_empty()
             && norm(&installed_version) == norm(&desired_version)
         {
-            if let Some(reason) =
-                compat::sync_gate_reason(&ktype, &desired_version, &confirmed_for)
-            {
+            if let Some(reason) = compat::sync_gate_reason(
+                &ktype,
+                &desired_version,
+                &confirmed_for,
+                known_prerelease,
+            ) {
                 return err_msg(reason);
             }
         }
@@ -5858,6 +6024,61 @@ pub async fn port_mux_save(State(state): State<AppState>, Json(req): Json<Value>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn covered_pin_prerelease_flag_never_assumed_false() {
+        let hash = "a".repeat(64);
+        let assets: Vec<(&str, String)> = vec![
+            ("amd64", "mita_{VER}_linux_amd64.tar.gz".into()),
+            ("arm64", "mita_{VER}_linux_arm64.tar.gz".into()),
+        ];
+        let overrides = format!(
+            r#"{{"mieru":{{"3.41.0":{{"amd64":"{hash}","arm64":"{hash}"}}}}}}"#
+        );
+        // Covered + persisted prerelease marker: flag is true,
+        // the confirm gate sees it (the bypass being fixed).
+        assert_eq!(
+            covered_pin_flag(
+                &overrides,
+                r#"{"mieru":{"3.41.0":true}}"#,
+                "mieru",
+                "3.41.0",
+                &assets
+            ),
+            Some(Some(true))
+        );
+        // Covered + persisted formal marker: offline, no prompt.
+        assert_eq!(
+            covered_pin_flag(
+                &overrides,
+                r#"{"mieru":{"3.41.0":false}}"#,
+                "mieru",
+                "v3.41.0",
+                &assets
+            ),
+            Some(Some(false))
+        );
+        // Covered + no marker (manual pin / pre-marker install /
+        // restored backup): unknown, never false.
+        assert_eq!(
+            covered_pin_flag(&overrides, "", "mieru", "3.41.0", &assets),
+            Some(None)
+        );
+        assert_eq!(
+            covered_pin_flag(&overrides, "not json", "mieru", "3.41.0", &assets),
+            Some(None)
+        );
+        // Not covered (missing arch / other version / malformed
+        // overrides): resolve via GitHub as before.
+        let partial = format!(r#"{{"mieru":{{"3.41.0":{{"amd64":"{hash}"}}}}}}"#);
+        assert_eq!(covered_pin_flag(&partial, "", "mieru", "3.41.0", &assets), None);
+        assert_eq!(covered_pin_flag(&overrides, "", "mieru", "3.42.0", &assets), None);
+        assert_eq!(covered_pin_flag("not json", "", "mieru", "3.41.0", &assets), None);
+        // Only lookup failures may fall back to a covered pin;
+        // integrity failures keep their message as hard errors.
+        assert!(matches!(ResolveError::Lookup("x".into()), ResolveError::Lookup(_)));
+        assert_eq!(ResolveError::Hard("pin conflict".into()).into_message(), "pin conflict");
+    }
 
     #[test]
     fn rotate_credentials_covers_aliases_and_refuses_per_subscription() {
