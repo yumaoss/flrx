@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **防火墙/quota 表旧 nft 兼容修复（rc54 回归）**：rc54 为重置限流桶在脚本末尾同事务 `flush set`，但旧 nft（如 1.0.9）在解析/预检时按内核现存规则解析 set 名，同文件刚声明、内核尚不存在的 set 报 `No such file or directory`，整份规则被拒、应用与启动恢复均失败（旧规则保持）。现 `flyx_fw` 与 `flyx_quota` 改为整表 delete+recreate 原子替换（与内核表既有形态一致）：限流 set 随表删除重建，桶重置、收紧速率生效、填满不永久 fail-open 的语义不变；quota 封锁端口改为 set 内联 elements 声明，不再同文件 `flush set`/`add element`。首次应用、重复应用与预检在旧/新 nft 均可
+
 ## v4.3.35 (2026-12-31)
 
 - **升级动作清单**：升级前备份 DB 与 master.key；先升面板、再用一键升级把 agent 升到同版、浏览器硬刷新一次。SSH 密钥登录警告自动判定需 agent 同版上报 sshd 认证方式，旧 agent 期间可用「已确认密钥登录」手动确认。nftables 1.1.0 机器（如 KFC）升级后重新应用一次防火墙确认 meter 修复生效。状态页公开访问需在 Cloudflare 规则豁免 `/status/*` 与 `/api/v1/public/status*`，否则非白名单访客会被 CF 规则拦下

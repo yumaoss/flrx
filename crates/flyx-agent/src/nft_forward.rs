@@ -2227,20 +2227,31 @@ mod tests {
                         } else if s.contains("table inet flyx {") {
                             *self.table_applied.lock().unwrap() = true;
                         }
-                        if s.contains("add table inet flyx_quota") {
+                        if s.contains("table inet flyx_quota {") {
                             *self.quota_exists.lock().unwrap() = true;
                         } else if s.contains("delete table inet flyx_quota") {
                             *self.quota_exists.lock().unwrap() = false;
                         }
-                        if s.contains("flush set inet flyx_quota blocked_ports") {
+                        // Delete+recreate resets blocked_ports; the
+                        // recreated set carries elements inline.
+                        if s.contains("delete table inet flyx_quota") {
                             self.blocked_ports.lock().unwrap().clear();
                         }
                         for line in s.lines() {
                             if let Some(rest) = line
                                 .trim()
-                                .strip_prefix("add element inet flyx_quota blocked_ports {")
+                                .strip_prefix(
+                                    "set blocked_ports { type inet_service; elements = {",
+                                )
                             {
-                                let inner = rest.trim_end_matches('}').trim();
+                                let inner = rest
+                                    .trim()
+                                    .trim_end_matches('}')
+                                    .trim()
+                                    .trim_end_matches(';')
+                                    .trim()
+                                    .trim_end_matches('}')
+                                    .trim();
                                 let mut bp = self.blocked_ports.lock().unwrap();
                                 for tok in inner.split(',') {
                                     if let Ok(p) = tok.trim().parse::<u16>() {

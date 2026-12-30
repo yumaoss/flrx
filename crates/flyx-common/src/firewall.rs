@@ -1720,8 +1720,16 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
     }
 
     let mut out = String::new();
-    out.push_str("add table inet flyx_fw\n");
-    out.push_str("flush table inet flyx_fw\n");
+    // Atomic replace: delete + recreate in one transaction.
+    // `flush table` keeps named sets (and their elements with the
+    // limit cloned at insert time), and resetting them with a
+    // same-file `flush set` breaks old nft (1.0.9: the set is not
+    // in the kernel yet at parse/check time, "No such file or
+    // directory", whole script rejected — rc54 regression on KFC).
+    // Deleting the table removes sets with it, so buckets reset
+    // per apply on every nft version with no flush-set needed.
+    out.push_str("table inet flyx_fw {}\n");
+    out.push_str("delete table inet flyx_fw\n");
     out.push_str("table inet flyx_fw {\n");
     // Per-source rate-limit buckets are declared as named dynamic
     // sets and referenced with `add @set { ... }`, never the legacy
@@ -1731,16 +1739,14 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
     // existing set"), and `flush table` does not remove named sets,
     // so the SECOND apply on such a host always failed precheck
     // (KFC, 2026-12-30; fixed upstream in 1.1.1 by reusing the set).
-    // Explicit set declarations merge idempotently with the stock
-    // meter-created sets of the same name/type, so stock machines
-    // upgrade in one apply and re-applies stay clean on every nft
-    // version. Set names/types match what the meter form created.
-    let mut rate_limit_sets: Vec<String> = Vec::new();
+    // The table is deleted + recreated above, so stock meter sets
+    // vanish with it and explicit declarations start clean; bucket
+    // elements (with insert-time limits) never survive an apply,
+    // so tightened rates take effect and a spoof-filled set cannot
+    // fail open forever. Set names/types match the meter form.
     if cfg.allow_icmp {
         out.push_str("  set icmp_echo_v4 { type ipv4_addr; size 65535; flags dynamic; }\n");
         out.push_str("  set icmp_echo_v6 { type ipv6_addr; size 65535; flags dynamic; }\n");
-        rate_limit_sets.push("icmp_echo_v4".into());
-        rate_limit_sets.push("icmp_echo_v6".into());
     }
     for (idx, rule) in cfg.rules.iter().enumerate() {
         if rule.enabled && rule.rate_limit.is_some() {
@@ -1750,8 +1756,6 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
             out.push_str(&format!(
                 "  set rl_fw_{idx}_v6 {{ type ipv6_addr; size 65535; flags dynamic; }}\n"
             ));
-            rate_limit_sets.push(format!("rl_fw_{idx}_v4"));
-            rate_limit_sets.push(format!("rl_fw_{idx}_v6"));
         }
     }
     // 1. Optional prerouting chain for local port redirects
@@ -2059,18 +2063,6 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
     }
     out.push_str("  }\n");
     out.push_str("}\n");
-    // Named sets (and their elements) survive `flush table`, unlike
-    // the anonymous sets the old meter form created on nft < 1.1.0.
-    // A surviving element keeps the limit expression cloned at
-    // insert time, so without this reset a tightened rate would not
-    // apply to sources already in the set, an idx reused by another
-    // rule would inherit the old bucket, and a set filled by spoofed
-    // sources would fail open for every new source forever. Flush
-    // each declared set in the same transaction (quota table
-    // precedent) to restore per-apply bucket reset semantics.
-    for name in &rate_limit_sets {
-        out.push_str(&format!("flush set inet flyx_fw {name}\n"));
-    }
     Ok(out)
 }
 
@@ -2373,13 +2365,14 @@ mod tests {
         ] {
             assert_eq!(script.matches(decl).count(), 1, "{decl}\n{script}");
         }
-        for name in ["icmp_echo_v4", "icmp_echo_v6", "rl_fw_0_v4", "rl_fw_0_v6"] {
-            assert_eq!(
-                script.matches(&format!("flush set inet flyx_fw {name}")).count(),
-                1,
-                "{name}\n{script}"
-            );
-        }
+        // No same-file `flush set`: nft 1.0.9 resolves it against
+        // the live kernel at parse/check time and rejects the whole
+        // script when the set is not there yet (rc54 regression).
+        // Bucket reset comes from delete+recreate of the table.
+        assert!(!script.contains("flush set"), "{script}");
+        assert!(script.starts_with(
+            "table inet flyx_fw {}\ndelete table inet flyx_fw\ntable inet flyx_fw {\n"
+        ), "{script}");
         // allow_icmp=false: no echo opening at all, PMTUD stays.
         let mut no_icmp = plan.clone();
         no_icmp.config.allow_icmp = false;

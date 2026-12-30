@@ -703,14 +703,21 @@ pub fn render_atomic_apply_with_blocked_script(
     if paused_ports.is_empty() {
         s.push_str("table inet flyx_quota {}\ndelete table inet flyx_quota\n");
     } else {
-        s.push_str("add table inet flyx_quota\n");
-        s.push_str("flush table inet flyx_quota\n");
-        s.push_str(QUOTA_TABLE_SCRIPT);
-        s.push_str("flush set inet flyx_quota blocked_ports\n");
+        // Delete + recreate with elements inline: same-file
+        // `flush set`/`add element` against a set declared earlier
+        // in the file is rejected by old nft (1.0.9 resolves set
+        // names against the live kernel at parse time). Recreating
+        // the table also drops stale elements exactly.
+        s.push_str("table inet flyx_quota {}\n");
+        s.push_str("delete table inet flyx_quota\n");
         let joined: Vec<String> = paused_ports.iter().map(|p| p.to_string()).collect();
-        s.push_str(&format!(
-            "add element inet flyx_quota blocked_ports {{ {} }}\n",
-            joined.join(", ")
+        s.push_str(&QUOTA_TABLE_SCRIPT.replacen(
+            "set blocked_ports { type inet_service; }",
+            &format!(
+                "set blocked_ports {{ type inet_service; elements = {{ {} }}; }}",
+                joined.join(", ")
+            ),
+            1,
         ));
     }
     s.push_str(&render_atomic_apply_script(plan));
@@ -1011,11 +1018,16 @@ mod tests {
             ..Default::default()
         };
         let script = render_atomic_apply_with_quota_script(&plan);
-        let flush_idx = script.find("flush table inet flyx_quota").expect("flush quota table missing");
-        let table_idx = script.find("table inet flyx_quota {").expect("quota table missing");
-        assert!(flush_idx < table_idx);
-        assert!(script.contains("flush set inet flyx_quota blocked_ports"));
-        assert!(script.contains("add element inet flyx_quota blocked_ports { 10001 }"));
+        assert!(script.contains(
+            "table inet flyx_quota {}\ndelete table inet flyx_quota\ntable inet flyx_quota {"
+        ), "{script}");
+        // Elements inline, no same-file flush set/add element (old
+        // nft rejects those for a just-declared set).
+        assert!(!script.contains("flush set"), "{script}");
+        assert!(!script.contains("add element"), "{script}");
+        assert!(script.contains(
+            "set blocked_ports { type inet_service; elements = { 10001 }; }"
+        ), "{script}");
         assert!(!script.contains("blocked_ports { 10002"));
         // Paused rule renders no DNAT/counters, only the quota drop.
         assert!(!script.contains("dport 10001 counter"));
