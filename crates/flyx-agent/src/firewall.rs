@@ -2900,9 +2900,12 @@ fn walk_sshd_config_file(
 /// construct (`[[:alpha:]]`, `[[.ch.]]`, `[[=a=]]` — the
 /// class parser here would misread them), or an explicit-dot
 /// filename component (`[.]hidden.conf`, `[.a]hidden` — the
-/// leading-dot rule interaction is not reproduced). The
-/// chain is then undeterminable (unknown/incomplete) rather
-/// than partially read, over-read, or silently skipped.
+/// leading-dot rule interaction is not reproduced). An
+/// escaped leading dot (`\.hidden.conf`) is NOT malformed:
+/// glibc glob matches the dotfile and `wildcard_match`
+/// reproduces that faithfully. The chain is then
+/// undeterminable (unknown/incomplete) rather than partially
+/// read, over-read, or silently skipped.
 fn sshd_glob_malformed(pattern: &str) -> bool {
     if pattern.ends_with('/') {
         return true;
@@ -3194,10 +3197,14 @@ fn expand_sshd_include_pattern(pattern: &str) -> (Vec<PathBuf>, bool) {
 
 /// glob(7) filename match as sshd's Include expansion uses:
 /// `*`/`?`/`[...]` (ranges, `[!...]`/`[^...]` negation,
-/// literal `]` first), `\` escapes the next character, and a
-/// leading `.` in the filename is matched only by an explicit
-/// `.` in the pattern (so `*.conf` never reads `.hidden.conf`
-/// or `.conf`, exactly like sshd).
+/// literal `]` first, `\` escapes inside the class too and an
+/// escaped character can be a range endpoint, as glibc glob
+/// does: `[a-\z]` and `[\a-z]` are the range a-z, `[a\-z]`
+/// is the set {a, -, z}), `\` escapes the next character, and
+/// a leading `.` in the filename is matched only by an
+/// explicit `.` in the pattern — plain or escaped (so
+/// `*.conf` never reads `.hidden.conf` or `.conf`, while
+/// `\.hidden.conf` and `\.*.conf` do, exactly like sshd).
 ///
 /// Iterative DP over pattern tokens × filename characters —
 /// O(tokens × chars), never the exponential backtracking a
@@ -3207,7 +3214,15 @@ fn expand_sshd_include_pattern(pattern: &str) -> (Vec<PathBuf>, bool) {
 fn wildcard_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
-    if t.first() == Some(&'.') && p.first() != Some(&'.') {
+    // Leading-dot gate: glibc glob matches a leading '.' only
+    // against an explicit '.' in the pattern, and an escaped
+    // `\.` is explicit (`Include .../\.hidden.conf` really
+    // reads the dotfile in sshd; silently skipping it here
+    // would miss a file sshd reads). A bracket expression
+    // containing '.' is not explicit and does not match.
+    let explicit_dot = p.first() == Some(&'.')
+        || (p.first() == Some(&'\\') && p.get(1) == Some(&'.'));
+    if t.first() == Some(&'.') && !explicit_dot {
         return false;
     }
     enum Token {
@@ -3256,28 +3271,45 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
                 if negate {
                     j += 1;
                 }
-                let mut ranges: Vec<(char, char)> = Vec::new();
-                let mut first = true;
+                // Collect class elements first, remembering
+                // which were escaped: an unescaped '-' between
+                // two elements forms a range whose endpoints
+                // may themselves be escaped (`[a-\z]`,
+                // `[\a-z]`, `[\--0]` are ranges in glibc
+                // glob), while an escaped '-' is a literal
+                // member (`[a\-z]`). Parsing ranges inline
+                // misread the escaped-endpoint forms and
+                // silently missed files sshd reads.
+                let mut elements: Vec<(char, bool)> = Vec::new();
                 let mut closed = false;
                 while j < p.len() {
-                    if p[j] == ']' && !first {
+                    if p[j] == ']' && !elements.is_empty() {
                         closed = true;
                         j += 1;
                         break;
                     }
-                    first = false;
                     if p[j] == '\\' && j + 1 < p.len() {
-                        ranges.push((p[j + 1], p[j + 1]));
+                        elements.push((p[j + 1], true));
                         j += 2;
-                    } else if j + 2 < p.len() && p[j + 1] == '-' && p[j + 2] != ']' {
-                        ranges.push((p[j], p[j + 2]));
-                        j += 3;
                     } else {
-                        ranges.push((p[j], p[j]));
+                        elements.push((p[j], false));
                         j += 1;
                     }
                 }
                 if closed {
+                    let mut ranges: Vec<(char, char)> = Vec::new();
+                    let mut k = 0;
+                    while k < elements.len() {
+                        if k + 2 < elements.len()
+                            && elements[k + 1] == ('-', false)
+                        {
+                            ranges.push((elements[k].0, elements[k + 2].0));
+                            k += 3;
+                        } else {
+                            ranges.push((elements[k].0, elements[k].0));
+                            k += 1;
+                        }
+                    }
                     tokens.push(Token::Class(negate, ranges));
                     i = j;
                 } else {
@@ -3688,6 +3720,42 @@ mod tests {
         // Backslash escapes the next character.
         assert!(wildcard_match(r"a\*.conf", "a*.conf"));
         assert!(!wildcard_match(r"a\*.conf", "ab.conf"));
+        // Escaped explicit dot: glibc glob really matches the
+        // dotfile (`Include .../\.hidden.conf` in sshd), so
+        // the walker must read it, not silently skip it.
+        assert!(wildcard_match(r"\.hidden.conf", ".hidden.conf"));
+        assert!(wildcard_match(r"\.*.conf", ".hidden.conf"));
+        assert!(!wildcard_match(r"\.hidden.conf", "hidden.conf"));
+        assert!(!wildcard_match(r"\\.hidden.conf", ".hidden.conf"));
+        assert!(wildcard_match(r"\\.hidden.conf", r"\.hidden.conf"));
+        assert!(!sshd_glob_malformed(r"/etc/ssh/sshd_config.d/\.hidden.conf"));
+        assert!(!sshd_glob_malformed(r"\.*.conf"));
+        // Other escaped literals match only the literal name:
+        // `\*` is a file literally named `*.conf`, never a
+        // wildcard; same for `\?`, `\[`, `\\`.
+        assert!(wildcard_match(r"\*.conf", "*.conf"));
+        assert!(!wildcard_match(r"\*.conf", "x.conf"));
+        assert!(wildcard_match(r"\?.conf", "?.conf"));
+        assert!(!wildcard_match(r"\?.conf", "x.conf"));
+        assert!(wildcard_match(r"\[x\].conf", "[x].conf"));
+        assert!(!wildcard_match(r"\[x\].conf", "x.conf"));
+        assert!(wildcard_match(r"back\\slash.conf", r"back\slash.conf"));
+        assert!(!wildcard_match(r"back\\slash.conf", "backslash.conf"));
+        assert!(wildcard_match(r"\visible.conf", "visible.conf"));
+        // Escapes inside a class: escaped range endpoints
+        // still form the range (glibc), an escaped '-' is a
+        // literal member, descending ranges match nothing.
+        assert!(wildcard_match(r"[a-\z].conf", "b.conf"));
+        assert!(wildcard_match(r"[\a-z].conf", "b.conf"));
+        assert!(!wildcard_match(r"[a-\z].conf", "].conf"));
+        assert!(wildcard_match(r"[a\-z].conf", "-.conf"));
+        assert!(!wildcard_match(r"[a\-z].conf", "b.conf"));
+        assert!(wildcard_match(r"[\--0].conf", "-.conf"));
+        assert!(wildcard_match(r"[\*].conf", "*.conf"));
+        assert!(wildcard_match(r"[\\].conf", r"\.conf"));
+        assert!(wildcard_match(r"[\]].conf", "].conf"));
+        assert!(!wildcard_match("[z-a].conf", "x.conf"));
+        assert!(!sshd_glob_malformed(r"[a-\z].conf"));
         assert!(sshd_glob_malformed("[0-9.conf"));
         assert!(sshd_glob_malformed("[]"));
         assert!(!sshd_glob_malformed("[0-9]*.conf"));
@@ -3987,6 +4055,49 @@ mod tests {
             assert!(!collect_sshd_config_files_from(&main, false).complete);
             let _ = std::fs::remove_file(drop.join(&non_utf8));
         }
+        // Escaped explicit dot: glibc glob matches the
+        // dotfile, so sshd reads it — the auth walker must
+        // read it too (its password-yes wins as first value)
+        // and the Match union scan must cover it completely,
+        // never silently skip it into a key-only verdict.
+        std::fs::write(
+            &main,
+            format!(
+                "Include {}/\\.hidden.conf\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n",
+                drop.display()
+            ),
+        )
+        .unwrap();
+        let out = walk_auth(&main);
+        assert_eq!(
+            out.auth.as_ref().unwrap().password_authentication,
+            Some(true),
+            "{out:?}"
+        );
+        let scan = collect_sshd_config_files_from(&main, false);
+        assert!(scan.complete);
+        assert!(scan
+            .files
+            .iter()
+            .any(|(content, _, _)| content.contains("PasswordAuthentication yes")));
+        // Escaped literal star: only the file literally named
+        // `*.conf` is read, not every drop-in.
+        std::fs::write(drop.join("*.conf"), "PasswordAuthentication yes\n").unwrap();
+        std::fs::write(
+            &main,
+            format!(
+                "Include {}/\\*.conf\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n",
+                drop.display()
+            ),
+        )
+        .unwrap();
+        let out = walk_auth(&main);
+        assert_eq!(
+            out.auth.as_ref().unwrap().password_authentication,
+            Some(true),
+            "{out:?}"
+        );
+        assert!(collect_sshd_config_files_from(&main, false).complete);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
