@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## v4.3.36 (2026-12-31)
+
+- **升级动作清单**：升级前备份 DB 与 master.key；先升面板、再用一键升级把 agent 升到同版、浏览器硬刷新一次。本版修复上一版引入的 flush set 回归：旧 nft（如 KFC 的 1.0.9）机器升 agent 同版后重新应用一次防火墙确认应用成功，并顺带看 SSH 任意来源警告是否在 agent 上报 sshd 认证方式后自动消失（未自动消失可点「已确认密钥登录」手动确认）
+
 
 - **防火墙/quota 表旧 nft 兼容修复（rc54 回归）**：rc54 为重置限流桶在脚本末尾同事务 `flush set`，但旧 nft（如 1.0.9）在解析/预检时按内核现存规则解析 set 名，同文件刚声明、内核尚不存在的 set 报 `No such file or directory`，整份规则被拒、应用与启动恢复均失败（旧规则保持）。现 `flyx_fw` 与 `flyx_quota` 改为整表 delete+recreate 原子替换（与内核表既有形态一致）：限流 set 随表删除重建，桶重置、收紧速率生效、填满不永久 fail-open 的语义不变；quota 封锁端口改为 set 内联 elements 声明，不再同文件 `flush set`/`add element`。首次应用、重复应用与预检在旧/新 nft 均可
 
