@@ -1575,7 +1575,7 @@ fn render_rate_limit_action(
         .iter()
         .map(|(fam, key)| {
             format!(
-                "    {prefix}ct state new meter rl_fw_{rule_idx}_{fam} {{ {key} limit rate over {}/{}{burst_part} }} drop{comment_suffix}\n",
+                "    {prefix}ct state new add @rl_fw_{rule_idx}_{fam} {{ {key} limit rate over {}/{}{burst_part} }} drop{comment_suffix}\n",
                 rl.count, rl.unit
             )
         })
@@ -1723,6 +1723,32 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
     out.push_str("add table inet flyx_fw\n");
     out.push_str("flush table inet flyx_fw\n");
     out.push_str("table inet flyx_fw {\n");
+    // Per-source rate-limit buckets are declared as named dynamic
+    // sets and referenced with `add @set { ... }`, never the legacy
+    // `meter name { ... }` statement: nftables 1.1.0 translated
+    // meters into named dynamic sets but rejected re-adding a meter
+    // whose set already existed ("meter 'icmp_echo_v4' overlaps an
+    // existing set"), and `flush table` does not remove named sets,
+    // so the SECOND apply on such a host always failed precheck
+    // (KFC, 2026-12-30; fixed upstream in 1.1.1 by reusing the set).
+    // Explicit set declarations merge idempotently with the stock
+    // meter-created sets of the same name/type, so stock machines
+    // upgrade in one apply and re-applies stay clean on every nft
+    // version. Set names/types match what the meter form created.
+    if cfg.allow_icmp {
+        out.push_str("  set icmp_echo_v4 { type ipv4_addr; size 65535; flags dynamic; }\n");
+        out.push_str("  set icmp_echo_v6 { type ipv6_addr; size 65535; flags dynamic; }\n");
+    }
+    for (idx, rule) in cfg.rules.iter().enumerate() {
+        if rule.enabled && rule.rate_limit.is_some() {
+            out.push_str(&format!(
+                "  set rl_fw_{idx}_v4 {{ type ipv4_addr; size 65535; flags dynamic; }}\n"
+            ));
+            out.push_str(&format!(
+                "  set rl_fw_{idx}_v6 {{ type ipv6_addr; size 65535; flags dynamic; }}\n"
+            ));
+        }
+    }
     // 1. Optional prerouting chain for local port redirects
     let enabled_lfs: Vec<&FirewallLocalForward> =
         cfg.local_forwards.iter().filter(|lf| lf.enabled).collect();
@@ -1801,9 +1827,9 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
         // fires (verified in netns). Essential error/PMTUD types
         // below stay unmetered — dropping those blackholes real
         // traffic.
-        out.push_str("    ip protocol icmp icmp type { echo-request, echo-reply } meter icmp_echo_v4 { ip saddr limit rate over 5/second burst 10 packets } drop\n");
+        out.push_str("    ip protocol icmp icmp type { echo-request, echo-reply } add @icmp_echo_v4 { ip saddr limit rate over 5/second burst 10 packets } drop\n");
         out.push_str("    ip protocol icmp icmp type { echo-request, echo-reply } accept\n");
-        out.push_str("    ip6 nexthdr icmpv6 icmpv6 type { echo-request, echo-reply } meter icmp_echo_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 5/second burst 10 packets } drop\n");
+        out.push_str("    ip6 nexthdr icmpv6 icmpv6 type { echo-request, echo-reply } add @icmp_echo_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 5/second burst 10 packets } drop\n");
         out.push_str("    ip6 nexthdr icmpv6 icmpv6 type { echo-request, echo-reply } accept\n");
     }
     out.push_str("    ct state established,related accept\n");
@@ -2195,16 +2221,16 @@ mod tests {
         // family meters; the same meter name is reused on the
         // strict-Docker mirrors.
         assert!(script.contains(
-            "tcp dport 52021 ct state new meter rl_fw_0_v4 { ip saddr limit rate over 10/minute burst 5 packets } drop"
+            "tcp dport 52021 ct state new add @rl_fw_0_v4 { ip saddr limit rate over 10/minute burst 5 packets } drop"
         ), "{script}");
         assert!(script.contains(
-            "tcp dport 52021 ct state new meter rl_fw_0_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 10/minute burst 5 packets } drop"
+            "tcp dport 52021 ct state new add @rl_fw_0_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 10/minute burst 5 packets } drop"
         ));
         assert!(script.contains("tcp dport 52021 ct state new accept"));
         assert!(!script.contains("limit name"));
         // input v4+v6 lines + both strict-Docker mirrors (v4+v6 each).
-        assert_eq!(script.matches("meter rl_fw_0_v4").count(), 3);
-        assert_eq!(script.matches("meter rl_fw_0_v6").count(), 3);
+        assert_eq!(script.matches("add @rl_fw_0_v4").count(), 3);
+        assert_eq!(script.matches("add @rl_fw_0_v6").count(), 3);
         assert!(script.contains("ip saddr 10.1.0.5 tcp dport { 31500, 50880 } accept"));
         assert!(script.contains("ip6 saddr 2001:db8::/64 udp dport { 31500, 50880 } accept"));
         assert!(script.contains("ip protocol icmp icmp type { destination-unreachable, time-exceeded, parameter-problem } accept"));
@@ -2309,18 +2335,33 @@ mod tests {
         // ICMP narrowed to echo + per-source meter; no blanket accept.
         assert!(!script.contains("ip protocol icmp accept"), "{script}");
         assert!(script.contains(
-            "icmp type { echo-request, echo-reply } meter icmp_echo_v4 { ip saddr limit rate over 5/second"
+            "icmp type { echo-request, echo-reply } add @icmp_echo_v4 { ip saddr limit rate over 5/second"
         ), "{script}");
-        assert!(script.contains("meter icmp_echo_v6 { ip6 saddr & ffff:ffff:ffff:ffff::"), "{script}");
+        assert!(script.contains("add @icmp_echo_v6 { ip6 saddr & ffff:ffff:ffff:ffff::"), "{script}");
         // SSH rate-limit v6 meter aggregates by /64.
         assert!(script.contains(
-            "meter rl_fw_0_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 10/minute"
+            "add @rl_fw_0_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 10/minute"
         ), "{script}");
+        // Rate-limit buckets are explicit dynamic-set declarations
+        // referenced via `add @set`, never the legacy `meter name`
+        // statement: nft 1.1.0 rejects re-adding a meter whose set
+        // survived `flush table` ("overlaps an existing set"), so
+        // every second apply failed precheck on such hosts.
+        assert!(!script.contains(" meter "), "{script}");
+        for decl in [
+            "set icmp_echo_v4 { type ipv4_addr; size 65535; flags dynamic; }",
+            "set icmp_echo_v6 { type ipv6_addr; size 65535; flags dynamic; }",
+            "set rl_fw_0_v4 { type ipv4_addr; size 65535; flags dynamic; }",
+            "set rl_fw_0_v6 { type ipv6_addr; size 65535; flags dynamic; }",
+        ] {
+            assert_eq!(script.matches(decl).count(), 1, "{decl}\n{script}");
+        }
         // allow_icmp=false: no echo opening at all, PMTUD stays.
         let mut no_icmp = plan.clone();
         no_icmp.config.allow_icmp = false;
         let script = render_firewall_script(&no_icmp).unwrap();
-        assert!(!script.contains("echo-request, echo-reply } meter"), "{script}");
+        assert!(!script.contains("echo-request"), "{script}");
+        assert!(!script.contains("icmp_echo"), "{script}");
         assert!(script.contains("destination-unreachable"), "{script}");
     }
 
