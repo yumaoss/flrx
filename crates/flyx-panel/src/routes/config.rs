@@ -3911,6 +3911,9 @@ pub async fn backup_import(
                     let canonical = serde_json::to_string(&parsed_cfg).unwrap_or_else(|_| "{}".into());
                     // Restored firewalls stay unconfirmed (confirmed=0) so an imported
                     // backup cannot silently lock out SSH on a migrated host before review.
+                    // Operator acknowledgements (SSH key-login confirmation, warning
+                    // "已知悉" acks + snapshot) are not carried over either: they were
+                    // made against the old host/config and must be re-made after restore.
                     if let Err(e) = tx.execute(
                         "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, pending_config_json, last_applied_hash, last_error, updated_time)
                          VALUES (?1, ?2, 0, ?3, '', '', '', ?4)
@@ -3923,6 +3926,8 @@ pub async fn backup_import(
                             ssh_key_login_confirmed_ports = '',
                             ssh_key_login_confirmed_fingerprint = '',
                             ssh_key_login_confirmed_at = 0,
+                            warning_acks_json = '',
+                            last_warnings_json = '',
                             updated_time = excluded.updated_time",
                         params![node_id, enabled, canonical, now],
                     ) {
@@ -5919,5 +5924,71 @@ mod tests {
             })
             .unwrap();
         assert_eq!(nft_error, "");
+    }
+
+    #[tokio::test]
+    async fn backup_import_firewall_clears_acks_snapshot_and_ssh_confirmation() {
+        let (pool, jwt) = crate::db::init_memory_pool("test-jwt-secret").unwrap();
+        let cfg = PanelConfig {
+            addr: "127.0.0.1:0".into(),
+            db_path: std::path::PathBuf::from(":memory:"),
+            jwt_secret: jwt.clone(),
+            frontend_dir: std::path::PathBuf::from("/nonexistent-frontend"),
+            builtin_status_theme_dir: std::path::PathBuf::from("/nonexistent-theme"),
+            status_themes_dir: std::path::PathBuf::from("/nonexistent-themes"),
+            version: "4.0.0-test".into(),
+            agent_bin_dir: std::path::PathBuf::from("/nonexistent-bin"),
+            trusted_proxies: Vec::new(),
+            cors_allowed_origins: Vec::new(),
+        };
+        let state = AppState::new(cfg, pool, jwt);
+        let id = 990_305;
+        {
+            let conn = state.db.get().unwrap();
+            conn.execute(
+                "INSERT INTO node (id, name, secret, server_ip, created_time)
+                 VALUES (?1, 'n', 'secret-import-fw', '192.0.2.1', 0)",
+                params![id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, last_error, updated_time,
+                                            ssh_key_login_confirmed, ssh_key_login_confirmed_ports,
+                                            ssh_key_login_confirmed_fingerprint, ssh_key_login_confirmed_at,
+                                            warning_acks_json, last_warnings_json)
+                 VALUES (?1, 1, 1, '{\"enabled\":true}', '', 0, 1, '[52021]', 'fp', 1,
+                         '[{\"kind\":\"acme_http_80\",\"fingerprint\":\"x\",\"ackedAt\":1}]',
+                         '[{\"kind\":\"acme_http_80\",\"message\":\"m\",\"fingerprint\":\"x\",\"ackable\":true}]')",
+                params![id],
+            )
+            .unwrap();
+        }
+        let resp = backup_import(
+            State(state.clone()),
+            None,
+            Json(json!({
+                "confirmSensitive": true,
+                "types": ["firewalls"],
+                "nodeFirewalls": [{
+                    "nodeId": id,
+                    "enabled": 1,
+                    "configJson": "{\"enabled\":true,\"inputPolicy\":\"drop\"}"
+                }],
+            })),
+        )
+        .await;
+        assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
+        let row: (i64, i64, String, String) = state
+            .db
+            .get()
+            .unwrap()
+            .query_row(
+                "SELECT confirmed, ssh_key_login_confirmed, warning_acks_json, last_warnings_json
+                 FROM node_firewall WHERE node_id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (0, 0, String::new(), String::new()));
     }
 }

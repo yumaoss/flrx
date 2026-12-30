@@ -9,8 +9,10 @@ use flyx_common::crypto::constant_time_eq;
 use flyx_common::firewall::{
     classify_sshd_t_failure, config_uncovered_ssh_ports, firewall_risk_warnings,
     parse_cidr_or_ip, parse_port_expr, parse_sshd_t_ssh_auth, partition_firewall_segments,
-    render_firewall_script, resolve_sshd_config_auth, scan_sshd_config_match_password,
-    ssh_auth_key_only, unresolved_source_warnings, validate_firewall_plan, FirewallApplyResult,
+    render_firewall_script, resolve_sshd_config_auth, sanitize_stderr_excerpt,
+    scan_sshd_config_match_password, split_sshd_arguments,
+    sshd_t_failure_allows_config_fallback, ssh_auth_key_only, unresolved_source_warnings,
+    validate_firewall_plan, FirewallApplyResult,
     FirewallConfig, FirewallHostProbe, FirewallPlan, SshAuthProbe, SshAuthProbeError,
     SshdConfigSegment, MAX_CONFIRM_TIMEOUT_SECS, MIN_CONFIRM_TIMEOUT_SECS,
 };
@@ -124,8 +126,9 @@ impl FirewallManager {
                 } else {
                     info!("restored persisted flyx_fw host firewall on startup");
                     let warning = self.cleanup_new_drop_flows(None, &plan).await;
-                    self.runtime.lock().await.last_error =
-                        error_only_text(&warning.unwrap_or_default());
+                    let text = error_and_notice_text(&warning.unwrap_or_default());
+                    let mut rt = self.runtime.lock().await;
+                    rt.last_error = merge_last_error_notices(&rt.last_error, &text);
                 }
             }
             Err(e) => {
@@ -494,18 +497,22 @@ impl FirewallManager {
             Ok(_) => {
                 warn!("flyx_fw table was missing/empty; re-applied confirmed plan (external flush self-heal)");
                 let warning = self.cleanup_new_drop_flows(None, &plan).await;
-                if let Some(w) = warning {
-                    // Merge, never overwrite an unrelated error
-                    // (e.g. a failed clear) with the heal warning.
-                    let w = error_only_text(&w);
-                    if !w.is_empty() {
-                        let mut rt = self.runtime.lock().await;
-                        if rt.last_error.is_empty() {
-                            rt.last_error = w;
-                        } else if !rt.last_error.contains(&w) {
-                            rt.last_error = format!("{}；{w}", rt.last_error);
-                        }
-                    }
+                // The heal itself is a notice the operator
+                // should see (something flushed the table);
+                // merge it with the cleanup text and preserve
+                // prior notices instead of overwriting them.
+                let heal_text = join_warnings_opt(&[
+                    Some(
+                        "检测到 flyx_fw 表缺失/为空，已自动重新应用已确认防火墙规则"
+                            .to_string(),
+                    ),
+                    warning,
+                ])
+                .unwrap_or_default();
+                let heal_text = error_and_notice_text(&heal_text);
+                {
+                    let mut rt = self.runtime.lock().await;
+                    rt.last_error = append_last_error_text(&rt.last_error, &heal_text);
                 }
                 self.arm_reaper_for_confirmed().await;
                 (true, None)
@@ -877,7 +884,8 @@ impl FirewallManager {
             {
                 let mut rt = self.runtime.lock().await;
                 rt.confirmed_plan = Some(plan);
-                rt.last_error = error_only_text(&warning.clone().unwrap_or_default());
+                let text = error_and_notice_text(&warning.clone().unwrap_or_default());
+                rt.last_error = merge_last_error_notices(&rt.last_error, &text);
             }
             // Temporary (iperf) openings must be reclaimed at
             // expiry even if the panel never syncs again — arm
@@ -940,7 +948,8 @@ impl FirewallManager {
             abort_handle: handle.abort_handle(),
         });
         let warning = join_warnings_opt(&[source_warning, cleanup_warning]);
-        rt.last_error = error_only_text(&warning.clone().unwrap_or_default());
+        let text = error_and_notice_text(&warning.clone().unwrap_or_default());
+        rt.last_error = merge_last_error_notices(&rt.last_error, &text);
 
         Ok(FirewallApplyResult {
             applied: true,
@@ -1139,15 +1148,12 @@ impl FirewallManager {
                 },
                 cleanup_warning,
             ]);
-            // Only the error portion (unresolved sources,
-            // conntrack cleanup) stays in last_error; risk
+            // Errors + notices (unresolved sources, conntrack
+            // cleanup/tightening) stay in last_error; risk
             // warnings are the panel's structured warning set.
-            let errors = error_only_text(&warning.unwrap_or_default());
-            if !errors.is_empty() {
-                rt.last_error = errors;
-            } else if error_only_text(&rt.last_error).is_empty() {
-                rt.last_error.clear();
-            }
+            // Prior notices survive a confirm with nothing new.
+            let text = error_and_notice_text(&warning.unwrap_or_default());
+            rt.last_error = merge_last_error_notices(&rt.last_error, &text);
         }
         drop(rt);
         // A candidate carrying temporary (iperf) openings only
@@ -1190,12 +1196,15 @@ impl FirewallManager {
         if let Some(pending) = rt.pending.take() {
             pending.abort_handle.abort();
         }
-        if let Some(w) = cleanup_warning {
-            let errors = error_only_text(&w);
-            if !errors.is_empty() {
-                rt.last_error = errors;
-            }
-        }
+        // Rollback notice + cleanup errors/notices, merged
+        // with prior notices instead of replacing them.
+        let rollback_text = join_warnings_opt(&[
+            Some("已回滚至上一次确认状态".to_string()),
+            cleanup_warning,
+        ])
+        .unwrap_or_default();
+        let rollback_text = error_and_notice_text(&rollback_text);
+        rt.last_error = append_last_error_text(&rt.last_error, &rollback_text);
         drop(rt);
         self.arm_reaper_for_confirmed().await;
         info!("host firewall rolled back to previous confirmed state");
@@ -1245,9 +1254,17 @@ impl FirewallManager {
                                 rt.pending = None;
                             }
                         }
-                        rt.last_error = cleanup_warning.unwrap_or_else(|| {
-                            "防火墙变更超时未确认，已自动回滚至上一次确认状态".to_string()
-                        });
+                        let rollback_text = join_warnings_opt(&[
+                            Some(
+                                "防火墙变更超时未确认，已自动回滚至上一次确认状态"
+                                    .to_string(),
+                            ),
+                            cleanup_warning,
+                        ])
+                        .unwrap_or_default();
+                        let rollback_text = error_and_notice_text(&rollback_text);
+                        rt.last_error =
+                            merge_last_error_notices(&rt.last_error, &rollback_text);
                         drop(rt);
                         self.arm_reaper_for_confirmed().await;
                         return;
@@ -1404,11 +1421,20 @@ esac
 
         // Flows established while the external firewall was in charge
         // must not bypass flyx_fw drop rules after takeover.
-        if let Some(w) = self.cleanup_new_drop_flows(None, &confirmed_plan).await {
-            let errors = error_only_text(&w);
-            if !errors.is_empty() {
-                self.runtime.lock().await.last_error = errors;
-            }
+        // The takeover itself is a notice; cleanup
+        // errors/notices ride along, prior notices preserved.
+        let cleanup_warning = self.cleanup_new_drop_flows(None, &confirmed_plan).await;
+        let takeover_text = join_warnings_opt(&[
+            Some(format!(
+                "已接管外部防火墙（{target_norm} 已停用，flyx_fw 保持生效）"
+            )),
+            cleanup_warning,
+        ])
+        .unwrap_or_default();
+        let takeover_text = error_and_notice_text(&takeover_text);
+        {
+            let mut rt = self.runtime.lock().await;
+            rt.last_error = append_last_error_text(&rt.last_error, &takeover_text);
         }
 
         drop(_guard);
@@ -1532,7 +1558,7 @@ esac
         } else {
             Some(format!(
                 "新增 drop/移除放行的存量连接清理未完全完成（{}），已建立连接可能持续到超时",
-                problems.join("; ")
+                problems.join("、")
             ))
         };
         join_warnings_opt(&[
@@ -1581,14 +1607,53 @@ esac
     }
 }
 
-/// The error-only portion of a warning text for `last_error`:
-/// standing risk warnings and notices no longer ride
+/// The error+notice portion of a warning text for
+/// `last_error`: standing risk warnings no longer ride
 /// `last_error` (they rendered as a red error box and a
-/// permanent node-list badge); unresolved sources and
-/// conntrack-cleanup failures are errors and stay. The full
+/// permanent node-list badge; the panel recomputes them as
+/// structured warnings), but errors (unresolved sources,
+/// conntrack-cleanup failures) and event notices
+/// (conntrack-tightening, auto-rollback, heal, takeover)
+/// must keep a channel to the panel's error/notice tiers
+/// instead of being silently dropped on the agent. The full
 /// warning text still returns in the apply result.
-fn error_only_text(warning: &str) -> String {
-    partition_firewall_segments(warning).0.join("；")
+fn error_and_notice_text(warning: &str) -> String {
+    let (errors, _warnings, notices) = partition_firewall_segments(warning);
+    errors.into_iter().chain(notices).collect::<Vec<_>>().join("；")
+}
+
+/// Merge a new error/notice text into the stored `last_error`
+/// without dropping notices already there (an auto-rollback
+/// or tightening notice must survive a later confirm/heal
+/// that has nothing new to report). Errors from the new text
+/// replace old errors; old notices are preserved.
+fn merge_last_error_notices(existing: &str, new_text: &str) -> String {
+    let (new_errors, _w, new_notices) = partition_firewall_segments(new_text);
+    let (_e, _w2, old_notices) = partition_firewall_segments(existing);
+    let mut parts: Vec<String> = Vec::new();
+    for part in new_errors.into_iter().chain(new_notices).chain(old_notices) {
+        if !parts.contains(&part) {
+            parts.push(part);
+        }
+    }
+    parts.join("；")
+}
+
+/// Append a new error/notice text to the stored `last_error`
+/// preserving everything already there (heal / takeover /
+/// manual rollback must not erase an unrelated standing
+/// error such as a failed clear).
+fn append_last_error_text(existing: &str, new_text: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for part in flyx_common::firewall::split_firewall_segments(existing)
+        .into_iter()
+        .chain(flyx_common::firewall::split_firewall_segments(new_text))
+    {
+        if !parts.contains(&part) {
+            parts.push(part);
+        }
+    }
+    parts.join("；")
 }
 
 fn join_warnings_opt(parts: &[Option<String>]) -> Option<String> {
@@ -2388,7 +2453,7 @@ fn detect_ssh_with_source(probe_dir: &Path) -> SshDetection {
             // sshd -T ran but printed no auth keys (ancient
             // sshd?): fall through to config resolution.
             probe_error = Some(SshAuthProbeError::new(
-                "unknown",
+                "auth_fields_missing",
                 "sshd -T 输出缺少认证方式字段（passwordauthentication 等），无法据此判定"
                     .to_string(),
             ));
@@ -2400,38 +2465,83 @@ fn detect_ssh_with_source(probe_dir: &Path) -> SshDetection {
     // (Include inline order, first value wins, defaults yes)
     // — strictly the files sshd would read, so a stale
     // non-included drop-in cannot fabricate or veto a verdict.
-    let config_files = collect_sshd_config_files();
+    // The fallback判定 only runs for failures that say
+    // nothing about config validity (privsep/host-key/
+    // permission): a config sshd rejected, an unreadable
+    // config, or a missing sshd stays unknown, because the
+    // running sshd may serve an older config than the file.
+    let config_scan = collect_sshd_config_files();
+    let config_files = &config_scan.files;
     if ssh_auth.is_some() {
-        if config_files.iter().any(|(content, in_match)| {
-            scan_sshd_config_match_password(content, *in_match).match_password_enabled
-        }) {
+        let mut match_password = false;
+        let mut scan_incomplete = !config_scan.complete;
+        for (content, in_match, outer_conditional) in config_files {
+            let scan =
+                scan_sshd_config_match_password(content, *in_match, *outer_conditional);
+            match_password |= scan.match_password_enabled;
+            scan_incomplete |= scan.incomplete;
+        }
+        if match_password {
             let mut auth = ssh_auth.unwrap_or_default();
             auth.password_authentication = Some(true);
             ssh_auth = Some(auth);
+        } else if scan_incomplete && ssh_auth_key_only(ssh_auth.as_ref()) {
+            // The Match scan could not faithfully cover the
+            // config chain (unreadable/oversize file, include
+            // overflow, unparseable Include): a Match password
+            // enable may hide in the unscanned part, so the
+            // sshd -T key-only verdict must not suppress the
+            // SSH any-source warning (and a manual confirmation
+            // must not cover it either). Force password-enabled
+            // and name the reason.
+            let mut auth = ssh_auth.unwrap_or_default();
+            auth.password_authentication = Some(true);
+            ssh_auth = Some(auth);
+            probe_error = Some(SshAuthProbeError::new(
+                "match_scan_incomplete",
+                "sshd -T 显示密钥登录，但 Match 块扫描未能完整覆盖 sshd 配置链（文件不可读/过大、Include 超限或无法解析），可能漏看 Match 内开启的密码登录；已按密码登录开启保留警告，请检查 /etc/ssh/sshd_config 及 Include 文件权限与数量"
+                    .to_string(),
+            ));
         }
     } else {
+        let fallback_allowed = probe_error
+            .as_ref()
+            .is_some_and(|e| sshd_t_failure_allows_config_fallback(&e.code));
         let segments = collect_sshd_config_auth_segments();
         let outcome = resolve_sshd_config_auth(&segments);
-        match outcome.auth {
-            Some(auth) => {
-                ssh_auth = Some(auth);
-                auth_source = "config".to_string();
+        if fallback_allowed {
+            match outcome.auth {
+                Some(auth) => {
+                    ssh_auth = Some(auth);
+                    auth_source = "config".to_string();
+                }
+                None if outcome.match_password_enabled => {
+                    // A readable Match enable proves a password
+                    // path even when the rest is undeterminable.
+                    ssh_auth = Some(SshAuthProbe {
+                        password_authentication: Some(true),
+                        ..Default::default()
+                    });
+                    auth_source = "config".to_string();
+                }
+                None => {}
             }
-            None if outcome.match_password_enabled => {
-                // A readable Match enable proves a password
-                // path even when the rest is undeterminable.
-                ssh_auth = Some(SshAuthProbe {
-                    password_authentication: Some(true),
-                    ..Default::default()
-                });
-                auth_source = "config".to_string();
-            }
-            None => {}
+        } else if outcome.match_password_enabled {
+            // No fallback判定 (invalid/missing sshd/config),
+            // but a readable Match password enable still
+            // proves a password path in the file sshd would
+            // serve once fixed: keep the warning, never let a
+            // manual confirmation cover it.
+            ssh_auth = Some(SshAuthProbe {
+                password_authentication: Some(true),
+                ..Default::default()
+            });
+            auth_source = "config".to_string();
         }
     }
     let mut config_ports = BTreeSet::new();
     if sshd_t.as_ref().is_none_or(|v| v.is_empty()) {
-        for (content, _) in &config_files {
+        for (content, _, _) in config_files {
             config_ports.extend(parse_sshd_config_ports(content));
         }
     }
@@ -2506,7 +2616,8 @@ fn ensure_sshd_probe_hostkey(dir: &Path) -> Result<PathBuf, SshAuthProbeError> {
             .map(str::trim)
             .filter(|l| !l.is_empty())
             .collect::<Vec<_>>()
-            .join(" / ")
+            .join(" / ");
+        let excerpt: String = sanitize_stderr_excerpt(&excerpt)
             .chars()
             .take(200)
             .collect();
@@ -2545,6 +2656,7 @@ fn collect_sshd_config_auth_segments() -> Vec<SshdConfigSegment> {
     walk_sshd_config_file(
         Path::new("/etc/ssh/sshd_config"),
         false,
+        false,
         0,
         &mut stack,
         &mut segments,
@@ -2555,6 +2667,7 @@ fn collect_sshd_config_auth_segments() -> Vec<SshdConfigSegment> {
 fn walk_sshd_config_file(
     path: &Path,
     initial_in_match: bool,
+    outer_conditional: bool,
     depth: usize,
     stack: &mut Vec<PathBuf>,
     segments: &mut Vec<SshdConfigSegment>,
@@ -2589,8 +2702,10 @@ fn walk_sshd_config_file(
     // Accumulate text chunks between Include directives so
     // segment order is exact inline order. `chunk_in_match`
     // is the Match context at the chunk's first line; an
-    // included file inherits the context at its Include point
-    // and its own Match blocks do not leak back to the parent.
+    // included file inherits conditionality from the include
+    // point as `outer_conditional` (its inner `Match all`
+    // must not restore global判定), and its own Match blocks
+    // do not leak back to the parent.
     let mut chunk = String::new();
     let mut chunk_in_match = initial_in_match;
     let mut in_match = initial_in_match;
@@ -2602,23 +2717,36 @@ fn walk_sshd_config_file(
                     segments.push(SshdConfigSegment::Text {
                         content: std::mem::take(&mut chunk),
                         initial_in_match: chunk_in_match,
+                        outer_conditional,
                     });
                 } else {
                     chunk.clear();
                 }
-                for pattern in patterns.split_whitespace() {
-                    expand_sshd_include_for_auth(
-                        pattern,
-                        in_match,
-                        depth,
-                        stack,
-                        segments,
-                    );
+                match split_sshd_arguments(patterns) {
+                    Some(patterns) if !patterns.is_empty() => {
+                        for pattern in &patterns {
+                            expand_sshd_include_for_auth(
+                                pattern,
+                                outer_conditional || in_match,
+                                depth,
+                                stack,
+                                segments,
+                            );
+                        }
+                    }
+                    // Unbalanced quoting / no pattern: sshd
+                    // would reject or read something we cannot
+                    // name — undeterminable, never skipped.
+                    _ => unreadable(segments),
                 }
                 chunk_in_match = in_match;
             }
             Some(("match", value)) => {
-                in_match = !value.trim().eq_ignore_ascii_case("all");
+                // Mirror the parser's Match handling for the
+                // include-point context; an invalid Match line
+                // stays in the chunk and the parser marks the
+                // verdict unknown.
+                in_match = !value.trim().trim_matches('"').eq_ignore_ascii_case("all");
                 chunk.push_str(line);
                 chunk.push('\n');
             }
@@ -2640,6 +2768,7 @@ fn walk_sshd_config_file(
         segments.push(SshdConfigSegment::Text {
             content: chunk,
             initial_in_match: chunk_in_match,
+            outer_conditional,
         });
     } else if segments.len() == start_len {
         // Readable but empty/comment-only file: still a
@@ -2648,49 +2777,97 @@ fn walk_sshd_config_file(
         segments.push(SshdConfigSegment::Text {
             content: String::new(),
             initial_in_match,
+            outer_conditional,
         });
     }
     stack.pop();
 }
 
+/// Whether a glob pattern is malformed in a way glob(7)
+/// would treat differently than this walker (unclosed or
+/// empty character class, trailing escape): the chain is
+/// then undeterminable rather than partially read.
+fn sshd_glob_malformed(pattern: &str) -> bool {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                if i + 1 >= chars.len() {
+                    return true;
+                }
+                i += 2;
+            }
+            '[' => {
+                // glob(7) class: [!...] / [^...], a ']' right
+                // after the opener (or negation) is literal.
+                let mut j = i + 1;
+                if j < chars.len() && (chars[j] == '!' || chars[j] == '^') {
+                    j += 1;
+                }
+                if j < chars.len() && chars[j] == ']' {
+                    j += 1;
+                }
+                let start = j;
+                while j < chars.len() && chars[j] != ']' {
+                    j += 1;
+                }
+                if j >= chars.len() || j == start {
+                    return true;
+                }
+                i = j + 1;
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+fn sshd_glob_has_meta(name: &str) -> bool {
+    name.contains(['*', '?', '[', '\\'])
+}
+
 fn expand_sshd_include_for_auth(
     pattern: &str,
-    in_match: bool,
+    conditional: bool,
     depth: usize,
     stack: &mut Vec<PathBuf>,
     segments: &mut Vec<SshdConfigSegment>,
 ) {
+    let unreadable = |segments: &mut Vec<SshdConfigSegment>| {
+        segments.push(SshdConfigSegment::Unreadable {
+            path: pattern.to_string(),
+        });
+    };
+    if sshd_glob_malformed(pattern) {
+        unreadable(segments);
+        return;
+    }
     let path = if Path::new(pattern).is_absolute() {
         PathBuf::from(pattern)
     } else {
         Path::new("/etc/ssh").join(pattern)
     };
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        segments.push(SshdConfigSegment::Unreadable {
-            path: pattern.to_string(),
-        });
+        unreadable(segments);
         return;
     };
-    if !name.contains(['*', '?']) {
+    if !sshd_glob_has_meta(name) {
         // Literal target: sshd reads it if present; missing or
         // unreadable is undeterminable here (the file might
         // carry the auth directives), never silently skipped.
-        walk_sshd_config_file(&path, in_match, depth + 1, stack, segments);
+        walk_sshd_config_file(&path, false, conditional, depth + 1, stack, segments);
         return;
     }
     let Some(dir) = path.parent() else {
-        segments.push(SshdConfigSegment::Unreadable {
-            path: pattern.to_string(),
-        });
+        unreadable(segments);
         return;
     };
-    if dir.to_string_lossy().contains(['*', '?']) {
+    if sshd_glob_has_meta(&dir.to_string_lossy()) {
         // Glob in a directory component: sshd's glob(3) would
         // expand it; this walker cannot, so the chain is
         // undeterminable rather than partially read.
-        segments.push(SshdConfigSegment::Unreadable {
-            path: pattern.to_string(),
-        });
+        unreadable(segments);
         return;
     }
     match std::fs::read_dir(dir) {
@@ -2706,132 +2883,228 @@ fn expand_sshd_include_for_auth(
                 .collect();
             hits.sort();
             for hit in hits {
-                walk_sshd_config_file(&hit, in_match, depth + 1, stack, segments);
+                walk_sshd_config_file(&hit, false, conditional, depth + 1, stack, segments);
             }
         }
         // A nonexistent include directory matches nothing,
         // exactly like sshd's glob; other errors (permission)
         // leave the chain undeterminable.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => segments.push(SshdConfigSegment::Unreadable {
-            path: pattern.to_string(),
-        }),
+        Err(_) => unreadable(segments),
     }
 }
 
-/// sshd_config files reachable from the system config: the
-/// main file, `sshd_config.d/*.conf`, and `Include` targets
-/// (relative patterns resolve under `/etc/ssh`, `*`/`?` globs
-/// in the file-name component expand sorted, as sshd does).
-/// Each entry carries whether the file is included from
-/// inside a `Match` block. Bounded (depth, file count, file
-/// size) and deduplicated per (path, match context); unread-
-/// able files are skipped — the scan then simply sees less,
-/// it never fabricates a key-only verdict.
-fn collect_sshd_config_files() -> Vec<(String, bool)> {
+/// sshd_config files reachable from the system config for the
+/// Match/port union scan, plus whether the scan faithfully
+/// covered the chain. `complete` is false when anything sshd
+/// would read could not be scanned (unreadable/oversize file,
+/// depth/file-count overflow, directory-component glob,
+/// malformed glob, unreadable include directory): a key-only
+/// verdict must not stand on an incomplete scan.
+struct SshdConfigScan {
+    /// `(content, initial_in_match, outer_conditional)`.
+    files: Vec<(String, bool, bool)>,
+    complete: bool,
+}
+
+fn collect_sshd_config_files() -> SshdConfigScan {
+    collect_sshd_config_files_from(Path::new("/etc/ssh/sshd_config"), true)
+}
+
+fn collect_sshd_config_files_from(main: &Path, seed_dropin_dir: bool) -> SshdConfigScan {
     const MAX_FILES: usize = 64;
     const MAX_DEPTH: usize = 4;
     const MAX_FILE_BYTES: u64 = 1024 * 1024;
-    let mut out: Vec<(String, bool)> = Vec::new();
+    let mut out: Vec<(String, bool, bool)> = Vec::new();
+    let mut complete = true;
     let mut visited: BTreeSet<(PathBuf, bool)> = BTreeSet::new();
-    let mut queue: Vec<(PathBuf, bool, usize)> =
-        vec![(PathBuf::from("/etc/ssh/sshd_config"), false, 0)];
-    if let Ok(rd) = std::fs::read_dir("/etc/ssh/sshd_config.d") {
-        let mut files: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("conf"))
-            .collect();
-        files.sort();
-        queue.extend(files.into_iter().map(|f| (f, false, 0)));
-    }
-    while let Some((path, in_match, depth)) = queue.pop() {
-        if out.len() >= MAX_FILES {
-            break;
+    // Queue entries carry conditionality of the include point;
+    // a file's own initial match context is always global
+    // (its Match blocks are inside the file).
+    let mut queue: Vec<(PathBuf, bool, usize)> = vec![(main.to_path_buf(), false, 0)];
+    if seed_dropin_dir {
+        match std::fs::read_dir("/etc/ssh/sshd_config.d") {
+            Ok(rd) => {
+                let mut files: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| wildcard_match("*.conf", n))
+                    })
+                    .collect();
+                files.sort();
+                queue.extend(files.into_iter().map(|f| (f, false, 0)));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => complete = false,
         }
+    }
+    while let Some((path, conditional, depth)) = queue.pop() {
         let key = (
             std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone()),
-            in_match,
+            conditional,
         );
         if !visited.insert(key) {
             continue;
         }
-        if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > MAX_FILE_BYTES {
+        if out.len() >= MAX_FILES {
+            complete = false;
+            break;
+        }
+        if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
+            complete = false;
             continue;
         }
         let Ok(content) = std::fs::read_to_string(&path) else {
+            complete = false;
             continue;
         };
-        if depth < MAX_DEPTH {
-            for (pattern, include_in_match) in
-                scan_sshd_config_match_password(&content, in_match).includes
-            {
-                for target in expand_sshd_include_pattern(&pattern) {
-                    queue.push((target, include_in_match, depth + 1));
+        let scan = scan_sshd_config_match_password(&content, false, conditional);
+        if scan.incomplete {
+            complete = false;
+        }
+        if scan.includes.is_empty() {
+            // nothing to follow
+        } else if depth >= MAX_DEPTH {
+            complete = false;
+        } else {
+            for (pattern, include_conditional) in &scan.includes {
+                match expand_sshd_include_pattern(pattern) {
+                    Some(targets) => {
+                        for target in targets {
+                            queue.push((target, *include_conditional, depth + 1));
+                        }
+                    }
+                    None => complete = false,
                 }
             }
         }
-        out.push((content, in_match));
+        out.push((content, false, conditional));
     }
-    out
+    SshdConfigScan {
+        files: out,
+        complete,
+    }
 }
 
-fn expand_sshd_include_pattern(pattern: &str) -> Vec<PathBuf> {
+/// Expand one Include pattern for the union scan. `None` =
+/// cannot faithfully expand (malformed glob, glob in a
+/// directory component, unreadable include directory): the
+/// scan is incomplete, never silently partial. A glob whose
+/// directory does not exist matches nothing, like sshd.
+fn expand_sshd_include_pattern(pattern: &str) -> Option<Vec<PathBuf>> {
+    if sshd_glob_malformed(pattern) {
+        return None;
+    }
     let path = if Path::new(pattern).is_absolute() {
         PathBuf::from(pattern)
     } else {
         Path::new("/etc/ssh").join(pattern)
     };
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return Vec::new();
-    };
-    if !name.contains(['*', '?']) {
-        return vec![path];
+    let name = path.file_name().and_then(|n| n.to_str())?;
+    if !sshd_glob_has_meta(name) {
+        return Some(vec![path]);
     }
-    let Some(dir) = path.parent() else {
-        return Vec::new();
-    };
-    // A glob in a directory component is not expanded (the
-    // standard `sshd_config.d/*.conf` shape is covered).
-    if dir.to_string_lossy().contains(['*', '?']) {
-        return Vec::new();
+    let dir = path.parent()?;
+    if sshd_glob_has_meta(&dir.to_string_lossy()) {
+        return None;
     }
-    let mut hits: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map(|rd| {
-            rd.flatten()
+    match std::fs::read_dir(dir) {
+        Ok(rd) => {
+            let mut hits: Vec<PathBuf> = rd
+                .flatten()
                 .map(|e| e.path())
                 .filter(|p| {
                     p.file_name()
                         .and_then(|n| n.to_str())
                         .is_some_and(|n| wildcard_match(name, n))
                 })
-                .collect()
-        })
-        .unwrap_or_default();
-    hits.sort();
-    hits
+                .collect();
+            hits.sort();
+            Some(hits)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
+        Err(_) => None,
+    }
 }
 
-/// `*`/`?` wildcard match (sshd Include glob subset).
+/// glob(7) filename match as sshd's Include expansion uses:
+/// `*`/`?`/`[...]` (ranges, `[!...]`/`[^...]` negation,
+/// literal `]` first), `\` escapes the next character, and a
+/// leading `.` in the filename is matched only by an explicit
+/// `.` in the pattern (so `*.conf` never reads `.hidden.conf`
+/// or `.conf`, exactly like sshd).
 fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
-    let mut dp = vec![vec![false; t.len() + 1]; p.len() + 1];
-    dp[0][0] = true;
-    for i in 1..=p.len() {
-        if p[i - 1] == '*' {
-            dp[i][0] = dp[i - 1][0];
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    if t.first() == Some(&'.') && p.first() != Some(&'.') {
+        return false;
+    }
+    fn class_match(p: &[char], start: usize, c: char) -> Option<(bool, usize)> {
+        // p[start] == '['; returns (matched, index past ']').
+        let mut i = start + 1;
+        let negate = i < p.len() && (p[i] == '!' || p[i] == '^');
+        if negate {
+            i += 1;
+        }
+        let mut matched = false;
+        let mut first = true;
+        while i < p.len() {
+            if p[i] == ']' && !first {
+                return Some((matched != negate, i + 1));
+            }
+            first = false;
+            if p[i] == '\\' && i + 1 < p.len() {
+                if p[i + 1] == c {
+                    matched = true;
+                }
+                i += 2;
+            } else if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
+                if p[i] <= c && c <= p[i + 2] {
+                    matched = true;
+                }
+                i += 3;
+            } else {
+                if p[i] == c {
+                    matched = true;
+                }
+                i += 1;
+            }
+        }
+        None
+    }
+    fn rec(p: &[char], t: &[char]) -> bool {
+        if p.is_empty() {
+            return t.is_empty();
+        }
+        match p[0] {
+            '*' => {
+                // Collapse consecutive stars; try every split.
+                let rest = &p[p.iter().take_while(|c| **c == '*').count()..];
+                (0..=t.len()).any(|n| rec(rest, &t[n..]))
+            }
+            '?' => !t.is_empty() && rec(&p[1..], &t[1..]),
+            '\\' if p.len() > 1 => {
+                !t.is_empty() && t[0] == p[1] && rec(&p[2..], &t[1..])
+            }
+            '[' => {
+                if t.is_empty() {
+                    return false;
+                }
+                match class_match(p, 0, t[0]) {
+                    Some((true, next)) => rec(&p[next..], &t[1..]),
+                    Some((false, _)) => false,
+                    // Malformed class: literal '[' (callers
+                    // reject malformed patterns before here).
+                    None => t[0] == '[' && rec(&p[1..], &t[1..]),
+                }
+            }
+            c => !t.is_empty() && t[0] == c && rec(&p[1..], &t[1..]),
         }
     }
-    for i in 1..=p.len() {
-        for j in 1..=t.len() {
-            dp[i][j] = match p[i - 1] {
-                '*' => dp[i - 1][j] || dp[i][j - 1],
-                '?' => dp[i - 1][j - 1],
-                c => dp[i - 1][j - 1] && c == t[j - 1],
-            };
-        }
-    }
-    dp[p.len()][t.len()]
+    rec(&p, &t)
 }
 
 fn scan_network_interfaces() -> (Vec<String>, Vec<String>) {
@@ -3068,7 +3341,7 @@ mod tests {
         .unwrap();
         let mut segments = Vec::new();
         let mut stack = Vec::new();
-        walk_sshd_config_file(&main, false, 0, &mut stack, &mut segments);
+        walk_sshd_config_file(&main, false, false, 0, &mut stack, &mut segments);
         let outcome = resolve_sshd_config_auth(&segments);
         assert!(
             flyx_common::firewall::ssh_auth_key_only(outcome.auth.as_ref()),
@@ -3086,7 +3359,7 @@ mod tests {
         )
         .unwrap();
         let mut segments = Vec::new();
-        walk_sshd_config_file(&main, false, 0, &mut stack, &mut segments);
+        walk_sshd_config_file(&main, false, false, 0, &mut stack, &mut segments);
         let auth = resolve_sshd_config_auth(&segments).auth.unwrap();
         assert_eq!(auth.password_authentication, Some(true));
         assert_eq!(auth.kbd_interactive_authentication, Some(false));
@@ -3101,7 +3374,7 @@ mod tests {
         )
         .unwrap();
         let mut segments = Vec::new();
-        walk_sshd_config_file(&main, false, 0, &mut stack, &mut segments);
+        walk_sshd_config_file(&main, false, false, 0, &mut stack, &mut segments);
         assert!(resolve_sshd_config_auth(&segments).auth.is_none(), "{segments:?}");
 
         // Glob matching nothing is normal (empty drop-in dir).
@@ -3116,7 +3389,7 @@ mod tests {
         )
         .unwrap();
         let mut segments = Vec::new();
-        walk_sshd_config_file(&main, false, 0, &mut stack, &mut segments);
+        walk_sshd_config_file(&main, false, false, 0, &mut stack, &mut segments);
         assert!(
             flyx_common::firewall::ssh_auth_key_only(
                 resolve_sshd_config_auth(&segments).auth.as_ref()
@@ -3129,7 +3402,7 @@ mod tests {
         std::fs::write(&a, format!("Include {}\n", a.display())).unwrap();
         std::fs::write(&main, format!("Include {}\n", a.display())).unwrap();
         let mut segments = Vec::new();
-        walk_sshd_config_file(&main, false, 0, &mut stack, &mut segments);
+        walk_sshd_config_file(&main, false, false, 0, &mut stack, &mut segments);
         assert!(resolve_sshd_config_auth(&segments).auth.is_none(), "{segments:?}");
 
         // Include inside a Match block: included password
@@ -3148,7 +3421,7 @@ mod tests {
         )
         .unwrap();
         let mut segments = Vec::new();
-        walk_sshd_config_file(&main, false, 0, &mut stack, &mut segments);
+        walk_sshd_config_file(&main, false, false, 0, &mut stack, &mut segments);
         let outcome = resolve_sshd_config_auth(&segments);
         assert!(outcome.match_password_enabled, "{segments:?}");
         assert_eq!(outcome.auth.unwrap().password_authentication, Some(true));
@@ -3156,7 +3429,7 @@ mod tests {
         // Empty main config: determined defaults (password on).
         std::fs::write(&main, "").unwrap();
         let mut segments = Vec::new();
-        walk_sshd_config_file(&main, false, 0, &mut stack, &mut segments);
+        walk_sshd_config_file(&main, false, false, 0, &mut stack, &mut segments);
         let auth = resolve_sshd_config_auth(&segments).auth.unwrap();
         assert_eq!(auth.password_authentication, Some(true));
 
@@ -3185,12 +3458,226 @@ mod tests {
     #[test]
     fn sshd_include_wildcard_match() {
         assert!(wildcard_match("*.conf", "50-cloud-init.conf"));
-        assert!(wildcard_match("*.conf", ".conf"));
+        // glob(7): a leading dot is matched only by an
+        // explicit dot — sshd never reads dotfiles via *.conf.
+        assert!(!wildcard_match("*.conf", ".conf"));
+        assert!(!wildcard_match("*.conf", ".hidden.conf"));
+        assert!(wildcard_match(".*.conf", ".hidden.conf"));
         assert!(!wildcard_match("*.conf", "50-cloud-init.conf.bak"));
         assert!(wildcard_match("?.conf", "a.conf"));
         assert!(!wildcard_match("?.conf", "ab.conf"));
         assert!(wildcard_match("sshd_*", "sshd_"));
         assert!(!wildcard_match("sshd_*", "ssh_"));
+        // Character classes: ranges, negation, literal ].
+        assert!(wildcard_match("[0-9]*.conf", "50-cloud-init.conf"));
+        assert!(!wildcard_match("[0-9]*.conf", "cloud-init.conf"));
+        assert!(wildcard_match("[!0-9]*.conf", "cloud-init.conf"));
+        assert!(wildcard_match("[^0-9]*.conf", "cloud-init.conf"));
+        assert!(!wildcard_match("[!0-9]*.conf", "50.conf"));
+        assert!(wildcard_match("[]a].conf", "].conf"));
+        assert!(wildcard_match("[a-c]x.conf", "bx.conf"));
+        assert!(!wildcard_match("[a-c]x.conf", "dx.conf"));
+        // Backslash escapes the next character.
+        assert!(wildcard_match(r"a\*.conf", "a*.conf"));
+        assert!(!wildcard_match(r"a\*.conf", "ab.conf"));
+        assert!(sshd_glob_malformed("[0-9.conf"));
+        assert!(sshd_glob_malformed("[]"));
+        assert!(!sshd_glob_malformed("[0-9]*.conf"));
+        assert!(!sshd_glob_malformed("*.conf"));
+    }
+
+    #[test]
+    fn sshd_include_quoted_charclass_dotfile_and_conditional() {
+        let dir = std::env::temp_dir().join(format!(
+            "flyx-sshd-include-forms-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let drop = dir.join("sshd_config.d");
+        std::fs::create_dir_all(&drop).unwrap();
+        std::fs::write(
+            drop.join("10-key-only.conf"),
+            "PasswordAuthentication no\nKbdInteractiveAuthentication no\n",
+        )
+        .unwrap();
+        // Dotfile must not be read via *.conf (it would
+        // re-enable password if sshd read it — it does not).
+        std::fs::write(drop.join(".hidden.conf"), "PasswordAuthentication yes\n").unwrap();
+        let main = dir.join("sshd_config");
+        let walk = |main: &Path| {
+            let mut segments = Vec::new();
+            let mut stack = Vec::new();
+            walk_sshd_config_file(main, false, false, 0, &mut stack, &mut segments);
+            resolve_sshd_config_auth(&segments)
+        };
+        // Quoted glob include.
+        std::fs::write(
+            &main,
+            format!(
+                "Include \"{}/*.conf\"\nPasswordAuthentication yes\n",
+                drop.display()
+            ),
+        )
+        .unwrap();
+        let out = walk(&main);
+        assert!(
+            flyx_common::firewall::ssh_auth_key_only(out.auth.as_ref()),
+            "{out:?}"
+        );
+        // Character-class glob include.
+        std::fs::write(
+            &main,
+            format!(
+                "Include {}/[0-9]*.conf\nPasswordAuthentication yes\n",
+                drop.display()
+            ),
+        )
+        .unwrap();
+        let out = walk(&main);
+        assert!(
+            flyx_common::firewall::ssh_auth_key_only(out.auth.as_ref()),
+            "{out:?}"
+        );
+        // Conditional Include whose file starts with Match all:
+        // still conditional, password yes forces enabled.
+        std::fs::write(
+            drop.join("match-all.conf"),
+            "Match all\nPasswordAuthentication yes\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &main,
+            format!(
+                "PasswordAuthentication no\nKbdInteractiveAuthentication no\nMatch User admin\nInclude {}\n",
+                drop.join("match-all.conf").display()
+            ),
+        )
+        .unwrap();
+        let out = walk(&main);
+        assert!(out.match_password_enabled, "{out:?}");
+        assert_eq!(out.auth.unwrap().password_authentication, Some(true));
+        // Conditional Include with Match all + no: the no is
+        // not a global first value, defaults keep password on.
+        std::fs::write(
+            drop.join("match-all.conf"),
+            "Match all\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &main,
+            format!(
+                "Match User admin\nInclude {}\n",
+                drop.join("match-all.conf").display()
+            ),
+        )
+        .unwrap();
+        let out = walk(&main);
+        assert_eq!(
+            out.auth.as_ref().unwrap().password_authentication,
+            Some(true),
+            "{out:?}"
+        );
+        // Malformed glob / unbalanced quote: undeterminable.
+        for include in [
+            format!("Include {}/[0-9.conf\n", drop.display()),
+            format!("Include \"{}/10-key-only.conf\n", drop.display()),
+        ] {
+            std::fs::write(
+                &main,
+                format!(
+                    "{include}PasswordAuthentication no\nKbdInteractiveAuthentication no\n"
+                ),
+            )
+            .unwrap();
+            assert!(walk(&main).auth.is_none(), "{include}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sshd_match_scan_completeness() {
+        let dir = std::env::temp_dir().join(format!(
+            "flyx-sshd-scan-complete-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let main = dir.join("sshd_config");
+        // Plain readable chain: complete.
+        std::fs::write(&main, "PasswordAuthentication no\n").unwrap();
+        assert!(collect_sshd_config_files_from(&main, false).complete);
+        // Missing main config: incomplete (key-only must not
+        // stand on an unscanned chain).
+        assert!(!collect_sshd_config_files_from(&dir.join("nope"), false).complete);
+        // Directory-component glob: cannot faithfully expand.
+        std::fs::write(
+            &main,
+            format!("Include {}/sub/*.conf\n", dir.display()),
+        )
+        .unwrap();
+        // (sub does not exist yet; the glob is in the filename
+        // component here, so this is a faithful no-match.)
+        assert!(collect_sshd_config_files_from(&main, false).complete);
+        std::fs::write(&main, format!("Include {}/*/x.conf\n", dir.display())).unwrap();
+        assert!(!collect_sshd_config_files_from(&main, false).complete);
+        // Oversize included file: incomplete.
+        std::fs::write(dir.join("big.conf"), "x".repeat(1024 * 1024 + 1)).unwrap();
+        std::fs::write(
+            &main,
+            format!("Include {}\n", dir.join("big.conf").display()),
+        )
+        .unwrap();
+        assert!(!collect_sshd_config_files_from(&main, false).complete);
+        // Quoted + character-class includes scan faithfully.
+        std::fs::write(
+            dir.join("10-match.conf"),
+            "Match User admin\nPasswordAuthentication yes\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &main,
+            format!("Include \"{}/[0-9]*.conf\"\n", dir.display()),
+        )
+        .unwrap();
+        let scan = collect_sshd_config_files_from(&main, false);
+        assert!(scan.complete, "{:?}", scan.files.len());
+        assert!(scan.files.iter().any(|(content, in_match, outer)| {
+            scan_sshd_config_match_password(content, *in_match, *outer)
+                .match_password_enabled
+        }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_notice_channel_preserved() {
+        // Tightening notices survive error_and_notice_text;
+        // risk warnings do not ride last_error.
+        let text = error_and_notice_text(
+            "入站默认策略为 accept（默认放行）：未被规则命中的入站流量全部放行；建议改回 drop；转发默认策略已由 accept 收紧为 drop：此前已建立的转发存量连接不受新策略影响、可能持续到超时；规则「x」引用的来源节点 3 无可用 IP，该来源未生效",
+        );
+        assert!(!text.contains("入站默认策略为 accept"), "{text}");
+        assert!(text.contains("转发存量连接"), "{text}");
+        assert!(text.contains("无可用 IP"), "{text}");
+        // Prior notices survive a later merge with nothing new
+        // (confirm/heal after auto-rollback).
+        let merged = merge_last_error_notices(
+            "防火墙变更超时未确认，已自动回滚至上一次确认状态",
+            "",
+        );
+        assert!(merged.contains("已自动回滚"), "{merged}");
+        let merged = merge_last_error_notices(
+            "已接管外部防火墙（ufw 已停用，flyx_fw 保持生效）；旧错误",
+            "已回滚至上一次确认状态",
+        );
+        assert!(merged.contains("已接管外部防火墙"), "{merged}");
+        assert!(merged.contains("已回滚"), "{merged}");
+        assert!(!merged.contains("旧错误"), "{merged}");
     }
 
     #[test]

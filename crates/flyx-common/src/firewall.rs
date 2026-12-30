@@ -343,6 +343,26 @@ impl SshAuthProbeError {
 /// Control characters are dropped; sshd diagnostics carry paths
 /// and line numbers, never credentials, but the cap keeps a
 /// pathological config from flooding the panel.
+/// Strip control / bidi / zero-width format characters from a
+/// stderr excerpt before display: sshd diagnostics are
+/// operator-facing text, and a hostile config path must not
+/// smuggle terminal escapes or bidi overrides into the panel.
+pub fn sanitize_stderr_excerpt(text: &str) -> String {
+    text.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{2064}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
+                )
+        })
+        .collect()
+}
+
 fn sshd_stderr_excerpt(stderr: &str) -> String {
     let mut out = String::new();
     for line in stderr.lines() {
@@ -358,7 +378,7 @@ fn sshd_stderr_excerpt(stderr: &str) -> String {
             break;
         }
     }
-    let cleaned: String = out.chars().filter(|c| !c.is_control()).collect();
+    let cleaned = sanitize_stderr_excerpt(&out);
     let mut excerpt: String = cleaned.chars().take(220).collect();
     if cleaned.chars().count() > 220 {
         excerpt.push('…');
@@ -394,7 +414,9 @@ pub fn classify_sshd_t_failure(stderr: &str) -> SshAuthProbeError {
                 let idx = l.to_ascii_lowercase().find("directory")?;
                 let rest = l[idx + "directory".len()..].trim_start_matches([':', ' ']);
                 let path = rest.split_whitespace().next()?;
-                path.starts_with('/').then(|| path.to_string())
+                path.starts_with('/')
+                    .then(|| sanitize_stderr_excerpt(path))
+                    .filter(|p| p.len() > 1)
             })
             .unwrap_or_else(|| "/run/sshd".to_string());
         return SshAuthProbeError::new(
@@ -491,7 +513,19 @@ pub fn classify_sshd_t_failure(stderr: &str) -> SshAuthProbeError {
 pub enum SshdConfigSegment {
     Text {
         content: String,
+        /// The chunk starts inside a `Match` block of its own
+        /// file (a later `Match all` in the same file returns
+        /// to that file's global context).
         initial_in_match: bool,
+        /// The file was included from inside a `Match` block
+        /// of an outer file: every directive in it is
+        /// conditional on that outer match, and a `Match all`
+        /// inside this file must NOT restore global判定 —
+        /// it only ends this file's own inner match. A
+        /// conditional `no` never counts as the global first
+        /// value; a conditional password `yes` forces
+        /// password-enabled.
+        outer_conditional: bool,
     },
     /// Main config or an `Include` target exists in the chain
     /// but could not be read (missing literal target, unreadable
@@ -508,20 +542,49 @@ pub struct SshdConfigAuthOutcome {
     /// Determined effective auth, or `None` when it cannot be
     /// determined conservatively (unreadable file in the chain,
     /// non-yes/no value, `AuthenticationMethods` naming a
-    /// password path, ...). Never a guess: `None` keeps the
-    /// state unknown for manual confirmation.
+    /// password path, unknown/illegal directive, ...). Never a
+    /// guess: `None` keeps the state unknown for manual
+    /// confirmation.
     pub auth: Option<SshAuthProbe>,
-    /// A `Match` block enables password/keyboard-interactive
-    /// login somewhere readable. Reported even when `auth` is
-    /// `None`, because that alone proves a password path exists
-    /// (manual confirmation must not cover it).
+    /// A `Match` block (or a conditionally included file)
+    /// enables password/keyboard-interactive login somewhere
+    /// readable. Reported even when `auth` is `None`, because
+    /// that alone proves a password path exists (manual
+    /// confirmation must not cover it).
     pub match_password_enabled: bool,
+}
+
+/// Whether a classified `sshd -T` failure still allows the
+/// config-file fallback判定. Only failures that say nothing
+/// about the config's validity — missing privilege-separation
+/// dir/user, host-key loading, probe-key generation, plain
+/// permission failure — may fall back. A config sshd itself
+/// rejected (`config_syntax`), an unreadable config, a missing
+/// sshd binary, a spawn failure, or an unclassified failure
+/// must stay unknown: the running sshd may be serving an older
+/// config than the file on disk, so judging key-only from that
+/// file could suppress the SSH any-source warning wrongly.
+pub fn sshd_t_failure_allows_config_fallback(code: &str) -> bool {
+    matches!(
+        code,
+        "privsep_dir_missing"
+            | "privsep_user_missing"
+            | "host_key"
+            | "probe_key_failed"
+            | "probe_key_invalid"
+            | "permission"
+            // sshd -T ran and accepted the config but printed
+            // no auth fields (ancient sshd): the config chain
+            // is sshd-valid, so resolving from it is sound.
+            | "auth_fields_missing"
+    )
 }
 
 /// Split one sshd_config line into `(keyword, value)` with sshd
 /// spellings: `Key value`, `Key=value`, `Key = value`.
 /// Returns `None` for blank/comment lines. The value is the
-/// raw remainder; callers tokenize it.
+/// raw remainder; callers tokenize it with
+/// [`split_sshd_arguments`].
 pub fn split_sshd_directive(line: &str) -> Option<(String, String)> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
@@ -539,6 +602,154 @@ pub fn split_sshd_directive(line: &str) -> Option<(String, String)> {
     Some((key.to_ascii_lowercase(), value.to_string()))
 }
 
+/// Tokenize an sshd_config argument string the way sshd does:
+/// arguments may be enclosed in double quotes to contain
+/// spaces (`Include "/etc/ssh/my dir/*.conf"`,
+/// `AuthenticationMethods "publickey,password"`), and the
+/// quotes are stripped. `None` on an unbalanced quote — the
+/// caller must treat the directive as undeterminable rather
+/// than guessing at the intended argument.
+pub fn split_sshd_arguments(value: &str) -> Option<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut in_quotes = false;
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            match c {
+                '"' => in_quotes = false,
+                '\\' if matches!(chars.peek(), Some('"') | Some('\\')) => {
+                    cur.push(chars.next().unwrap());
+                }
+                _ => cur.push(c),
+            }
+        } else if c == '"' {
+            in_quotes = true;
+            in_token = true;
+        } else if c.is_whitespace() {
+            if in_token {
+                out.push(std::mem::take(&mut cur));
+                in_token = false;
+            }
+        } else {
+            cur.push(c);
+            in_token = true;
+        }
+    }
+    if in_quotes {
+        return None;
+    }
+    if in_token {
+        out.push(cur);
+    }
+    Some(out)
+}
+
+/// sshd_config keywords this parser recognizes (OpenSSH 8.x–10.x
+/// set, lowercased). An unrecognized keyword makes the fallback
+/// verdict unknown: sshd would reject the config
+/// (`Bad configuration option`), so the file on disk may not be
+/// what the running sshd serves. A keyword newer than this list
+/// also lands unknown — conservative, never a guessed key-only.
+const SSHD_KNOWN_DIRECTIVES: &[&str] = &[
+    "acceptenv", "addressfamily", "allowagentforwarding", "allowgroups",
+    "allowstreamlocalforwarding", "allowtcpforwarding", "allowusers",
+    "authenticationmethods", "authorizedkeyscommand",
+    "authorizedkeyscommanduser", "authorizedkeysfile",
+    "authorizedprincipalscommand", "authorizedprincipalscommanduser",
+    "authorizedprincipalsfile", "banner", "casignaturealgorithms",
+    "challengeresponseauthentication", "channeltimeout", "chrootdirectory",
+    "ciphers", "clientalivecountmax", "clientaliveinterval",
+    "compression", "denygroups", "denyusers", "disableforwarding",
+    "exposeauthinfo", "fingerprinthash", "forcecommand", "gatewayports",
+    "gssapiauthentication", "gssapicleanupcredentials",
+    "gssapikeyexchange", "gssapistrictacceptorcheck", "hostbasedacceptedalgorithms",
+    "hostbasedauthentication", "hostbasedusesnamefrompacketonly",
+    "hostcertificate", "hostkey", "hostkeyagent", "hostkeyalgorithms",
+    "ignorerhosts", "ignoreuserknownhosts", "include", "ipqos",
+    "kbdinteractiveauthentication", "kerberosauthentication",
+    "kerberosgetafstoken", "kerberosorlocalpasswd", "kerberosticketcleanup",
+    "gssapistorecredentialsonrekey", "kerberosusekuserok",
+    "kexalgorithms", "listenaddress", "logingracetime", "loglevel",
+    "logverbose", "macs",
+    "match", "maxauthtries", "maxsessions", "maxstartups",
+    "passwordauthentication", "permitemptypasswords", "permitlisten",
+    "permitopen", "permitrootlogin", "permittty", "permittunnel",
+    "permituserenvironment", "permituserrc", "persourcemaxstartups",
+    "persourcenetblocksize", "persourcepenalties", "persourcepenaltyexemptlist",
+    "pidfile", "port", "printlastlog", "printmotd", "protocol",
+    "pubkeyacceptedalgorithms", "pubkeyauthentication", "pubkeyauthoptions",
+    "rdomain", "refuseconnection", "rekeylimit", "requiredrsasize",
+    "revokedkeys", "securitykeyprovider", "setenv", "streamlocalbindmask",
+    "streamlocalbindunlink", "strictmodes", "subsystem", "syslogfacility",
+    "tcpkeepalive", "trustedusercakeys", "unusedconnectiontimeout",
+    "usedns", "usepam", "versionaddendum", "x11displayoffset",
+    "x11forwarding", "x11uselocalhost",
+];
+
+/// Keywords sshd allows inside a `Match` block (including a
+/// file included from inside one). Anything else there is a
+/// config sshd rejects, so the fallback verdict is unknown.
+const SSHD_MATCH_DIRECTIVES: &[&str] = &[
+    "acceptenv", "allowagentforwarding", "allowgroups",
+    "allowstreamlocalforwarding", "allowtcpforwarding", "allowusers",
+    "authenticationmethods", "authorizedkeyscommand",
+    "authorizedkeyscommanduser", "authorizedkeysfile",
+    "authorizedprincipalscommand", "authorizedprincipalscommanduser",
+    "authorizedprincipalsfile", "banner", "casignaturealgorithms",
+    "challengeresponseauthentication", "channeltimeout", "chrootdirectory",
+    "clientalivecountmax", "clientaliveinterval", "denygroups",
+    "denyusers", "disableforwarding", "exposeauthinfo", "forcecommand",
+    "gatewayports", "gssapiauthentication", "hostbasedacceptedalgorithms",
+    "hostbasedauthentication", "hostbasedusesnamefrompacketonly",
+    "ignorerhosts", "include", "ipqos", "kbdinteractiveauthentication",
+    "kerberosauthentication", "loglevel", "maxauthtries", "maxsessions",
+    "passwordauthentication", "permitemptypasswords", "permitlisten",
+    "permitopen", "permitrootlogin", "permittty", "permittunnel",
+    "permituserenvironment", "permituserrc", "pubkeyacceptedalgorithms",
+    "pubkeyauthentication", "pubkeyauthoptions", "rdomain", "rekeylimit",
+    "revokedkeys", "setenv", "streamlocalbindmask",
+    "streamlocalbindunlink", "trustedusercakeys",
+    "unusedconnectiontimeout", "x11displayoffset", "x11forwarding",
+    "x11uselocalhost",
+];
+
+/// Validate a `Match` criteria line. Returns `Some(true)` for
+/// `Match all`, `Some(false)` for a conditional match, `None`
+/// for a line sshd would reject (no criteria, unknown
+/// criterion, missing pattern) — the fallback then stays
+/// unknown instead of guessing the block's extent.
+fn parse_sshd_match_line(value: &str) -> Option<bool> {
+    let tokens = split_sshd_arguments(value)?;
+    if tokens.is_empty() {
+        return None;
+    }
+    if tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("all") {
+        return Some(true);
+    }
+    const FLAG_CRITERIA: &[&str] = &["all", "canonical", "final", "invalid-user"];
+    const PATTERN_CRITERIA: &[&str] = &[
+        "user", "group", "host", "localaddress", "localport", "address",
+        "rdomain", "exec", "tagged", "command", "sessiontype",
+    ];
+    let mut i = 0;
+    while i < tokens.len() {
+        let crit = tokens[i].to_ascii_lowercase();
+        if FLAG_CRITERIA.contains(&crit.as_str()) {
+            i += 1;
+        } else if PATTERN_CRITERIA.contains(&crit.as_str()) {
+            if i + 1 >= tokens.len() {
+                return None;
+            }
+            i += 2;
+        } else {
+            return None;
+        }
+    }
+    Some(false)
+}
+
 /// Resolve effective sshd authentication from config segments
 /// when `sshd -T` cannot run, following sshd semantics:
 ///
@@ -550,16 +761,21 @@ pub fn split_sshd_directive(line: &str) -> Option<(String, String)> {
 /// - Defaults are password=yes, kbd-interactive=yes,
 ///   pubkey=yes, so a readable config that never mentions
 ///   password login means password login is ON, not unknown.
-/// - A `Match` block enabling password/kbd forces
-///   password-enabled regardless of the global value (match
-///   criteria are not evaluated — conservative, same as the
-///   `sshd -T` companion scan).
+/// - A `Match` block (or a file included from inside one,
+///   whose inner `Match all` does not restore global context)
+///   enabling password/kbd forces password-enabled regardless
+///   of the global value (match criteria are not evaluated —
+///   conservative, same as the `sshd -T` companion scan);
+///   conditional `no` values never count as global first
+///   values.
 /// - Conservative unknown (`auth: None`): any unreadable
 ///   segment, any auth directive with a value other than
 ///   yes/no (or with extra arguments sshd would reject), an
-///   invalid `PermitRootLogin`, or `AuthenticationMethods`
-///   naming `password` / `keyboard-interactive` / `any`
-///   anywhere (global or Match) — its interaction with the
+///   invalid `PermitRootLogin`, an unknown directive, a
+///   directive sshd forbids inside `Match`, an invalid
+///   `Match` line, or `AuthenticationMethods` naming
+///   `password` / `keyboard-interactive` / `any` (or an
+///   unrecognized method) anywhere — its interaction with the
 ///   toggles is exactly what cannot be judged safely here.
 pub fn resolve_sshd_config_auth(segments: &[SshdConfigSegment]) -> SshdConfigAuthOutcome {
     let mut outcome = SshdConfigAuthOutcome::default();
@@ -569,7 +785,7 @@ pub fn resolve_sshd_config_auth(segments: &[SshdConfigSegment]) -> SshdConfigAut
     let mut permit_root: Option<String> = None;
     let mut unknown = segments.is_empty();
     for segment in segments {
-        let (content, initial_in_match) = match segment {
+        let (content, initial_in_match, outer_conditional) = match segment {
             SshdConfigSegment::Unreadable { .. } => {
                 unknown = true;
                 continue;
@@ -577,18 +793,46 @@ pub fn resolve_sshd_config_auth(segments: &[SshdConfigSegment]) -> SshdConfigAut
             SshdConfigSegment::Text {
                 content,
                 initial_in_match,
-            } => (content, *initial_in_match),
+                outer_conditional,
+            } => (content, *initial_in_match, *outer_conditional),
         };
         let mut in_match = initial_in_match;
         for line in content.lines() {
             let Some((key, value)) = split_sshd_directive(line) else {
                 continue;
             };
-            let tokens: Vec<&str> = value.split_whitespace().collect();
-            match key.as_str() {
-                "match" => {
-                    in_match = !value.trim().eq_ignore_ascii_case("all");
+            let conditional = outer_conditional || in_match;
+            if key == "match" {
+                match parse_sshd_match_line(&value) {
+                    Some(all) => in_match = !all,
+                    None => unknown = true,
                 }
+                continue;
+            }
+            // Unknown keyword, a keyword sshd forbids inside
+            // Match (incl. conditionally included files), or a
+            // missing argument: sshd rejects this config, so
+            // the file may not reflect the running sshd.
+            if !SSHD_KNOWN_DIRECTIVES
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(&key))
+                || (conditional
+                    && !SSHD_MATCH_DIRECTIVES
+                        .iter()
+                        .any(|k| k.eq_ignore_ascii_case(&key)))
+            {
+                unknown = true;
+                continue;
+            }
+            let Some(tokens) = split_sshd_arguments(&value) else {
+                unknown = true;
+                continue;
+            };
+            if tokens.is_empty() {
+                unknown = true;
+                continue;
+            }
+            match key.as_str() {
                 "include" => {
                     // The agent walker expands includes into
                     // segments; a raw Include reaching the parser
@@ -609,7 +853,7 @@ pub fn resolve_sshd_config_auth(segments: &[SshdConfigSegment]) -> SshdConfigAut
                         unknown = true;
                         continue;
                     };
-                    if in_match {
+                    if conditional {
                         if parsed && key != "pubkeyauthentication" {
                             outcome.match_password_enabled = true;
                         }
@@ -643,7 +887,7 @@ pub fn resolve_sshd_config_auth(segments: &[SshdConfigSegment]) -> SshdConfigAut
                         unknown = true;
                         continue;
                     };
-                    if !in_match && permit_root.is_none() {
+                    if !conditional && permit_root.is_none() {
                         permit_root = Some(parsed);
                     }
                 }
@@ -651,17 +895,26 @@ pub fn resolve_sshd_config_auth(segments: &[SshdConfigSegment]) -> SshdConfigAut
                     // Any password-path method (or `any`) makes
                     // the verdict unsafe to judge from toggles
                     // alone. A pubkey-only list does not create
-                    // a password path and is ignored.
-                    let names_password_path = value
-                        .split(|c: char| c == ',' || c.is_whitespace())
-                        .map(|t| t.trim().to_ascii_lowercase())
-                        .any(|t| {
-                            t == "any"
-                                || t.starts_with("password")
-                                || t.starts_with("keyboard-interactive")
-                        });
-                    if names_password_path || tokens.is_empty() {
-                        unknown = true;
+                    // a password path and is ignored. Quoted
+                    // values are unquoted by the tokenizer; an
+                    // unrecognized method is a config sshd
+                    // rejects, so it is unknown too.
+                    for token in &tokens {
+                        for method in token.split(',') {
+                            let method = method.trim().to_ascii_lowercase();
+                            let base = method
+                                .split(':')
+                                .next()
+                                .unwrap_or("")
+                                .to_string();
+                            match base.as_str() {
+                                "any" | "password" | "keyboard-interactive" => {
+                                    unknown = true;
+                                }
+                                "publickey" | "hostbased" | "gssapi-with-mic" => {}
+                                _ => unknown = true,
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -701,56 +954,67 @@ pub struct SshdConfigMatchScan {
     /// `Match` also trips this), and first-obtained-value
     /// ordering between `Match` blocks is not resolved.
     pub match_password_enabled: bool,
-    /// `Include` patterns in order, each with whether the
-    /// include point sits inside a `Match` block (directives
-    /// in such a file are conditional on that match).
+    /// `Include` patterns in order (quotes stripped), each
+    /// with whether the include point is conditional (inside
+    /// a `Match` block of this file or of an outer file).
     pub includes: Vec<(String, bool)>,
+    /// The scan could not faithfully follow this file (an
+    /// `Include` line whose quoting cannot be parsed, an
+    /// invalid `Match` line): a password enable may hide in
+    /// the unscanned part, so a key-only verdict must not
+    /// stand on this scan.
+    pub incomplete: bool,
 }
 
 /// Scan sshd_config text for `Match`-block password enables
-/// and `Include` directives. `initial_in_match` is the match
-/// context of the including file. Global (non-`Match`)
-/// directives are deliberately not judged here: `sshd -T`
-/// settles those (first-obtained-value / `Include` ordering),
-/// and when it cannot run the state stays unknown for manual
-/// confirmation instead of a naive any-`yes` guess.
+/// and `Include` directives. `initial_in_match` is this file's
+/// own starting match context; `outer_conditional` means the
+/// file was included from inside an outer `Match`, so all its
+/// directives stay conditional even after an inner
+/// `Match all`. Global (non-`Match`) directives are
+/// deliberately not judged here: `sshd -T` settles those
+/// (first-obtained-value / `Include` ordering), and when it
+/// cannot run the state stays unknown for manual confirmation
+/// instead of a naive any-`yes` guess.
 pub fn scan_sshd_config_match_password(
     content: &str,
     initial_in_match: bool,
+    outer_conditional: bool,
 ) -> SshdConfigMatchScan {
     let mut scan = SshdConfigMatchScan::default();
     let mut in_match = initial_in_match;
     for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        let Some((key, value)) = split_sshd_directive(line) else {
             continue;
-        }
-        // Directive and value are separated by whitespace or
-        // optional whitespace around `=`.
-        let (key, value) = match line.split_once('=') {
-            Some((k, v)) if !k.trim().contains(char::is_whitespace) => {
-                (k.trim(), v.trim())
-            }
-            _ => match line.split_once(char::is_whitespace) {
-                Some((k, v)) => (k.trim(), v.trim().trim_start_matches('=').trim()),
-                None => (line, ""),
-            },
         };
-        match key.to_ascii_lowercase().as_str() {
-            "match" => {
-                in_match = !value.eq_ignore_ascii_case("all");
-            }
-            "include" => {
-                for pattern in value.split_whitespace() {
-                    scan.includes.push((pattern.to_string(), in_match));
+        let conditional = outer_conditional || in_match;
+        match key.as_str() {
+            "match" => match parse_sshd_match_line(&value) {
+                Some(all) => in_match = !all,
+                None => scan.incomplete = true,
+            },
+            "include" => match split_sshd_arguments(&value) {
+                Some(patterns) if !patterns.is_empty() => {
+                    for pattern in patterns {
+                        scan.includes.push((pattern, conditional));
+                    }
                 }
-            }
+                _ => scan.incomplete = true,
+            },
             "passwordauthentication"
             | "kbdinteractiveauthentication"
             | "challengeresponseauthentication"
-                if in_match && value.eq_ignore_ascii_case("yes") =>
+                if conditional =>
             {
-                scan.match_password_enabled = true;
+                match split_sshd_arguments(&value).as_deref() {
+                    Some([v]) if v.eq_ignore_ascii_case("yes") => {
+                        scan.match_password_enabled = true;
+                    }
+                    Some([v]) if v.eq_ignore_ascii_case("no") => {}
+                    // A conditional auth directive we cannot
+                    // parse might be the password enable.
+                    _ => scan.incomplete = true,
+                }
             }
             _ => {}
         }
@@ -1835,13 +2099,21 @@ pub fn classify_firewall_segment(segment: &str) -> FirewallSegmentClass {
         return FirewallSegmentClass::Notice;
     }
     // Notices: something changed under the operator and was
-    // handled; visible in the modal, never a badge.
+    // handled; visible in the modal, never a badge. The
+    // conntrack-tightening family (policy flip / Docker mode /
+    // auto-allow off / trusted iface removed) warns that
+    // established flows survive until timeout — a notice, not
+    // a failure; an actual cleanup failure stays an error.
     if seg.contains("已采纳 agent")
         || seg.contains("确认后将自动按最新 IP 重新同步")
         || seg.contains("防火墙变更超时未确认，已自动回滚")
-        || seg.contains("存量连接不受新策略影响")
-        || seg.contains("存量转发连接不受新策略影响")
-        || seg.contains("已建立的存量连接")
+        || seg.contains("已回滚至上一次确认状态")
+        || seg.contains("已接管外部防火墙")
+        || seg.contains("已自动重新应用已确认")
+        || (seg.contains("存量连接")
+            && (seg.contains("不受新策略影响") || seg.contains("可能持续到超时"))
+            && !seg.contains("清理未完全完成")
+            && !seg.contains("清理失败"))
     {
         return FirewallSegmentClass::Notice;
     }
@@ -1878,7 +2150,10 @@ pub fn classify_firewall_segment(segment: &str) -> FirewallSegmentClass {
 }
 
 /// Tail fragments of risk-warning messages that contain `；`
-/// (see `classify_firewall_segment`).
+/// (see `classify_firewall_segment`). `请升级 agent…` is the
+/// tail of the old-agent degradation warning (and of the
+/// old-agent refusal error — `partition_firewall_segments`
+/// attaches a tail to its actual head segment either way).
 fn is_warning_continuation(seg: &str) -> bool {
     seg.starts_with("不需要时请改用 DNS-01")
         || seg.starts_with("建议限制来源")
@@ -1893,37 +2168,107 @@ fn is_warning_continuation(seg: &str) -> bool {
         || seg.starts_with("请限制来源")
         || seg.starts_with("请确认这是有意为之")
         || seg.starts_with("SSH 仍由你的 SSH 规则决定")
+        || seg.starts_with("请升级 agent")
+}
+
+/// Split a `；`-joined stored text into segments without
+/// splitting inside `「…」` quoted names: a rule/inbound name
+/// may itself contain `；` (`规则「a；b」将 SSH 端口…`), and
+/// cutting there turned the warning's fragments into errors.
+pub fn split_firewall_segments(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut quote_depth: usize = 0;
+    for c in text.chars() {
+        match c {
+            '「' => {
+                quote_depth += 1;
+                cur.push(c);
+            }
+            '」' => {
+                quote_depth = quote_depth.saturating_sub(1);
+                cur.push(c);
+            }
+            '；' | ';' if quote_depth == 0 => {
+                let seg = cur.trim().to_string();
+                if !seg.is_empty() {
+                    out.push(seg);
+                }
+                cur = String::new();
+            }
+            _ => cur.push(c),
+        }
+    }
+    let seg = cur.trim().to_string();
+    if !seg.is_empty() {
+        out.push(seg);
+    }
+    out
 }
 
 /// Split a `；`-joined stored text into `(errors, warnings,
 /// notices)` segment lists, deduplicated, order preserved.
+/// A tail fragment (`；建议…`, `；请升级 agent…`) reattaches
+/// to its head segment in whichever tier the head landed —
+/// the old-agent degradation tail is a warning, the same
+/// tail on an old-agent refusal stays an error. A warning
+/// fragment whose head was cut by a `；` inside a name
+/// containing `」` rejoins its head and the merged segment
+/// is reclassified as one warning.
 pub fn partition_firewall_segments(
     text: &str,
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let (mut errors, mut warnings, mut notices): (Vec<String>, Vec<String>, Vec<String>) =
-        (Vec::new(), Vec::new(), Vec::new());
-    for seg in text.split(['；', ';']) {
-        let seg = seg.trim();
-        if seg.is_empty() {
-            continue;
-        }
-        // Rejoin a warning tail fragment onto its head segment
-        // so legacy warnings display as one message again.
-        if is_warning_continuation(seg) {
-            if let Some(last) = warnings.last_mut() {
-                if !last.contains(seg) {
+    // (class, message) in order; dedup at the end.
+    let mut segments: Vec<(FirewallSegmentClass, String)> = Vec::new();
+    for seg in split_firewall_segments(text) {
+        if is_warning_continuation(&seg) {
+            if let Some((_, last)) = segments.last_mut() {
+                if !last.contains(&seg) {
                     *last = format!("{last}；{seg}");
                 }
                 continue;
             }
         }
-        let bucket = match classify_firewall_segment(seg) {
+        // Name-with-`」` fragment: the head (`规则「a」`) alone
+        // classifies as an error and this fragment carries the
+        // actual warning predicate. Rejoin and reclassify.
+        let looks_like_warning_fragment = seg.contains("」")
+            && (seg.contains("对任意来源放行")
+                || seg.contains("重定向到敏感")
+                || seg.contains("未开启中转白名单")
+                || seg.contains("碰撞，已从自动放行中剔除")
+                || seg.contains("碰撞，会劫持"));
+        if looks_like_warning_fragment {
+            if let Some((class, last)) = segments.last_mut() {
+                // Only an incomplete head (no warning predicate
+                // of its own yet) is a cut fragment; a complete
+                // preceding warning stays separate.
+                let head_incomplete = (last.starts_with("规则「")
+                    || last.starts_with("本机端口转发「")
+                    || last.starts_with("自动放行「"))
+                    && !last.contains("对任意来源放行")
+                    && !last.contains("重定向到敏感")
+                    && !last.contains("未开启中转白名单")
+                    && !last.contains("碰撞");
+                if head_incomplete {
+                    *last = format!("{last}；{seg}");
+                    *class = classify_firewall_segment(last);
+                    continue;
+                }
+            }
+        }
+        segments.push((classify_firewall_segment(&seg), seg));
+    }
+    let (mut errors, mut warnings, mut notices): (Vec<String>, Vec<String>, Vec<String>) =
+        (Vec::new(), Vec::new(), Vec::new());
+    for (class, seg) in segments {
+        let bucket = match class {
             FirewallSegmentClass::Error => &mut errors,
             FirewallSegmentClass::Warning => &mut warnings,
             FirewallSegmentClass::Notice => &mut notices,
         };
-        if !bucket.iter().any(|b| b == seg) {
-            bucket.push(seg.to_string());
+        if !bucket.iter().any(|b| b == &seg) {
+            bucket.push(seg);
         }
     }
     (errors, warnings, notices)
@@ -3440,6 +3785,7 @@ mod tests {
         let global = scan_sshd_config_match_password(
             "PasswordAuthentication yes\nKbdInteractiveAuthentication yes\n",
             false,
+            false,
         );
         assert!(!global.match_password_enabled);
         // Match-block enables (incl. alias and `=` spelling,
@@ -3451,7 +3797,7 @@ mod tests {
             "# comment\nMatch Group ops\n  passwordauthentication  yes\n",
         ] {
             assert!(
-                scan_sshd_config_match_password(cfg, false).match_password_enabled,
+                scan_sshd_config_match_password(cfg, false, false).match_password_enabled,
                 "{cfg}"
             );
         }
@@ -3459,15 +3805,17 @@ mod tests {
         assert!(!scan_sshd_config_match_password(
             "Match User admin\n  PasswordAuthentication no\nMatch all\n  PasswordAuthentication yes\n",
             false,
+            false,
         )
         .match_password_enabled);
         // Included from inside a Match: top-level directives in
         // the included file are conditional on that match.
-        assert!(scan_sshd_config_match_password("PasswordAuthentication yes\n", true)
+        assert!(scan_sshd_config_match_password("PasswordAuthentication yes\n", false, true)
             .match_password_enabled);
         // Include patterns carry their match context.
         let scan = scan_sshd_config_match_password(
             "Include /etc/ssh/sshd_config.d/*.conf\nMatch User admin\nInclude extra.conf\n",
+            false,
             false,
         );
         assert_eq!(
@@ -3560,6 +3908,7 @@ mod tests {
         SshdConfigSegment::Text {
             content: content.to_string(),
             initial_in_match: false,
+            outer_conditional: false,
         }
     }
 
@@ -3626,7 +3975,8 @@ mod tests {
             seg("PasswordAuthentication no\nKbdInteractiveAuthentication no\n"),
             SshdConfigSegment::Text {
                 content: "PasswordAuthentication yes\n".to_string(),
-                initial_in_match: true,
+                initial_in_match: false,
+                outer_conditional: true,
             },
         ]);
         assert!(out.match_password_enabled, "{out:?}");
@@ -3683,6 +4033,176 @@ mod tests {
             "PermitRootLogin without-password\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n",
         )]);
         assert_eq!(out.auth.unwrap().permit_root_login, "prohibit-password");
+    }
+
+
+    #[test]
+    fn sshd_config_auth_conditional_include_and_invalid_config() {
+        let conditional = |content: &str| SshdConfigSegment::Text {
+            content: content.to_string(),
+            initial_in_match: false,
+            outer_conditional: true,
+        };
+        // Conditional Include + inner Match all must not
+        // restore global判定: the conditional `yes` after
+        // Match all still forces password-enabled.
+        let out = resolve_sshd_config_auth(&[
+            seg("PasswordAuthentication no\nKbdInteractiveAuthentication no\n"),
+            conditional("Match all\nPasswordAuthentication yes\n"),
+        ]);
+        assert!(out.match_password_enabled, "{out:?}");
+        assert_eq!(out.auth.unwrap().password_authentication, Some(true));
+        // Conditional `no` never counts as the global first
+        // value: defaults (yes) apply.
+        let out = resolve_sshd_config_auth(&[conditional(
+            "Match all\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n",
+        )]);
+        let auth = out.auth.expect("determined");
+        assert_eq!(auth.password_authentication, Some(true), "{auth:?}");
+        assert!(!ssh_auth_key_only(Some(&auth)));
+        // Scan side: same conditionality, quoted Include.
+        let scan = scan_sshd_config_match_password(
+            "Match all\nPasswordAuthentication yes\n",
+            false,
+            true,
+        );
+        assert!(scan.match_password_enabled);
+        let scan = scan_sshd_config_match_password(
+            "Include \"/etc/ssh/sshd_config.d/*.conf\"\nMatch User admin\nInclude \"extra dir/x.conf\"\n",
+            false,
+            false,
+        );
+        assert_eq!(
+            scan.includes,
+            vec![
+                ("/etc/ssh/sshd_config.d/*.conf".to_string(), false),
+                ("extra dir/x.conf".to_string(), true),
+            ]
+        );
+        assert!(!scan.incomplete);
+        // Unbalanced Include quoting: scan incomplete.
+        assert!(scan_sshd_config_match_password(
+            "Include \"/etc/ssh/x.conf\n",
+            false,
+            false,
+        )
+        .incomplete);
+        // Unknown directive / Match-illegal directive / invalid
+        // Match line: fallback unknown, never key-only.
+        for cfg in [
+            "PasswordAuthentication no\nKbdInteractiveAuthentication no\nBogusDirective yes\n",
+            "PasswordAuthentication no\nKbdInteractiveAuthentication no\nMatch User admin\n  Port 2222\n",
+            "PasswordAuthentication no\nKbdInteractiveAuthentication no\nMatch\n",
+            "PasswordAuthentication no\nKbdInteractiveAuthentication no\nMatch BogusCriterion x\n  PasswordAuthentication no\n",
+            "PasswordAuthentication no\nKbdInteractiveAuthentication no\nPort\n",
+        ] {
+            assert!(resolve_sshd_config_auth(&[seg(cfg)]).auth.is_none(), "{cfg}");
+        }
+        // Global-only directive in a conditionally included
+        // file is Match-illegal too.
+        let out = resolve_sshd_config_auth(&[
+            seg("PasswordAuthentication no\nKbdInteractiveAuthentication no\n"),
+            conditional("Port 2222\n"),
+        ]);
+        assert!(out.auth.is_none(), "{out:?}");
+        // Quoted AuthenticationMethods (password path and
+        // pubkey-only), quoted yes/no values.
+        for cfg in [
+            "PasswordAuthentication no\nKbdInteractiveAuthentication no\nAuthenticationMethods \"publickey,password\"\n",
+            "PasswordAuthentication \"no\"\nKbdInteractiveAuthentication no\nAuthenticationMethods \"keyboard-interactive\"\n",
+            "PasswordAuthentication no\nKbdInteractiveAuthentication no\nAuthenticationMethods bogusmethod\n",
+        ] {
+            assert!(resolve_sshd_config_auth(&[seg(cfg)]).auth.is_none(), "{cfg}");
+        }
+        let out = resolve_sshd_config_auth(&[seg(
+            "PasswordAuthentication \"no\"\nKbdInteractiveAuthentication \"no\"\nAuthenticationMethods \"publickey\"\n",
+        )]);
+        assert!(ssh_auth_key_only(out.auth.as_ref()), "{out:?}");
+        // Fallback gating by failure class.
+        for code in [
+            "privsep_dir_missing",
+            "privsep_user_missing",
+            "host_key",
+            "probe_key_failed",
+            "probe_key_invalid",
+            "permission",
+            "auth_fields_missing",
+        ] {
+            assert!(sshd_t_failure_allows_config_fallback(code), "{code}");
+        }
+        for code in [
+            "config_syntax",
+            "config_unreadable",
+            "sshd_not_found",
+            "spawn_failed",
+            "unknown",
+            "match_scan_incomplete",
+        ] {
+            assert!(!sshd_t_failure_allows_config_fallback(code), "{code}");
+        }
+        // stderr excerpt strips control/bidi characters.
+        let e = classify_sshd_t_failure("boom\u{1b}[31m\u{202e}evil\u{7}\n");
+        assert!(
+            !e.message.chars().any(|c| c.is_control() || c == '\u{202e}'),
+            "{}",
+            e.message
+        );
+    }
+
+    #[test]
+    fn partition_legacy_tails_names_and_conntrack_notices() {
+        // Old-agent degradation tail stays with its warning.
+        let (errors, warnings, notices) = partition_firewall_segments(
+            "agent v4.3.30 过旧，入站监听地址收窄（listenAddrs）与 SSH 端口自动剔除不生效，自动放行将按全部接口/未剔除形态下发；请升级 agent 到 v4.3.36",
+        );
+        assert!(errors.is_empty() && notices.is_empty(), "{errors:?} {notices:?}");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("请升级 agent"), "{warnings:?}");
+        assert_eq!(legacy_warning_kind(&warnings[0]), "old_agent_degraded");
+        // The same tail on an old-agent refusal stays an error.
+        let (errors, warnings, _) = partition_firewall_segments(
+            "agent v4.3.30 过旧，不支持受限临时放行，已拒绝下发；请升级 agent 到 v4.3.36",
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        // Conntrack-tightening family is notice tier; an
+        // actual cleanup failure stays an error.
+        for notice in [
+            "防火墙默认 drop 策略已生效，但此前已建立的存量连接不受新策略影响、可能持续到超时（如需立即断开请手动清理 conntrack）",
+            "入站默认策略已由 accept 收紧为 drop：此前已建立的存量连接不受新策略影响、可能持续到超时（如需立即断开请手动清理 conntrack）",
+            "转发默认策略已由 accept 收紧为 drop：此前已建立的转发存量连接不受新策略影响、可能持续到超时",
+            "Docker 防火墙模式已由 standard 收紧为 strict：此前已建立的容器发布端口/桥接存量连接可能持续到超时",
+            "已关闭转发自动放行：此前已建立的转发存量连接可能持续到超时",
+            "已移除信任网卡 tailscale0：经该网卡已建立的存量连接可能持续到超时",
+            "检测到 flyx_fw 表缺失/为空，已自动重新应用已确认防火墙规则",
+            "已接管外部防火墙（ufw 已停用，flyx_fw 保持生效）",
+            "已回滚至上一次确认状态",
+        ] {
+            let (errors, warnings, notices) = partition_firewall_segments(notice);
+            assert!(
+                errors.is_empty() && warnings.is_empty() && notices.len() == 1,
+                "{notice} -> {errors:?} {warnings:?} {notices:?}"
+            );
+        }
+        let (errors, _, notices) = partition_firewall_segments(
+            "新增 drop/移除放行的存量连接清理未完全完成（未找到 conntrack 工具，无法清理存量连接），已建立连接可能持续到超时",
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(notices.is_empty(), "{notices:?}");
+        // Rule/inbound names containing ； do not fragment
+        // warnings into errors.
+        let (errors, warnings, _) = partition_firewall_segments(
+            "规则「a；b」将 SSH 端口 52021 对任意来源放行且未配置限流；建议限制来源 IP/节点，避免全网扫描与爆破；自动放行「in；x」(tcp/443) 是仅中转入站但未开启中转白名单：宿主机防火墙对任意来源放行；请在入站设置开启「仅允许中转机访问」",
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("规则「a；b」"), "{warnings:?}");
+        // Name containing 」 before the ； still rejoins.
+        let (errors, warnings, _) = partition_firewall_segments(
+            "规则「a」；b」将 SSH 端口 22 对任意来源放行且未配置限流；建议限制来源 IP/节点",
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
 
     #[test]
