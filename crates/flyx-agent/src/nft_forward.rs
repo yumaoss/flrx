@@ -1183,6 +1183,21 @@ pub(crate) fn listing_matches_expected_script(listing: &str, script: &str) -> bo
         .all(|(chain, count)| live.get(chain).is_some_and(|live_count| live_count >= count))
 }
 
+/// Exact variant for tables that are exclusively rendered by one
+/// script (host firewall `flyx_fw`): an extra live rule — an
+/// expired temporary opening, an externally added accept — is
+/// just as much a divergence as a missing one, and the `>=`
+/// check above would call it healthy. Chain sets must match
+/// exactly too (a surviving extra chain enforces rules nobody
+/// confirmed).
+pub(crate) fn listing_matches_expected_script_exact(listing: &str, script: &str) -> bool {
+    let expected = chain_rule_counts(script);
+    if expected.is_empty() {
+        return false;
+    }
+    chain_rule_counts(listing) == expected
+}
+
 /// Warning for non-FLYX forward-hook chains with policy drop, parsed
 /// from `nft list chains` output. `None` when no such chain exists.
 fn forward_drop_warning(chains_output: &str) -> Option<String> {

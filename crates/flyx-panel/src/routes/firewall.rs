@@ -7,7 +7,7 @@ use axum::{extract::State, Extension, Json};
 use chrono::Utc;
 use flyx_common::crypto::sha256_hex;
 use flyx_common::firewall::{
-    config_allows_any_ssh_port, firewall_risk_warnings, render_firewall_script,
+    config_uncovered_ssh_ports, firewall_risk_warnings, render_firewall_script,
     unresolved_source_warnings,
     validate_firewall_config,
     FirewallApplyResult, FirewallConfig, FirewallHostProbe, FirewallManagedPort, FirewallPlan,
@@ -452,7 +452,32 @@ fn inbound_protocol_transport_kind(
     let settings = serde_json::from_str::<Value>(settings_json).unwrap_or(Value::Null);
     match proto {
         "hysteria2" | "tuic" | "wireguard" => Some("udp"),
-        "vless" | "vmess" | "trojan" | "shadowsocks" | "socks" | "snell" => {
+        "vless" | "vmess" | "trojan" => {
+            // Precise by transport: settings.udp is UDP *relay*
+            // inside the tunnel, not a UDP listen socket. Stream
+            // transports (tcp/raw, ws, grpc, xhttp/splithttp,
+            // httpupgrade, http) listen TCP only — opening UDP
+            // beside them was a standing extra surface. kcp/quic
+            // listen UDP only. An unknown transport fails closed
+            // (render rejects it on sync anyway).
+            let net = serde_json::from_str::<Value>(transport_json)
+                .ok()
+                .and_then(|v| {
+                    v.get("type")
+                        .and_then(|x| x.as_str())
+                        .map(|t| t.trim().to_ascii_lowercase())
+                })
+                .unwrap_or_default();
+            match net.as_str() {
+                "" | "tcp" | "raw" | "ws" | "websocket" | "grpc" | "xhttp"
+                | "splithttp" | "httpupgrade" | "http" => Some("tcp"),
+                "kcp" | "mkcp" | "quic" => Some("udp"),
+                _ => None,
+            }
+        }
+        "shadowsocks" | "socks" | "snell" => {
+            // These really do listen on UDP beside TCP for UDP
+            // relay (same port), gated by settings.udp.
             if setting_bool_value(settings.get("udp")).unwrap_or(true) {
                 Some("both")
             } else {
@@ -1128,6 +1153,81 @@ fn build_plan_from_config(
     ))
 }
 
+/// Old-agent gate for managed-port fields newer agents honor
+/// and older ones silently ignore (`allowSources` / `expiresAtMs`
+/// / `listenAddrs`, plus the agent-side SSH-port subtraction).
+/// Same-version gate as iperf / intermediate-hop restriction:
+/// agent must be at least the panel's version; unknown counts as
+/// old. Returns `(refuse_reason, degrade_warning)`:
+/// - a source-restricted / expiring temporary opening (iperf)
+///   REFUSES: on an old agent it would render as a permanent
+///   any-source opening, the exact widening the restriction
+///   exists to prevent;
+/// - listen-address narrowing only WARNS: refusing would break
+///   every background sync during the panel-first upgrade window
+///   for any specific-bind inbound, and the degraded form (all
+///   interfaces) is the pre-existing behavior, now explicit.
+fn old_agent_firewall_gate(
+    conn: &Connection,
+    node_id: i64,
+    panel_version: &str,
+    plan: &FirewallPlan,
+) -> (Option<String>, Option<String>) {
+    let restricted_temp = plan
+        .managed_ports
+        .iter()
+        .any(|mp| !mp.allow_sources.is_empty() || mp.expires_at_ms > 0);
+    let narrowed = plan
+        .managed_ports
+        .iter()
+        .any(|mp| !mp.listen_addrs.is_empty());
+    if !restricted_temp && !narrowed {
+        return (None, None);
+    }
+    let agent_version: String = conn
+        .query_row(
+            "SELECT COALESCE(version, '') FROM node WHERE id = ?1",
+            params![node_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let panel = crate::routes::node::normalize_release_version(panel_version);
+    let agent = crate::routes::node::normalize_release_version(&agent_version);
+    let old = match (&agent, &panel) {
+        (Some(a), Some(p)) => crate::routes::node::is_version_downgrade(a, p),
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    if !old {
+        return (None, None);
+    }
+    let who = match &agent {
+        Some(a) => format!("agent v{a} 过旧"),
+        None => "agent 版本未知".to_string(),
+    };
+    let panel_label = panel
+        .as_deref()
+        .map(|p| format!("v{p}"))
+        .unwrap_or_else(|| "与面板同版本".to_string());
+    if restricted_temp {
+        return (
+            Some(format!(
+                "{who}，不支持受限临时放行（旧 agent 会忽略 allowSources/expiresAtMs，把 iperf 临时端口变成永久任意来源放行），已拒绝下发；请先升级 agent 到 {panel_label}"
+            )),
+            None,
+        );
+    }
+    (
+        None,
+        Some(format!(
+            "{who}，入站监听地址收窄（listenAddrs）与 SSH 端口自动剔除不生效，自动放行将按全部接口/未剔除形态下发；请升级 agent 到 {panel_label}"
+        )),
+    )
+}
+
 /// Config equality ignoring panel-resolved sources: the agent's live
 /// config carries `resolved_sources`, the panel's stored candidate
 /// does not, but they are the same user configuration.
@@ -1208,24 +1308,48 @@ fn background_sync_block_reason(
             );
         }
     }
+    // SSH port-set change under a confirmed plan: pause +
+    // notify (the paused last_error is a firewall_error failure
+    // marker) instead of silently adopting the new set. Only an
+    // interactive apply+confirm re-baselines it. An empty
+    // confirmed set (older agent) is an unknown baseline.
+    if !p.confirmed_ssh_ports.is_empty() {
+        let confirmed_set: BTreeSet<u16> = p.confirmed_ssh_ports.iter().copied().collect();
+        let live_set: BTreeSet<u16> = p.ssh_ports.iter().copied().collect();
+        if confirmed_set != live_set {
+            return Some(format!(
+                "检测到 SSH 端口集已变更（已确认 {:?} → 当前 {:?}，来源 {}），已暂停免确认后台同步；请在防火墙页核对 SSH 规则后手动应用并确认",
+                p.confirmed_ssh_ports,
+                p.ssh_ports,
+                if p.ssh_ports_source.is_empty() {
+                    "未知（旧 agent）"
+                } else {
+                    p.ssh_ports_source.as_str()
+                }
+            ));
+        }
+    }
     // SSH guard: background sync never inherits an interactive
-    // allowSshLockout waiver. A drop policy whose SSH accept rule
-    // resolved to zero sources does not cover SSH: pause and say
-    // so instead of repeatedly attempting a lockout apply.
-    if cfg.input_policy == "drop"
-        && !p.ssh_ports.is_empty()
-        && !config_allows_any_ssh_port(cfg, &p.ssh_ports)
-    {
-        let unresolved = unresolved_source_warnings(cfg);
-        return Some(format!(
-            "防火墙入站 drop 策略未放行 SSH 端口 {:?}，已暂停免确认后台同步（后台同步不继承手动应用时的 SSH 锁定豁免）{}；请在防火墙页修正规则后手动应用并确认",
-            p.ssh_ports,
-            if unresolved.is_empty() {
-                String::new()
-            } else {
-                format!("；{}", unresolved.join("；"))
-            }
-        ));
+    // allowSshLockout waiver. ALL detected SSH ports must be
+    // covered; a drop policy covering only one of several sshd
+    // ports, or whose SSH accept rule resolved to zero sources,
+    // pauses with an explicit reason instead of repeatedly
+    // attempting a lockout apply.
+    if cfg.input_policy == "drop" && !p.ssh_ports.is_empty() {
+        let uncovered = config_uncovered_ssh_ports(cfg, &p.ssh_ports);
+        if !uncovered.is_empty() {
+            let unresolved = unresolved_source_warnings(cfg);
+            return Some(format!(
+                "防火墙入站 drop 策略未放行全部 SSH 端口（检测到 {:?}，未覆盖 {:?}），已暂停免确认后台同步（后台同步不继承手动应用时的 SSH 锁定豁免）{}；请在防火墙页修正规则后手动应用并确认",
+                p.ssh_ports,
+                uncovered,
+                if unresolved.is_empty() {
+                    String::new()
+                } else {
+                    format!("；{}", unresolved.join("；"))
+                }
+            ));
+        }
     }
     None
 }
@@ -1393,6 +1517,22 @@ pub async fn sync_node_firewall_if_confirmed(
         {
             store_background_sync_last_error(state, node_id, &reason, &source_warnings);
             return Err(anyhow!(reason));
+        }
+    }
+    // Old-agent gate (checked on the final plan, after any
+    // agent-config adoption): restricted temporary openings are
+    // refused, listen narrowing degrades with a warning.
+    if let Ok(conn) = state.db.get() {
+        let (refuse, degrade) =
+            old_agent_firewall_gate(&conn, node_id, &state.cfg.version, &plan);
+        if let Some(reason) = refuse {
+            store_background_sync_last_error(state, node_id, &reason, &source_warnings);
+            return Err(anyhow!(reason));
+        }
+        if let Some(w) = degrade {
+            if !source_warnings.contains(&w) {
+                source_warnings.push(w);
+            }
         }
     }
     let script = match render_firewall_script(&plan) {
@@ -1576,6 +1716,11 @@ pub fn firewall_last_error_is_failure(last_error: &str) -> bool {
         "自动回滚失败",
         "可能无防火墙防护",
         "表缺失/为空",
+        "持久化失败",
+        "degraded",
+        "回收过期临时",
+        "SSH 端口集已变更",
+        "不支持受限临时放行",
     ]
     .iter()
     .any(|m| last_error.contains(m))
@@ -1855,7 +2000,8 @@ pub async fn node_firewall_preview(
         Ok(s) => s,
         Err(e) => return err_msg(e.to_string()),
     };
-    let ssh_covered = config_allows_any_ssh_port(&plan.config, &ssh_ports);
+    let uncovered_ssh = config_uncovered_ssh_ports(&plan.config, &ssh_ports);
+    let ssh_covered = uncovered_ssh.is_empty();
     // Same combined set apply/confirm/background sync surface,
     // including the partial-reference case.
     let mut warnings = source_warnings;
@@ -1866,8 +2012,15 @@ pub async fn node_firewall_preview(
     }
     if cfg.input_policy == "drop" && !ssh_ports.is_empty() && !ssh_covered {
         warnings.push(format!(
-            "入站 drop 策略未放行 SSH 端口 {ssh_ports:?}，应用后可能锁定 SSH"
+            "入站 drop 策略未放行全部 SSH 端口（检测到 {ssh_ports:?}，未覆盖 {uncovered_ssh:?}），应用将被 agent 安全拦截"
         ));
+    }
+    if let Ok(conn) = state.db.get() {
+        let (refuse, degrade) =
+            old_agent_firewall_gate(&conn, node_id, &state.cfg.version, &plan);
+        if let Some(w) = refuse.or(degrade) {
+            warnings.push(w);
+        }
     }
     ok(json!({
         "script": script,
@@ -1936,6 +2089,19 @@ pub async fn node_firewall_apply(
             Ok(v) => v,
             Err(e) => return err_code(-2, format!("构建防火墙计划失败: {e}")),
         };
+        // Old-agent gate before dispatch: a restricted temporary
+        // opening must never reach an agent that would widen it.
+        let (refuse, degrade) =
+            old_agent_firewall_gate(&conn, node_id, &state.cfg.version, &plan);
+        if let Some(reason) = refuse {
+            return err_msg(reason);
+        }
+        let mut source_warnings = source_warnings;
+        if let Some(w) = degrade {
+            if !source_warnings.contains(&w) {
+                source_warnings.push(w);
+            }
+        }
         let script = match render_firewall_script(&plan) {
             Ok(s) => s,
             Err(e) => return err_msg(e.to_string()),
@@ -2647,9 +2813,17 @@ mod tests {
         assert_eq!(inbound_protocol_transport_kind("socks", "{}", r#"{"udp":"no"}"#), Some("tcp"));
         assert_eq!(inbound_protocol_transport_kind("socks", "{}", r#"{"udp":"off"}"#), Some("tcp"));
         assert_eq!(inbound_protocol_transport_kind("socks", "{}", r#"{"udp":0}"#), Some("tcp"));
-        assert_eq!(inbound_protocol_transport_kind("vless", "{}", "{}"), Some("both"));
-        assert_eq!(inbound_protocol_transport_kind("vmess", "{}", r#"{"udp":"0"}"#), Some("tcp"));
-        assert_eq!(inbound_protocol_transport_kind("trojan", "{}", "{}"), Some("both"));
+        // vless/vmess/trojan precise by transport: stream
+        // transports are TCP-only regardless of settings.udp
+        // (UDP relay inside the tunnel), kcp/quic UDP-only,
+        // unknown transport fails closed.
+        assert_eq!(inbound_protocol_transport_kind("vless", "{}", "{}"), Some("tcp"));
+        assert_eq!(inbound_protocol_transport_kind("vless", r#"{"type":"ws"}"#, r#"{"udp":true}"#), Some("tcp"));
+        assert_eq!(inbound_protocol_transport_kind("vmess", r#"{"type":"grpc"}"#, "{}"), Some("tcp"));
+        assert_eq!(inbound_protocol_transport_kind("trojan", r#"{"type":"xhttp"}"#, "{}"), Some("tcp"));
+        assert_eq!(inbound_protocol_transport_kind("vless", r#"{"type":"kcp"}"#, "{}"), Some("udp"));
+        assert_eq!(inbound_protocol_transport_kind("trojan", r#"{"type":"quic"}"#, "{}"), Some("udp"));
+        assert_eq!(inbound_protocol_transport_kind("vless", r#"{"type":"sctp"}"#, "{}"), None);
         assert_eq!(inbound_protocol_transport_kind("snell", "{}", "{}"), Some("both"));
         assert_eq!(inbound_protocol_transport_kind("snell", "{}", r#"{"udp":false}"#), Some("tcp"));
         // mixed is TCP in render's inbound_network.
@@ -3168,6 +3342,97 @@ mod tests {
             }
             other => panic!("expected Skipped, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn old_agent_gate_refuses_restricted_temp_warns_narrowing() {
+        let (pool, _) = init_memory_pool("test-jwt-secret").unwrap();
+        let conn = pool.get().unwrap();
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "INSERT INTO node (id, name, secret, server_ip, version, created_time)
+             VALUES (7, 'old', 's7', '192.0.2.7', '4.3.33', ?1),
+                    (8, 'new', 's8', '192.0.2.8', '4.3.34', ?1),
+                    (9, 'unknown', 's9', '192.0.2.9', '', ?1)",
+            params![now],
+        )
+        .unwrap();
+        let mut plan = FirewallPlan::default();
+        plan.managed_ports = vec![FirewallManagedPort {
+            protocol: "both".into(),
+            port: "40001".into(),
+            source: "iperf:1".into(),
+            allow_sources: vec!["8.8.8.8".into()],
+            expires_at_ms: now + 60_000,
+            ..Default::default()
+        }];
+        // Old / unknown agent: restricted temporary refused.
+        let (refuse, _) = old_agent_firewall_gate(&conn, 7, "4.3.34", &plan);
+        assert!(refuse.unwrap().contains("受限临时放行"));
+        let (refuse, _) = old_agent_firewall_gate(&conn, 9, "4.3.34", &plan);
+        assert!(refuse.is_some());
+        // Same-version agent: passes.
+        let (refuse, degrade) = old_agent_firewall_gate(&conn, 8, "4.3.34", &plan);
+        assert!(refuse.is_none() && degrade.is_none());
+        // Listen narrowing only: degrade warning, no refusal.
+        plan.managed_ports = vec![FirewallManagedPort {
+            protocol: "tcp".into(),
+            port: "443".into(),
+            source: "inbound:x".into(),
+            listen_addrs: vec!["192.0.2.7".into()],
+            ..Default::default()
+        }];
+        let (refuse, degrade) = old_agent_firewall_gate(&conn, 7, "4.3.34", &plan);
+        assert!(refuse.is_none());
+        assert!(degrade.unwrap().contains("listenAddrs"));
+        // No new fields: no gate even for old agents.
+        plan.managed_ports[0].listen_addrs.clear();
+        let (refuse, degrade) = old_agent_firewall_gate(&conn, 7, "4.3.34", &plan);
+        assert!(refuse.is_none() && degrade.is_none());
+    }
+
+    #[test]
+    fn background_sync_pauses_on_ssh_set_change_and_partial_coverage() {
+        let cfg = FirewallConfig {
+            enabled: true,
+            input_policy: "drop".into(),
+            rules: vec![FirewallRule {
+                id: "ssh".into(),
+                enabled: true,
+                action: "accept".into(),
+                protocol: "tcp".into(),
+                port: "52021".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut probe = FirewallHostProbe {
+            has_confirmed_state: Some(true),
+            confirmed: true,
+            table_active: true,
+            active_config: Some(cfg.clone()),
+            ssh_ports: vec![52021],
+            confirmed_ssh_ports: vec![52021],
+            ssh_ports_source: "sshd -T".into(),
+            ..Default::default()
+        };
+        assert!(background_sync_block_reason(&cfg, Some(&probe), None).is_none());
+        // SSH set changed: pause even though the new port is
+        // covered by an existing range rule would also pause —
+        // here it is uncovered too, change reason wins.
+        probe.ssh_ports = vec![22, 52021];
+        let reason = background_sync_block_reason(&cfg, Some(&probe), None).unwrap();
+        assert!(reason.contains("SSH 端口集已变更"), "{reason}");
+        assert!(firewall_last_error_is_failure(&reason));
+        // Partial coverage without a set change (baseline already
+        // both ports): all-covered guard pauses.
+        probe.confirmed_ssh_ports = vec![22, 52021];
+        let reason = background_sync_block_reason(&cfg, Some(&probe), None).unwrap();
+        assert!(reason.contains("未覆盖 [22]"), "{reason}");
+        // Empty baseline (old agent): no change pause.
+        probe.confirmed_ssh_ports = vec![];
+        probe.ssh_ports = vec![52021];
+        assert!(background_sync_block_reason(&cfg, Some(&probe), None).is_none());
     }
 
 }

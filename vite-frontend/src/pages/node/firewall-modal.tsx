@@ -162,6 +162,8 @@ export function NodeFirewallModal({
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewScript, setPreviewScript] = useState("");
   const [previewSshCovered, setPreviewSshCovered] = useState(true);
+  // Quick-fill management source for SSH rules left any-source.
+  const [sshSourceInput, setSshSourceInput] = useState("");
 
   // Takeover confirmation guard
   const [takeoverArm, setTakeoverArm] = useState<"ufw" | "firewalld" | null>(
@@ -714,9 +716,21 @@ export function NodeFirewallModal({
                         : "服务器离线"}
                     </Chip>
                   )}
-                  <Chip color="primary" size="sm" variant="flat">
+                  <Chip
+                    color="primary"
+                    size="sm"
+                    title={
+                      probe?.sshPortsSource
+                        ? `检测来源: ${probe.sshPortsSource}（sshd -T 为生效配置，config 为配置文件回退并集）`
+                        : undefined
+                    }
+                    variant="flat"
+                  >
                     <span className="tabular-nums">
                       SSH 端口: {sshPorts.join(", ")}
+                      {probe?.sshPortsSource
+                        ? ` (${probe.sshPortsSource})`
+                        : ""}
                     </span>
                   </Chip>
                   {probe?.dockerInstalled && (
@@ -812,7 +826,7 @@ export function NodeFirewallModal({
               {data && !data.enabled && !data.confirmed && !pendingToken && (
                 <Alert
                   color="warning"
-                  description={`宿主机防火墙默认关闭：当前所有监听端口（SSH ${sshPorts.join(", ")}、面板/内核端口等）都未受 flrx 防火墙保护。首次启用引导：打开下方开关会自动预填检测到的 SSH 端口规则（按来源限流，建议再限制来源 IP），入站/转发默认 drop，Docker 默认严格模式；点击应用后有 60 秒确认窗口，失联会自动回滚，不会无确认自动启用。`}
+                  description={`宿主机防火墙默认关闭：当前所有监听端口（SSH ${sshPorts.join(", ")}、面板/内核端口等）都未受 flrx 防火墙保护。首次启用引导：打开下方开关会自动预填检测到的全部 SSH 端口规则（按来源限流，IPv6 按 /64 聚合）；预填规则默认对任意来源开放，应用前请务必在 SSH 规则来源里填你的管理 IP/CIDR（或下方快捷填充），否则全网可扫描爆破 SSH。入站/转发默认 drop，Docker 默认严格模式；点击应用后有 60 秒确认窗口，失联会自动回滚，不会无确认自动启用。`}
                   title="防火墙未启用（新节点首次上线请配置）"
                 />
               )}
@@ -1121,11 +1135,60 @@ export function NodeFirewallModal({
                             }),
                         ),
                     ) && (
-                      <Alert
-                        color="warning"
-                        description={`SSH 端口（${sshPorts.join(", ")}）当前对任意来源放行（限流已按来源 IP 分桶，不会互相饿死）。建议在 SSH 规则的来源里填你的管理 IP/CIDR 或选择节点白名单。`}
-                        title="SSH 对任意来源开放"
-                      />
+                      <div className="space-y-2">
+                        <Alert
+                          color="danger"
+                          description={`SSH 端口（${sshPorts.join(", ")}）当前对任意来源放行：全网可扫描并尝试爆破（限流按来源 IP 分桶、IPv6 按 /64 聚合，只能减速不能替代来源限制）。应用前请填管理来源 IP/CIDR，或选择节点白名单；动态 IP 可填运营商网段并配合密钥登录。`}
+                          title="SSH 对任意来源开放（首次启用请先填管理来源）"
+                        />
+                        <div className="flex flex-wrap items-end gap-2">
+                          <Input
+                            className="min-w-56 flex-1"
+                            classNames={{ input: "font-mono" }}
+                            label="管理来源 IP/CIDR（快捷填充到 SSH 规则）"
+                            placeholder="如 203.0.113.10 或 2001:db8::/64"
+                            size="sm"
+                            value={sshSourceInput}
+                            variant="bordered"
+                            onChange={(e) => setSshSourceInput(e.target.value)}
+                          />
+                          <Button
+                            isDisabled={!sshSourceInput.trim()}
+                            size="sm"
+                            variant="flat"
+                            onPress={() => {
+                              const value = sshSourceInput.trim();
+                              setSourcesTextMap((m) => {
+                                const next = { ...m };
+                                for (const r of cfg.rules) {
+                                  if (
+                                    r.enabled &&
+                                    r.action === "accept" &&
+                                    !(m[r.id] ?? r.sources.join(",")).trim() &&
+                                    r.sourceNodeIds.length === 0 &&
+                                    sshPorts.some((sp) =>
+                                      r.port.split(",").some((tok) => {
+                                        const t = tok.trim();
+                                        if (t.includes("-")) {
+                                          const [a, b] = t.split("-").map(Number);
+                                          return sp >= a && sp <= b;
+                                        }
+                                        return Number(t) === sp;
+                                      }),
+                                    )
+                                  ) {
+                                    next[r.id] = value;
+                                  }
+                                }
+                                return next;
+                              });
+                              toast.success("已填入 SSH 规则来源，应用前请核对");
+                            }}
+                          >
+                            填入 SSH 规则
+                          </Button>
+                        </div>
+                      </div>
                     )}
                     {cfg.rules.some(
                       (r) =>

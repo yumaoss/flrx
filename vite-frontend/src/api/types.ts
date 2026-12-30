@@ -1164,6 +1164,10 @@ export interface FirewallHostProbe {
   confirmToken?: string | null;
   rollbackAtMs?: number | null;
   sshPorts: number[];
+  /** Detection source: "sshd -T" (authoritative) / "config" fallback etc. */
+  sshPortsSource?: string;
+  /** SSH ports the agent's confirmed plan was applied with. */
+  confirmedSshPorts?: number[];
   dockerInstalled: boolean;
   dockerActive: boolean;
   dockerInterfaces: string[];

@@ -3,15 +3,20 @@ Description=FLYX host firewall early restore (confirmed plan, before network)
 DefaultDependencies=no
 Before=network-pre.target
 Wants=network-pre.target
+# Installers rewrite /var/lib/flyx-agent to the agent data dir
+# when it differs from the default.
 ConditionPathExists=/var/lib/flyx-agent/firewall-early.nft
 
 [Service]
 Type=oneshot
 # The fragment only ever holds the confirmed plan (temporary
 # ports stripped) or the delete script when disabled. Failure
-# must not block boot: the agent restore + panel reconcile +
-# firewall_error notification surface it instead.
-ExecStart=/bin/sh -c 'command -v nft >/dev/null 2>&1 && nft -f /var/lib/flyx-agent/firewall-early.nft || echo "flyx-fw-early: nft unavailable or fragment failed, agent restore will retry" >&2'
+# must be VISIBLE (non-zero exit: systemctl --failed, journal,
+# and the agent probe surfaces it) but must not block boot:
+# nothing Requires this unit, and the agent restore + panel
+# reconcile are the backstop. The previous `|| echo` form
+# exited 0 on failure and hid a fail-open boot window.
+ExecStart=/bin/sh -c 'if ! command -v nft >/dev/null 2>&1; then echo "flyx-fw-early: nft unavailable, early firewall restore NOT applied" >&2; exit 1; fi; exec nft -f /var/lib/flyx-agent/firewall-early.nft'
 RemainAfterExit=yes
 
 [Install]

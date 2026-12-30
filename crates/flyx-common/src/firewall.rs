@@ -247,6 +247,22 @@ pub struct FirewallHostProbe {
     pub rollback_at_ms: Option<i64>,
     #[serde(default)]
     pub ssh_ports: Vec<u16>,
+    /// Where `ssh_ports` came from: `"sshd -T"` (effective config,
+    /// authoritative), `"sshd -T+socket"`, `"config+socket"` /
+    /// `"config"` (file-parse fallback union), or `"default"`.
+    /// Empty from older agents. The lockout guard requires every
+    /// detected port covered, so the source tells the operator
+    /// whether a surprising port is real (sshd -T) or a stale
+    /// config-file leftover to clean up.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ssh_ports_source: String,
+    /// SSH ports the agent's confirmed plan was applied with.
+    /// The panel compares against the live `ssh_ports` to pause
+    /// background sync and notify when the SSH port set changed
+    /// under a confirmed drop policy. Empty from older agents /
+    /// no confirmed plan.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confirmed_ssh_ports: Vec<u16>,
     pub docker_installed: bool,
     pub docker_active: bool,
     #[serde(default)]
@@ -750,14 +766,22 @@ pub fn validate_firewall_plan(plan: &FirewallPlan) -> Result<()> {
     Ok(())
 }
 
-/// Check whether at least one enabled `accept` rule in `cfg` allows TCP traffic
-/// to at least one of the host's detected SSH ports (and is not shadowed by an
-/// unconditional `drop` rule for that port earlier in the list).
-pub fn config_allows_any_ssh_port(cfg: &FirewallConfig, ssh_ports: &[u16]) -> bool {
+/// Detected SSH ports NOT covered by an enabled `accept` rule in
+/// `cfg` (an unconditional `drop` earlier in the list shadows the
+/// accept for that port; a source-restricted accept that resolved
+/// to zero IPs renders nothing and covers nothing). Empty when
+/// the firewall is disabled, the input policy is accept, or every
+/// detected port is covered. The lockout guard uses this — ALL
+/// detected ports must be covered, not just any one: sshd may
+/// listen on several ports and the operator's working entry may
+/// be the uncovered one.
+pub fn config_uncovered_ssh_ports(cfg: &FirewallConfig, ssh_ports: &[u16]) -> Vec<u16> {
     if !cfg.enabled || cfg.input_policy == "accept" || ssh_ports.is_empty() {
-        return true;
+        return Vec::new();
     }
+    let mut uncovered = Vec::new();
     for &ssh_port in ssh_ports {
+        let mut covered = false;
         for rule in &cfg.rules {
             if !rule.enabled {
                 continue;
@@ -794,11 +818,31 @@ pub fn config_allows_any_ssh_port(cfg: &FirewallConfig, ssh_ports: &[u16]) -> bo
                         continue;
                     }
                 }
-                return true;
+                covered = true;
+                break;
             }
         }
+        if !covered && !uncovered.contains(&ssh_port) {
+            uncovered.push(ssh_port);
+        }
     }
-    false
+    uncovered
+}
+
+/// Whether every detected SSH port is covered (see
+/// `config_uncovered_ssh_ports`).
+pub fn config_allows_all_ssh_ports(cfg: &FirewallConfig, ssh_ports: &[u16]) -> bool {
+    config_uncovered_ssh_ports(cfg, ssh_ports).is_empty()
+}
+
+/// Legacy any-port check, kept for callers that only need "some
+/// SSH entry survives". Lockout guards must use
+/// `config_allows_all_ssh_ports` instead.
+pub fn config_allows_any_ssh_port(cfg: &FirewallConfig, ssh_ports: &[u16]) -> bool {
+    if !cfg.enabled || cfg.input_policy == "accept" || ssh_ports.is_empty() {
+        return true;
+    }
+    config_uncovered_ssh_ports(cfg, ssh_ports).len() < ssh_ports.len()
 }
 
 /// Explicit warnings for enabled rules / local forwards whose
@@ -1119,12 +1163,16 @@ fn render_rate_limit_action(
     // the v4 meter, v6-source only v6, any-source needs both
     // (a v4 packet never matches the ip6 meter line and vice
     // versa, then falls through to the accept line).
+    // IPv6 meters aggregate by /64: a host normally owns the
+    // whole /64 and can rotate privacy addresses inside it, so a
+    // per-address bucket is trivially bypassed. IPv4 stays
+    // per-address (a /32 is the host; NAT sharing is inherent).
     let families: &[(&str, &str)] = if prefix.contains("ip6 saddr") {
-        &[("v6", "ip6 saddr")]
+        &[("v6", "ip6 saddr & ffff:ffff:ffff:ffff::")]
     } else if prefix.contains("ip saddr") {
         &[("v4", "ip saddr")]
     } else {
-        &[("v4", "ip saddr"), ("v6", "ip6 saddr")]
+        &[("v4", "ip saddr"), ("v6", "ip6 saddr & ffff:ffff:ffff:ffff::")]
     };
     let mut out: Vec<String> = families
         .iter()
@@ -1335,6 +1383,32 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
         cfg.input_policy
     ));
     out.push_str("    iifname \"lo\" accept\n");
+    // Anti-spoof: a packet arriving on a real interface claiming
+    // a local source address is forged (or misrouted anycast).
+    // Without this, a container / LAN peer spoofing the host IP
+    // matches source-restricted rules (SSH allowlist) verbatim.
+    // Same-node relay traffic is unaffected: DNAT'd packets keep
+    // the external relay source; locally originated traffic to
+    // the host's own addresses arrives via lo (accepted above).
+    // Placed before established so a spoofed tuple cannot ride
+    // an existing conntrack entry either.
+    out.push_str("    fib saddr type local iifname != \"lo\" counter drop comment \"flyx_antispoof\"\n");
+    if cfg.allow_icmp {
+        // Ping only, per-source metered (v6 by /64 like rule rate
+        // limits): the old blanket `ip protocol icmp accept` also
+        // admitted timestamp / address-mask / redirect types, and
+        // unlimited echo is a free reflection/amplification and
+        // scan surface. Placed BEFORE established: conntrack
+        // treats repeated echo requests with one ICMP id as an
+        // established flow, so a meter below established never
+        // fires (verified in netns). Essential error/PMTUD types
+        // below stay unmetered — dropping those blackholes real
+        // traffic.
+        out.push_str("    ip protocol icmp icmp type { echo-request, echo-reply } meter icmp_echo_v4 { ip saddr limit rate over 5/second burst 10 packets } drop\n");
+        out.push_str("    ip protocol icmp icmp type { echo-request, echo-reply } accept\n");
+        out.push_str("    ip6 nexthdr icmpv6 icmpv6 type { echo-request, echo-reply } meter icmp_echo_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 5/second burst 10 packets } drop\n");
+        out.push_str("    ip6 nexthdr icmpv6 icmpv6 type { echo-request, echo-reply } accept\n");
+    }
     out.push_str("    ct state established,related accept\n");
     out.push_str("    ct state invalid drop\n");
     // Essential IPv6 NDP / PMTU / error ICMPv6 + link-local DHCPv6 client,
@@ -1343,10 +1417,6 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
     out.push_str("    ip6 nexthdr icmpv6 icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, mld-listener-query, mld-listener-report, mld-listener-done } accept\n");
     out.push_str("    ip6 saddr fe80::/10 udp dport 546 accept\n");
     out.push_str("    ip protocol icmp icmp type { destination-unreachable, time-exceeded, parameter-problem } accept\n");
-    if cfg.allow_icmp {
-        out.push_str("    ip protocol icmp accept\n");
-        out.push_str("    ip6 nexthdr icmpv6 icmpv6 type { echo-request, echo-reply } accept\n");
-    }
     if !enabled_lfs.is_empty() {
         out.push_str(&format!(
             "    ct mark {FLYX_FW_REDIRECT_MARK} ct status dnat accept\n"
@@ -1503,6 +1573,13 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
         "    type filter hook forward priority filter + 5; policy {};\n",
         cfg.forward_policy
     ));
+    // Anti-spoof on forwarded traffic too: an external packet
+    // claiming a local source must not be relayed onward (it
+    // would bypass next-hop source restrictions that trust this
+    // node's addresses). Genuine relay/DNAT flows keep their
+    // external source; container egress sources are bridge
+    // addresses, not local ones.
+    out.push_str("    fib saddr type local iifname != \"lo\" counter drop comment \"flyx_antispoof\"\n");
     if cfg.mss_clamp > 0 {
         // Clamp ONLY downward (`size > N`) and scope to FLYX DNAT flows
         // so Docker container forwards are untouched. IPv6 headers are
@@ -1724,7 +1801,7 @@ mod tests {
             "tcp dport 52021 ct state new meter rl_fw_0_v4 { ip saddr limit rate over 10/minute burst 5 packets } drop"
         ), "{script}");
         assert!(script.contains(
-            "tcp dport 52021 ct state new meter rl_fw_0_v6 { ip6 saddr limit rate over 10/minute burst 5 packets } drop"
+            "tcp dport 52021 ct state new meter rl_fw_0_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 10/minute burst 5 packets } drop"
         ));
         assert!(script.contains("tcp dport 52021 ct state new accept"));
         assert!(!script.contains("limit name"));
@@ -1792,6 +1869,62 @@ mod tests {
             ..Default::default()
         };
         assert!(!config_allows_any_ssh_port(&empty_node_ssh, &[22]));
+
+        // ALL detected ports must be covered: covering one of two
+        // sshd ports is a lockout for whoever uses the other.
+        let mut two = FirewallConfig {
+            enabled: true,
+            input_policy: "drop".into(),
+            rules: vec![sample_ssh_rule(52021)],
+            ..Default::default()
+        };
+        assert!(config_allows_any_ssh_port(&two, &[22, 52021]));
+        assert!(!config_allows_all_ssh_ports(&two, &[22, 52021]));
+        assert_eq!(config_uncovered_ssh_ports(&two, &[22, 52021]), vec![22]);
+        two.rules[0].port = "22,52021".into();
+        assert!(config_allows_all_ssh_ports(&two, &[22, 52021]));
+        assert!(config_uncovered_ssh_ports(&two, &[22, 52021]).is_empty());
+    }
+
+    #[test]
+    fn render_antispoof_icmp_narrowing_and_v6_meter_64() {
+        let plan = FirewallPlan {
+            config: FirewallConfig {
+                enabled: true,
+                input_policy: "drop".into(),
+                forward_policy: "drop".into(),
+                allow_icmp: true,
+                rules: vec![sample_ssh_rule(22)],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let script = render_firewall_script(&plan).unwrap();
+        // Anti-spoof in both input and forward, before established.
+        assert_eq!(
+            script.matches("fib saddr type local iifname != \"lo\"").count(),
+            2,
+            "{script}"
+        );
+        let antispoof_at = script.find("fib saddr type local").unwrap();
+        let established_at = script.find("ct state established").unwrap();
+        assert!(antispoof_at < established_at, "{script}");
+        // ICMP narrowed to echo + per-source meter; no blanket accept.
+        assert!(!script.contains("ip protocol icmp accept"), "{script}");
+        assert!(script.contains(
+            "icmp type { echo-request, echo-reply } meter icmp_echo_v4 { ip saddr limit rate over 5/second"
+        ), "{script}");
+        assert!(script.contains("meter icmp_echo_v6 { ip6 saddr & ffff:ffff:ffff:ffff::"), "{script}");
+        // SSH rate-limit v6 meter aggregates by /64.
+        assert!(script.contains(
+            "meter rl_fw_0_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 10/minute"
+        ), "{script}");
+        // allow_icmp=false: no echo opening at all, PMTUD stays.
+        let mut no_icmp = plan.clone();
+        no_icmp.config.allow_icmp = false;
+        let script = render_firewall_script(&no_icmp).unwrap();
+        assert!(!script.contains("echo-request, echo-reply } meter"), "{script}");
+        assert!(script.contains("destination-unreachable"), "{script}");
     }
 
     #[test]

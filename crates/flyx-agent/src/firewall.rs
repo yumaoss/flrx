@@ -1,13 +1,13 @@
 use crate::config::write_file_atomic;
 use crate::nft_forward::{
-    chain_rule_counts, listing_matches_expected_script, NftCommandExecutor,
+    chain_rule_counts, listing_matches_expected_script_exact, NftCommandExecutor,
     SystemNftExecutor,
 };
 use anyhow::{anyhow, bail, Result};
 use chrono::Utc;
 use flyx_common::crypto::constant_time_eq;
 use flyx_common::firewall::{
-    config_allows_any_ssh_port, firewall_risk_warnings, parse_cidr_or_ip, parse_port_expr,
+    config_uncovered_ssh_ports, firewall_risk_warnings, parse_cidr_or_ip, parse_port_expr,
     render_firewall_script, unresolved_source_warnings, validate_firewall_plan,
     FirewallApplyResult, FirewallConfig, FirewallHostProbe, FirewallPlan,
     MAX_CONFIRM_TIMEOUT_SECS, MIN_CONFIRM_TIMEOUT_SECS,
@@ -42,6 +42,10 @@ struct FirewallRuntime {
     confirmed_plan: Option<FirewallPlan>,
     pending: Option<PendingConfirm>,
     last_error: String,
+    /// (generation, expiry) a temporary-port reaper is already
+    /// armed for, so heartbeat background syncs do not spawn a
+    /// sleeper task per sync.
+    reaper_armed: Option<(String, i64)>,
 }
 
 #[derive(Clone)]
@@ -72,6 +76,7 @@ impl FirewallManager {
                 confirmed_plan: persisted.confirmed_plan,
                 pending: None,
                 last_error: String::new(),
+                reaper_armed: None,
             })),
             apply_mu: Arc::new(Mutex::new(())),
         }
@@ -205,6 +210,7 @@ impl FirewallManager {
         let has_firewalld_table = other_nft_tables.iter().any(|t| t == "inet firewalld");
         let (
             ssh_ports,
+            ssh_ports_source,
             docker_installed,
             docker_active,
             docker_interfaces,
@@ -214,8 +220,9 @@ impl FirewallManager {
             firewalld_installed,
             firewalld_active,
             can_takeover_external,
+            early_unit_failed,
         ) = tokio::task::spawn_blocking(move || {
-            let ssh_ports = detect_ssh_ports();
+            let (ssh_ports, ssh_ports_source) = detect_ssh_ports_with_source();
             let (docker_interfaces, other_interfaces) = scan_network_interfaces();
             let docker_installed = bin_exists(&["/usr/bin/dockerd", "/usr/local/bin/dockerd"])
                 || Path::new("/run/docker.sock").exists()
@@ -237,9 +244,14 @@ impl FirewallManager {
 
             let is_root = unsafe { libc::geteuid() } == 0;
             let can_takeover = is_root || crate::root_helper::systemd_unit().is_some();
+            // A failed early-restore unit means the boot window
+            // before the agent started was fail-open; surface it
+            // until the operator resets the unit state.
+            let early_unit_failed = systemd_unit_failed("flyx-fw-early");
 
             (
                 ssh_ports,
+                ssh_ports_source,
                 docker_installed,
                 docker_active,
                 docker_interfaces,
@@ -249,16 +261,19 @@ impl FirewallManager {
                 firewalld_installed,
                 firewalld_active,
                 can_takeover,
+                early_unit_failed,
             )
         })
         .await
         .unwrap_or_else(|_| {
             (
                 vec![22],
+                "default".to_string(),
                 false,
                 false,
                 Vec::new(),
                 Vec::new(),
+                false,
                 false,
                 false,
                 false,
@@ -266,6 +281,15 @@ impl FirewallManager {
                 false,
             )
         });
+
+        if early_unit_failed {
+            let msg = "开机早期防火墙恢复单元 flyx-fw-early 处于 failed 状态（开机至 agent 启动窗口未受早期规则保护，当前表由 agent 恢复/对账兜底；修复后 systemctl reset-failed flyx-fw-early）";
+            if probe_error.is_empty() {
+                probe_error = msg.to_string();
+            } else if !probe_error.contains(msg) {
+                probe_error = format!("{probe_error}; {msg}");
+            }
+        }
 
         // External flush self-heal: a confirmed enabled plan whose table
         // vanished (or was flushed empty) is re-applied on probe, so the
@@ -333,6 +357,13 @@ impl FirewallManager {
             confirm_token,
             rollback_at_ms,
             ssh_ports,
+            ssh_ports_source,
+            confirmed_ssh_ports: rt
+                .confirmed_plan
+                .as_ref()
+                .filter(|p| p.config.enabled)
+                .map(|p| p.ssh_ports.clone())
+                .unwrap_or_default(),
             docker_installed,
             docker_active,
             docker_interfaces,
@@ -427,6 +458,7 @@ impl FirewallManager {
                         rt.last_error = format!("{}；{w}", rt.last_error);
                     }
                 }
+                self.arm_reaper_for_confirmed().await;
                 (true, None)
             }
             Err(e) => {
@@ -497,6 +529,10 @@ impl FirewallManager {
     /// confirmed/pending justification is deleted, even while the
     /// panel is disconnected.
     pub async fn reconcile_periodic(&self) {
+        // Expired temporary openings are reclaimed here too, so a
+        // missed/dead reaper task cannot leave an iperf opening
+        // live until the next panel sync.
+        self.reclaim_expired_temporary(None).await;
         // Cheap presence/permission gate first so hosts without
         // nftables or without the table stay quiet.
         match self.executor.run(None, &["list", "tables"]).await {
@@ -551,29 +587,67 @@ impl FirewallManager {
         // for the lockout guard): managed-port rendering subtracts
         // them and risk warnings name them. Agent detection wins
         // over a stale panel-supplied list.
-        let detected_ssh_ports: Vec<u16> = if plan.config.enabled {
-            tokio::task::spawn_blocking(detect_ssh_ports)
-                .await
-                .unwrap_or_else(|_| vec![22])
-        } else {
-            Vec::new()
-        };
+        let (detected_ssh_ports, ssh_ports_source): (Vec<u16>, String) =
+            if plan.config.enabled {
+                tokio::task::spawn_blocking(detect_ssh_ports_with_source)
+                    .await
+                    .unwrap_or_else(|_| (vec![22], "default".to_string()))
+            } else {
+                (Vec::new(), String::new())
+            };
         if !detected_ssh_ports.is_empty() {
             plan.ssh_ports = detected_ssh_ports.clone();
         }
         if plan.config.enabled && plan.config.input_policy == "drop" && !ssh_waiver {
-            let ssh_ports = &detected_ssh_ports;
-            if !config_allows_any_ssh_port(&plan.config, ssh_ports) {
-                let list: Vec<String> = ssh_ports.iter().map(|p| p.to_string()).collect();
+            // ALL detected SSH ports must be covered, not any one:
+            // sshd may listen on several and the operator's entry
+            // may be the uncovered one.
+            let uncovered = config_uncovered_ssh_ports(&plan.config, &detected_ssh_ports);
+            if !uncovered.is_empty() {
+                let list: Vec<String> =
+                    detected_ssh_ports.iter().map(|p| p.to_string()).collect();
+                let missing: Vec<String> =
+                    uncovered.iter().map(|p| p.to_string()).collect();
                 let unresolved = unresolved_source_warnings(&plan.config);
                 bail!(
-                    "安全拦截：当前防火墙规则未放行检测到的 SSH 端口（{}），为防止锁死已拒绝应用{}；请先添加 SSH 放行规则或修复引用节点 IP",
+                    "安全拦截：当前防火墙规则未放行全部检测到的 SSH 端口（检测到 {}，来源 {}，未覆盖 {}），为防止锁死已拒绝应用{}；请先添加 SSH 放行规则或修复引用节点 IP",
                     list.join(", "),
+                    ssh_ports_source,
+                    missing.join(", "),
                     if unresolved.is_empty() {
                         String::new()
                     } else {
                         format!("（{}）", unresolved.join("；"))
                     }
+                );
+            }
+        }
+        // Background sync pauses when the SSH port set changed
+        // under the confirmed plan (sshd moved / socket unit
+        // changed / detection source flipped): silently re-applying
+        // could lock out the new entry or keep a stale opening,
+        // and only an interactive apply+confirm should adopt the
+        // new set as the baseline. An empty confirmed set (plan
+        // persisted by an older agent) is an unknown baseline and
+        // is adopted without pausing, so upgrades do not strand
+        // every node. The panel mirrors this check on the probe
+        // and the paused last_error drives the firewall_error
+        // notification.
+        if plan.config.enabled && !plan.require_confirm {
+            let confirmed_ssh: Vec<u16> = {
+                let rt = self.runtime.lock().await;
+                rt.confirmed_plan
+                    .as_ref()
+                    .filter(|p| p.config.enabled)
+                    .map(|p| p.ssh_ports.clone())
+                    .unwrap_or_default()
+            };
+            if ssh_port_set_changed(&confirmed_ssh, &detected_ssh_ports) {
+                bail!(
+                    "检测到 SSH 端口集已变更（已确认 {:?} → 当前 {:?}，来源 {}），已暂停免确认后台同步；请在防火墙页核对 SSH 规则后手动应用并确认",
+                    confirmed_ssh,
+                    detected_ssh_ports,
+                    ssh_ports_source
                 );
             }
         }
@@ -612,38 +686,47 @@ impl FirewallManager {
             }
         };
 
-        // Disabling firewall: cancel any pending rollback, delete table, persist disabled state.
+        // Disabling firewall: persist the disabled state FIRST,
+        // then delete the table. The old order (kernel first)
+        // diverged on persist failure: table gone now, old
+        // confirmed plan resurrected on restart. Persist-first
+        // failure changes nothing; a kernel-delete failure
+        // restores the old persisted snapshot and reports.
         if !plan.config.enabled {
-            self.executor
-                .run(Some(&script), &["-f", "-"])
-                .await
-                .map_err(|e| anyhow!("关闭防火墙失败: {e}"))?;
+            let old_persisted = {
+                let rt = self.runtime.lock().await;
+                PersistedFirewallState {
+                    confirmed_plan: rt.confirmed_plan.clone(),
+                }
+            };
+            persist_state(
+                &self.state_path,
+                &PersistedFirewallState {
+                    confirmed_plan: Some(plan.clone()),
+                },
+            )
+            .map_err(|e| anyhow!("关闭防火墙失败（持久化禁用状态失败，内核规则未改动）: {e}"))?;
+            if let Err(e) = self.executor.run(Some(&script), &["-f", "-"]).await {
+                let restore = persist_state(&self.state_path, &old_persisted);
+                let msg = match restore {
+                    Ok(()) => format!(
+                        "关闭防火墙失败（删除 flyx_fw 表失败，已恢复旧持久化状态，规则仍在生效）: {e}"
+                    ),
+                    Err(re) => format!(
+                        "关闭防火墙失败且恢复旧持久化状态失败（degraded：内核旧规则仍在生效，重启后将按禁用状态清理）: {e}；恢复失败: {re}"
+                    ),
+                };
+                self.runtime.lock().await.last_error = msg.clone();
+                bail!("{msg}");
+            }
             let mut rt = self.runtime.lock().await;
             if let Some(old) = rt.pending.take() {
                 old.abort_handle.abort();
             }
             rt.confirmed_plan = Some(plan);
+            rt.reaper_armed = None;
             rt.last_error.clear();
-            let snapshot = PersistedFirewallState {
-                confirmed_plan: rt.confirmed_plan.clone(),
-            };
-            let generation = snapshot
-                .confirmed_plan
-                .as_ref()
-                .map(|p| p.generation.clone())
-                .unwrap_or_default();
-            let next_expiry = snapshot.confirmed_plan.as_ref().and_then(|p| {
-                p.managed_ports
-                    .iter()
-                    .map(|mp| mp.expires_at_ms)
-                    .filter(|e| *e > 0)
-                    .min()
-            });
             drop(rt);
-            persist_state(&self.state_path, &snapshot)?;
-            if let Some(expires_at_ms) = next_expiry {
-                self.spawn_temporary_port_reaper(generation, expires_at_ms);
-            }
             return Ok(FirewallApplyResult {
                 applied: true,
                 pending_confirm: false,
@@ -685,22 +768,60 @@ impl FirewallManager {
                     }
                 }
             }
-            self.executor
-                .run(Some(&script), &["-f", "-"])
-                .await
-                .map_err(|e| anyhow!("应用防火墙规则失败: {e}"))?;
+            // Persist FIRST, then apply to the kernel. The old
+            // order diverged on persist failure (new rules live,
+            // old plan resurrected on restart, reported as a
+            // plain failure). Background sync only re-applies the
+            // already-confirmed config, so a crash between persist
+            // and kernel apply self-heals on restart/reconcile
+            // with the intended plan; a kernel failure restores
+            // the old persisted snapshot before reporting.
+            let old_persisted = {
+                let rt = self.runtime.lock().await;
+                PersistedFirewallState {
+                    confirmed_plan: rt.confirmed_plan.clone(),
+                }
+            };
+            persist_state(
+                &self.state_path,
+                &PersistedFirewallState {
+                    confirmed_plan: Some(plan.clone()),
+                },
+            )
+            .map_err(|e| {
+                anyhow!("后台同步防火墙失败（持久化失败，内核规则未改动）: {e}")
+            })?;
+            if let Err(e) = self.executor.run(Some(&script), &["-f", "-"]).await {
+                let restore = persist_state(&self.state_path, &old_persisted);
+                let msg = match restore {
+                    Ok(()) => format!(
+                        "应用防火墙规则失败（已恢复旧持久化状态，旧规则仍在生效）: {e}"
+                    ),
+                    Err(re) => format!(
+                        "应用防火墙规则失败且恢复旧持久化状态失败（degraded：重启后将应用新计划，请检查磁盘）: {e}；恢复失败: {re}"
+                    ),
+                };
+                self.runtime.lock().await.last_error = msg.clone();
+                bail!("{msg}");
+            }
             let cleanup_warning = self
                 .cleanup_new_drop_flows(old_effective.as_ref(), &plan)
                 .await;
             let warning = join_warnings_opt(&[source_warning.clone(), cleanup_warning]);
-            let mut rt = self.runtime.lock().await;
-            rt.confirmed_plan = Some(plan);
-            rt.last_error = warning.clone().unwrap_or_default();
-            let snapshot = PersistedFirewallState {
-                confirmed_plan: rt.confirmed_plan.clone(),
-            };
-            drop(rt);
-            persist_state(&self.state_path, &snapshot)?;
+            let generation = plan.generation.clone();
+            let next_expiry = next_temporary_expiry(&plan);
+            {
+                let mut rt = self.runtime.lock().await;
+                rt.confirmed_plan = Some(plan);
+                rt.last_error = warning.clone().unwrap_or_default();
+            }
+            // Temporary (iperf) openings must be reclaimed at
+            // expiry even if the panel never syncs again — arm
+            // the reaper on every path that makes them live.
+            if let Some(expires_at_ms) = next_expiry {
+                self.spawn_temporary_port_reaper(generation, expires_at_ms)
+                    .await;
+            }
             return Ok(FirewallApplyResult {
                 applied: true,
                 pending_confirm: false,
@@ -767,64 +888,121 @@ impl FirewallManager {
         })
     }
 
-    /// Reclaim temporary managed openings at expiry even if the
-    /// panel never syncs again: after the deadline, if the live
-    /// confirmed plan is still the generation that carried the
-    /// temporary ports and no interactive change is pending,
-    /// re-apply it stripped. A newer sync (task heartbeat
-    /// extending the window, or task end) changes the generation
-    /// and makes this reaper a no-op.
-    fn spawn_temporary_port_reaper(&self, generation: String, expires_at_ms: i64) {
+    /// Arm the temporary-port reaper for a generation/expiry
+    /// (deduplicated: heartbeat syncs re-arming the same window
+    /// do not spawn a sleeper each time).
+    async fn spawn_temporary_port_reaper(&self, generation: String, expires_at_ms: i64) {
+        {
+            let mut rt = self.runtime.lock().await;
+            if rt.reaper_armed.as_ref() == Some(&(generation.clone(), expires_at_ms)) {
+                return;
+            }
+            rt.reaper_armed = Some((generation.clone(), expires_at_ms));
+        }
         let mgr = self.clone();
         tokio::spawn(async move {
             let now = Utc::now().timestamp_millis();
             let wait_ms = (expires_at_ms - now).clamp(0, 3_600_000) as u64 + 1000;
             tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-            let _guard = mgr.apply_mu.lock().await;
-            let stripped = {
-                let rt = mgr.runtime.lock().await;
-                if rt.pending.is_some() {
-                    return;
-                }
-                match &rt.confirmed_plan {
-                    Some(plan)
-                        if plan.generation == generation
-                            && plan
-                                .managed_ports
-                                .iter()
-                                .any(|mp| mp.expires_at_ms > 0 && mp.expires_at_ms <= Utc::now().timestamp_millis()) =>
-                    {
-                        strip_temporary_managed_ports(plan.clone())
-                    }
-                    _ => return,
-                }
-            };
-            match render_firewall_script(&stripped) {
-                Ok(script) => {
-                    if let Err(e) = mgr.executor.run(Some(&script), &["-f", "-"]).await {
-                        warn!(%e, "failed to reclaim expired temporary firewall ports");
-                        mgr.runtime.lock().await.last_error =
-                            format!("回收过期临时防火墙放行失败: {e}");
-                        return;
-                    }
-                }
-                Err(e) => {
-                    warn!(%e, "failed to render stripped firewall plan for expiry reclaim");
-                    return;
-                }
-            }
-            let snapshot = {
+            {
                 let mut rt = mgr.runtime.lock().await;
-                rt.confirmed_plan = Some(stripped);
-                PersistedFirewallState {
-                    confirmed_plan: rt.confirmed_plan.clone(),
+                if rt.reaper_armed.as_ref() == Some(&(generation.clone(), expires_at_ms)) {
+                    rt.reaper_armed = None;
                 }
-            };
-            if let Err(e) = persist_state(&mgr.state_path, &snapshot) {
-                warn!(%e, "failed to persist firewall state after expiry reclaim");
             }
-            info!("reclaimed expired temporary firewall managed ports");
+            // Retry a transient nft failure a few times; the
+            // periodic reconcile is the backstop after that.
+            for attempt in 0..3 {
+                if mgr.reclaim_expired_temporary(Some(&generation)).await {
+                    return;
+                }
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+            }
         });
+    }
+
+    /// Arm the reaper for whatever temporary openings the live
+    /// confirmed plan currently carries (confirm / rollback /
+    /// heal paths that make a plan live without a fresh sync).
+    async fn arm_reaper_for_confirmed(&self) {
+        let armed = {
+            let rt = self.runtime.lock().await;
+            rt.confirmed_plan
+                .as_ref()
+                .filter(|p| p.config.enabled)
+                .and_then(|p| next_temporary_expiry(p).map(|e| (p.generation.clone(), e)))
+        };
+        if let Some((generation, expires_at_ms)) = armed {
+            self.spawn_temporary_port_reaper(generation, expires_at_ms)
+                .await;
+        }
+    }
+
+    /// Reclaim expired temporary managed openings from the live
+    /// confirmed plan: re-apply it stripped and persist. Returns
+    /// true when nothing (left) to reclaim for the generation —
+    /// no expired entries, a newer generation superseded it, or
+    /// an interactive change is pending (confirm re-arms the
+    /// reaper, rollback restores a plan without the candidate's
+    /// temporary ports). False only on an actual reclaim failure
+    /// (surfaced in last_error), so callers may retry.
+    async fn reclaim_expired_temporary(&self, generation: Option<&str>) -> bool {
+        let _guard = self.apply_mu.lock().await;
+        let stripped = {
+            let rt = self.runtime.lock().await;
+            if rt.pending.is_some() {
+                return true;
+            }
+            match &rt.confirmed_plan {
+                Some(plan)
+                    if plan.config.enabled
+                        && generation.is_none_or(|g| plan.generation == g)
+                        && plan.managed_ports.iter().any(|mp| {
+                            mp.expires_at_ms > 0
+                                && mp.expires_at_ms <= Utc::now().timestamp_millis()
+                        }) =>
+                {
+                    strip_temporary_managed_ports(plan.clone())
+                }
+                _ => return true,
+            }
+        };
+        let script = match render_firewall_script(&stripped) {
+            Ok(script) => script,
+            Err(e) => {
+                warn!(%e, "failed to render stripped firewall plan for expiry reclaim");
+                self.runtime.lock().await.last_error =
+                    format!("回收过期临时防火墙放行失败（渲染）: {e}");
+                return false;
+            }
+        };
+        if let Err(e) = self.executor.run(Some(&script), &["-f", "-"]).await {
+            warn!(%e, "failed to reclaim expired temporary firewall ports");
+            self.runtime.lock().await.last_error =
+                format!("回收过期临时防火墙放行失败: {e}");
+            return false;
+        }
+        let snapshot = {
+            let mut rt = self.runtime.lock().await;
+            rt.confirmed_plan = Some(stripped);
+            PersistedFirewallState {
+                confirmed_plan: rt.confirmed_plan.clone(),
+            }
+        };
+        if let Err(e) = persist_state(&self.state_path, &snapshot) {
+            // Kernel + runtime are already stripped and the
+            // persisted plan never carried temporary ports, so a
+            // restart cannot resurrect them; still surface the
+            // persist failure instead of logging it away.
+            warn!(%e, "failed to persist firewall state after expiry reclaim");
+            self.runtime.lock().await.last_error =
+                format!("回收过期临时放行后持久化失败（临时放行已回收，重启不会恢复）: {e}");
+            return false;
+        }
+        info!("reclaimed expired temporary firewall managed ports");
+        true
     }
 
     pub async fn confirm(&self, token: &str) -> Result<flyx_common::firewall::FirewallConfig> {
@@ -895,6 +1073,12 @@ impl FirewallManager {
                 rt.last_error.clear();
             }
         }
+        drop(rt);
+        // A candidate carrying temporary (iperf) openings only
+        // becomes reclaimable once confirmed; arm the reaper now
+        // (an expiry already past during the confirm window
+        // reclaims ~1s later).
+        self.arm_reaper_for_confirmed().await;
         info!("host firewall configuration confirmed and persisted");
         Ok(confirmed_cfg)
     }
@@ -933,6 +1117,8 @@ impl FirewallManager {
         if let Some(w) = cleanup_warning {
             rt.last_error = w;
         }
+        drop(rt);
+        self.arm_reaper_for_confirmed().await;
         info!("host firewall rolled back to previous confirmed state");
         Ok(true)
     }
@@ -983,6 +1169,8 @@ impl FirewallManager {
                         rt.last_error = cleanup_warning.unwrap_or_else(|| {
                             "防火墙变更超时未确认，已自动回滚至上一次确认状态".to_string()
                         });
+                        drop(rt);
+                        self.arm_reaper_for_confirmed().await;
                         return;
                     }
                     Err(e) => {
@@ -1353,6 +1541,49 @@ fn external_still_active_reason(
     }
 }
 
+/// Whether the listing carries a `flyx_managed_restricted` rule
+/// whose dport expression overlaps `port_expr` (single port,
+/// range, or `{ a, b-c }` set as nft lists them).
+fn listing_restricted_port_present(listing: &str, port_expr: &str) -> bool {
+    let Ok(want) = parse_port_expr(port_expr) else {
+        return false;
+    };
+    for line in listing.lines() {
+        if !line.contains("flyx_managed_restricted") {
+            continue;
+        }
+        let Some(rest) = line.split("dport ").nth(1) else {
+            continue;
+        };
+        let expr = rest
+            .trim()
+            .trim_start_matches('{')
+            .split(['}', ' '])
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(',');
+        // Set form lists several items; check each comma item in
+        // the brace group too.
+        let mut candidates: Vec<&str> = vec![expr];
+        if rest.trim_start().starts_with('{') {
+            if let Some(group) = rest.split('}').next() {
+                candidates.extend(group.split(',').map(|x| x.trim().trim_start_matches('{').trim()));
+            }
+        }
+        for cand in candidates {
+            if let Ok(ranges) = parse_port_expr(cand) {
+                if ranges.iter().any(|r| {
+                    want.iter()
+                        .any(|w| r.start <= w.end && w.start <= r.end)
+                }) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Pure core of the flyx_fw health check (see
 /// `flyx_fw_table_healthy_for`).
 fn flyx_fw_listing_healthy(listing: &str, plan: Option<&FirewallPlan>) -> bool {
@@ -1377,11 +1608,57 @@ fn flyx_fw_listing_healthy(listing: &str, plan: Option<&FirewallPlan>) -> bool {
                 }
                 false
             };
-            return counts.contains_key("input")
+            // Exact rule-count match, not live >= expected: an
+            // extra live rule (expired temporary opening not yet
+            // reclaimed, externally added accept) is not the
+            // confirmed protection either, and must trigger
+            // heal/reclaim instead of reading healthy. The table
+            // is exclusively ours (render flushes it atomically)
+            // and nft lists one rule per line, so counts are
+            // directly comparable (verified against real nft
+            // listings on the build machine).
+            if !(counts.contains_key("input")
                 && counts.contains_key("forward")
                 && policy_ok("input", &plan.config.input_policy)
                 && policy_ok("forward", &plan.config.forward_policy)
-                && listing_matches_expected_script(listing, &script);
+                && listing_matches_expected_script_exact(listing, &script))
+            {
+                return false;
+            }
+            // Temporary openings checked by identity, not just
+            // count: an expired restricted port still present in
+            // the listing (count could coincidentally match if
+            // another rule vanished) is unhealthy; a live
+            // unexpired one must be present.
+            let now_ms = Utc::now().timestamp_millis();
+            for mp in &plan.managed_ports {
+                if mp.expires_at_ms == 0 {
+                    continue;
+                }
+                let present = listing_restricted_port_present(listing, &mp.port);
+                if mp.expires_at_ms <= now_ms && present {
+                    return false;
+                }
+                // A TCP-only temporary port colliding with a
+                // sensitive port renders nothing by design
+                // (subtraction); do not heal-loop over it.
+                let subtracted_away = mp.protocol == "tcp"
+                    && parse_port_expr(&mp.port).is_ok_and(|ranges| {
+                        let sensitive =
+                            flyx_common::firewall::sensitive_tcp_ports(&plan.ssh_ports);
+                        ranges.iter().all(|r| {
+                            (r.start..=r.end).all(|port| sensitive.contains(&port))
+                        })
+                    });
+                if mp.expires_at_ms > now_ms
+                    && !mp.allow_sources.is_empty()
+                    && !present
+                    && !subtracted_away
+                {
+                    return false;
+                }
+            }
+            return true;
         }
     }
     let counts = chain_rule_counts(listing);
@@ -1856,59 +2133,117 @@ pub fn parse_sshd_t_ports(output: &str) -> Vec<u16> {
     parse_sshd_config_ports(output)
 }
 
-fn detect_ssh_ports() -> Vec<u16> {
-    let mut ports = BTreeSet::new();
-    // 0. `sshd -T` effective config (authoritative: resolves
-    // Include, multiple Port lines and defaults). May fail as
-    // the non-root agent (host keys / privilege-separation dir);
-    // the config-file and socket parses below are the fallback,
-    // and all sources are unioned so a socket-activated port is
-    // never missed either.
+/// Combine SSH port sources. `sshd -T` (effective config:
+/// Include, multiple Port lines and defaults resolved by sshd
+/// itself) is authoritative when it succeeds — config-file Port
+/// lines it does not report are stale leftovers (a file sshd no
+/// longer includes, an overridden drop-in) and must not widen
+/// the lockout guard's required set or keep a dead opening
+/// alive. An active ssh.socket still unions in both cases:
+/// socket activation listens where systemd says, whatever sshd
+/// config claims. Without sshd -T, the config-file union is the
+/// fallback. The returned label names the source so a surprising
+/// port can be judged real vs leftover.
+fn combine_ssh_port_sources(
+    sshd_t: Option<Vec<u16>>,
+    config: Vec<u16>,
+    socket: Vec<u16>,
+) -> (Vec<u16>, String) {
+    let socket_set: BTreeSet<u16> = socket.into_iter().filter(|p| *p > 0).collect();
+    if let Some(effective) = sshd_t.filter(|v| !v.is_empty()) {
+        let mut ports: BTreeSet<u16> = effective.into_iter().filter(|p| *p > 0).collect();
+        let extra_socket = socket_set.iter().any(|p| !ports.contains(p));
+        ports.extend(socket_set);
+        let source = if extra_socket {
+            "sshd -T+socket"
+        } else {
+            "sshd -T"
+        };
+        return (ports.into_iter().collect(), source.to_string());
+    }
+    let mut ports: BTreeSet<u16> = config.into_iter().filter(|p| *p > 0).collect();
+    let had_socket = !socket_set.is_empty();
+    ports.extend(socket_set);
+    if ports.is_empty() {
+        return (vec![22], "default".to_string());
+    }
+    let source = if had_socket { "config+socket" } else { "config" };
+    (ports.into_iter().collect(), source.to_string())
+}
+
+/// Whether the live SSH port set differs from the confirmed
+/// plan's baseline. An empty baseline (plan persisted by an
+/// older agent that did not record it) is unknown, not a change.
+fn ssh_port_set_changed(confirmed: &[u16], detected: &[u16]) -> bool {
+    if confirmed.is_empty() {
+        return false;
+    }
+    let a: BTreeSet<u16> = confirmed.iter().copied().collect();
+    let b: BTreeSet<u16> = detected.iter().copied().collect();
+    a != b
+}
+
+/// Earliest temporary-opening expiry in a plan, if any.
+fn next_temporary_expiry(plan: &FirewallPlan) -> Option<i64> {
+    plan.managed_ports
+        .iter()
+        .map(|mp| mp.expires_at_ms)
+        .filter(|e| *e > 0)
+        .min()
+}
+
+fn detect_ssh_ports_with_source() -> (Vec<u16>, String) {
+    // 0. `sshd -T` effective config. May fail as the non-root
+    // agent (host keys / privilege-separation dir); the
+    // config-file and socket parses below are the fallback.
+    let mut sshd_t: Option<Vec<u16>> = None;
     if let Some(mut cmd) = crate::privs::helper_std("sshd", crate::privs::MASK_NONE) {
         if let Ok(out) = cmd.args(["-T", "-f", "/etc/ssh/sshd_config"]).output() {
             if out.status.success() {
-                ports.extend(parse_sshd_t_ports(&String::from_utf8_lossy(&out.stdout)));
+                sshd_t = Some(parse_sshd_t_ports(&String::from_utf8_lossy(&out.stdout)));
             }
         }
     }
-    // 1. sshd_config.d/*.conf (loaded first on Debian/Ubuntu OpenSSH)
-    if let Ok(rd) = std::fs::read_dir("/etc/ssh/sshd_config.d") {
-        let mut files: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("conf"))
-            .collect();
-        files.sort();
-        for f in files {
-            if let Ok(content) = std::fs::read_to_string(&f) {
-                ports.extend(parse_sshd_config_ports(&content));
+    // 1. sshd_config.d/*.conf + main config (fallback union).
+    let mut config_ports = BTreeSet::new();
+    if sshd_t.as_ref().is_none_or(|v| v.is_empty()) {
+        if let Ok(rd) = std::fs::read_dir("/etc/ssh/sshd_config.d") {
+            let mut files: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("conf"))
+                .collect();
+            files.sort();
+            for f in files {
+                if let Ok(content) = std::fs::read_to_string(&f) {
+                    config_ports.extend(parse_sshd_config_ports(&content));
+                }
             }
         }
+        if let Ok(content) = std::fs::read_to_string("/etc/ssh/sshd_config") {
+            config_ports.extend(parse_sshd_config_ports(&content));
+        }
     }
-    // 2. Main /etc/ssh/sshd_config
-    if let Ok(content) = std::fs::read_to_string("/etc/ssh/sshd_config") {
-        ports.extend(parse_sshd_config_ports(&content));
-    }
-    // 3. Ubuntu 22.10+/24.04 systemd socket-activated ssh.socket
+    // 2. Ubuntu 22.10+/24.04 systemd socket-activated ssh.socket
+    let mut socket_ports = Vec::new();
     if let Some(mut cmd) = crate::privs::helper_std("systemctl", crate::privs::MASK_NONE) {
         if let Ok(out) = cmd
             .args(["show", "-p", "Listen", "ssh.socket", "sshd.socket"])
             .output()
         {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout);
-                let sock_ports = parse_systemd_ssh_socket_ports(&s);
-                // If ssh.socket is active and specifies ports, include them.
-                if systemd_unit_active("ssh.socket") || systemd_unit_active("sshd.socket") {
-                    ports.extend(sock_ports);
-                }
+            if out.status.success()
+                && (systemd_unit_active("ssh.socket") || systemd_unit_active("sshd.socket"))
+            {
+                socket_ports =
+                    parse_systemd_ssh_socket_ports(&String::from_utf8_lossy(&out.stdout));
             }
         }
     }
-    if ports.is_empty() {
-        ports.insert(22);
-    }
-    ports.into_iter().collect()
+    combine_ssh_port_sources(
+        sshd_t,
+        config_ports.into_iter().collect(),
+        socket_ports,
+    )
 }
 
 fn scan_network_interfaces() -> (Vec<String>, Vec<String>) {
@@ -1938,6 +2273,15 @@ fn scan_network_interfaces() -> (Vec<String>, Vec<String>) {
 
 fn bin_exists(paths: &[&str]) -> bool {
     paths.iter().any(|p| Path::new(p).is_file())
+}
+
+fn systemd_unit_failed(unit: &str) -> bool {
+    let Some(mut cmd) = crate::privs::helper_std("systemctl", crate::privs::MASK_NONE) else {
+        return false;
+    };
+    cmd.args(["is-failed", "--quiet", unit])
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 fn systemd_unit_active(unit: &str) -> bool {
@@ -1977,6 +2321,7 @@ mod tests {
         tables_output: Arc<StdMutex<String>>,
         table_listing: Arc<StdMutex<String>>,
         list_tables_error: Arc<StdMutex<Option<String>>>,
+        fail_apply_once: Arc<StdMutex<bool>>,
     }
 
     impl FakeNft {
@@ -1991,6 +2336,7 @@ mod tests {
                     "table inet flyx_fw {\n chain input {\n }\n}\n".into(),
                 )),
                 list_tables_error: Arc::new(StdMutex::new(None)),
+                fail_apply_once: Arc::new(StdMutex::new(false)),
             }
         }
     }
@@ -2008,9 +2354,16 @@ mod tests {
             let tables_output = self.tables_output.clone();
             let table_listing = self.table_listing.clone();
             let list_tables_error = self.list_tables_error.clone();
+            let fail_apply_once = self.fail_apply_once.clone();
             Box::pin(async move {
                 if let Some(err) = fail_next.lock().unwrap().take() {
                     bail!("{err}");
+                }
+                if args_vec == ["-f", "-"]
+                    && input.contains("chain input")
+                    && std::mem::take(&mut *fail_apply_once.lock().unwrap())
+                {
+                    bail!("nft: simulated apply failure");
                 }
                 scripts.lock().unwrap().push((args_vec.clone(), input));
                 if args_vec == ["-v"] {
@@ -2460,6 +2813,216 @@ Match User backup
                 .iter()
                 .any(|(_, input)| input.contains("delete table inet flyx_fw")),
             "residual forward-drop table must be deleted"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ssh_source_combination_and_change_detection() {
+        // sshd -T authoritative: stale config Port not unioned.
+        let (ports, source) =
+            combine_ssh_port_sources(Some(vec![52021]), vec![22, 52021], vec![]);
+        assert_eq!(ports, vec![52021]);
+        assert_eq!(source, "sshd -T");
+        // Active socket unions even over sshd -T.
+        let (ports, source) =
+            combine_ssh_port_sources(Some(vec![52021]), vec![22], vec![2222]);
+        assert_eq!(ports, vec![2222, 52021]);
+        assert_eq!(source, "sshd -T+socket");
+        // Fallback union + default.
+        let (ports, source) = combine_ssh_port_sources(None, vec![22], vec![2222]);
+        assert_eq!(ports, vec![22, 2222]);
+        assert_eq!(source, "config+socket");
+        let (ports, source) = combine_ssh_port_sources(Some(vec![]), vec![], vec![]);
+        assert_eq!(ports, vec![22]);
+        assert_eq!(source, "default");
+        // Change detection: empty baseline is unknown, not a change.
+        assert!(!ssh_port_set_changed(&[], &[22]));
+        assert!(!ssh_port_set_changed(&[22, 52021], &[52021, 22]));
+        assert!(ssh_port_set_changed(&[22], &[52021]));
+    }
+
+    #[test]
+    fn healthy_listing_exact_counts_and_temporary_identity() {
+        let mut plan = enabled_plan(52021, true);
+        plan.managed_ports = vec![flyx_common::firewall::FirewallManagedPort {
+            protocol: "both".into(),
+            port: "40001".into(),
+            source: "iperf:1".into(),
+            allow_sources: vec!["8.8.8.8".into()],
+            expires_at_ms: Utc::now().timestamp_millis() + 60_000,
+            ..Default::default()
+        }];
+        let script = render_firewall_script(&plan).unwrap();
+        assert!(flyx_fw_listing_healthy(&script, Some(&plan)));
+        // Extra live rule: live > expected no longer reads healthy.
+        let extra = script.replacen(
+            "chain forward {",
+            "chain input_extra {\n    tcp dport 1 accept\n  }\n  chain forward {",
+            1,
+        );
+        assert!(!flyx_fw_listing_healthy(&extra, Some(&plan)));
+        // Expired temporary still present in listing: unhealthy
+        // even though the rendered (expired-skipping) script is
+        // what a count-only check would compare against.
+        let mut expired = plan.clone();
+        expired.managed_ports[0].expires_at_ms = Utc::now().timestamp_millis() - 1000;
+        assert!(!flyx_fw_listing_healthy(&script, Some(&expired)));
+        // Unexpired temporary missing from listing: unhealthy.
+        let stripped = render_firewall_script(&strip_temporary_managed_ports(plan.clone()))
+            .unwrap();
+        assert!(!flyx_fw_listing_healthy(&stripped, Some(&plan)));
+    }
+
+    fn plan_covering_common_ssh(require_confirm: bool) -> FirewallPlan {
+        let mut plan = enabled_plan(52021, require_confirm);
+        plan.config.rules.push(FirewallRule {
+            id: "ssh22".into(),
+            enabled: true,
+            action: "accept".into(),
+            protocol: "tcp".into(),
+            port: "22".into(),
+            ..Default::default()
+        });
+        plan
+    }
+
+    fn temp_managed_port(expires_at_ms: i64) -> flyx_common::firewall::FirewallManagedPort {
+        flyx_common::firewall::FirewallManagedPort {
+            protocol: "both".into(),
+            port: "40001".into(),
+            source: "iperf:1".into(),
+            allow_sources: vec!["8.8.8.8".into()],
+            expires_at_ms,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn temporary_reaper_armed_on_background_and_confirm() {
+        // Background sync path.
+        let dir = temp_dir("reaper-bg");
+        let fake = Arc::new(FakeNft::new());
+        let mgr = FirewallManager::with_executor(&dir, fake.clone());
+        apply_and_confirm(&mgr, plan_covering_common_ssh(true)).await;
+        let mut sync = plan_covering_common_ssh(false);
+        sync.generation = "g-temp".into();
+        sync.managed_ports = vec![temp_managed_port(
+            Utc::now().timestamp_millis() + 300,
+        )];
+        mgr.apply_plan(sync).await.unwrap();
+        assert!(fake
+            .scripts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, input)| input.contains("40001")));
+        tokio::time::sleep(Duration::from_millis(1800)).await;
+        {
+            let rt = mgr.runtime.lock().await;
+            assert!(
+                rt.confirmed_plan
+                    .as_ref()
+                    .unwrap()
+                    .managed_ports
+                    .iter()
+                    .all(|mp| mp.port != "40001"),
+                "expired temporary port must be reclaimed without another sync"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Confirm path.
+        let dir = temp_dir("reaper-confirm");
+        let fake = Arc::new(FakeNft::new());
+        let mgr = FirewallManager::with_executor(&dir, fake.clone());
+        let mut candidate = enabled_plan(52021, true);
+        candidate.generation = "g-temp2".into();
+        candidate.managed_ports = vec![temp_managed_port(
+            Utc::now().timestamp_millis() + 300,
+        )];
+        apply_and_confirm(&mgr, candidate).await;
+        tokio::time::sleep(Duration::from_millis(1800)).await;
+        {
+            let rt = mgr.runtime.lock().await;
+            assert!(
+                rt.confirmed_plan
+                    .as_ref()
+                    .unwrap()
+                    .managed_ports
+                    .is_empty(),
+                "confirmed temporary port must be reclaimed at expiry"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn persist_failure_divergence_is_prevented() {
+        let dir = temp_dir("persist-first");
+        let fake = Arc::new(FakeNft::new());
+        let mgr = FirewallManager::with_executor(&dir, fake.clone());
+        apply_and_confirm(&mgr, plan_covering_common_ssh(true)).await;
+
+        // Kernel apply failure after persist: old persisted
+        // snapshot restored, runtime untouched.
+        let mut sync = plan_covering_common_ssh(false);
+        sync.generation = "g2".into();
+        sync.managed_ports = vec![flyx_common::firewall::FirewallManagedPort {
+            protocol: "tcp".into(),
+            port: "443".into(),
+            source: "inbound:x".into(),
+            ..Default::default()
+        }];
+        *fake.fail_apply_once.lock().unwrap() = true;
+        let err = mgr.apply_plan(sync.clone()).await.unwrap_err();
+        assert!(err.to_string().contains("已恢复旧持久化状态"), "{err}");
+        let loaded = load_persisted_state(&dir.join("firewall-state.json"));
+        assert!(
+            loaded.confirmed_plan.as_ref().unwrap().managed_ports.is_empty(),
+            "persisted plan must be the old one after kernel failure"
+        );
+        assert!(
+            mgr.runtime
+                .lock()
+                .await
+                .confirmed_plan
+                .as_ref()
+                .unwrap()
+                .managed_ports
+                .is_empty()
+        );
+
+        // Persist failure: kernel never touched, runtime unchanged.
+        std::fs::remove_file(dir.join("firewall-state.json")).unwrap();
+        std::fs::create_dir(dir.join("firewall-state.json")).unwrap();
+        fake.scripts.lock().unwrap().clear();
+        let err = mgr.apply_plan(sync).await.unwrap_err();
+        assert!(err.to_string().contains("持久化失败"), "{err}");
+        assert!(
+            fake.scripts
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(args, _)| args != &vec!["-f".to_string(), "-".to_string()]),
+            "no kernel apply may happen when persist fails"
+        );
+
+        // Disable with persist failure: table not deleted.
+        let mut disable = plan_covering_common_ssh(false);
+        disable.config.enabled = false;
+        fake.scripts.lock().unwrap().clear();
+        assert!(mgr.apply_plan(disable).await.is_err());
+        assert!(
+            fake.scripts
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(args, input)| {
+                    args != &vec!["-f".to_string(), "-".to_string()]
+                        || !input.contains("delete table inet flyx_fw")
+                }),
+            "disable must not delete the table when persist fails (preflight -c excepted)"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

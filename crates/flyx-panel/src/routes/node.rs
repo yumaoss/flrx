@@ -2053,10 +2053,13 @@ chmod 644 "$UNIT_PATH"
 cat > /etc/systemd/system/flyx-fw-early.service <<'FLYX_FW_EARLY_UNIT_EOF'
 {fw_early_unit}FLYX_FW_EARLY_UNIT_EOF
 chmod 644 /etc/systemd/system/flyx-fw-early.service
+# Point the unit at the real data dir (fragment lives beside
+# firewall-state.json there, not necessarily the default path).
+sed -i "s|/var/lib/flyx-agent|$DATA_DIR|g" /etc/systemd/system/flyx-fw-early.service
 
 systemctl daemon-reload
 systemctl enable flyx-agent
-systemctl enable flyx-fw-early 2>/dev/null || true
+systemctl enable flyx-fw-early || echo "警告: flyx-fw-early 启用失败，开机早期防火墙恢复未生效（agent 启动恢复仍兜底）" >&2
 systemctl restart flyx-agent
 # Verify the agent is actually up as flyx-agent, not silently
 # still root or crash-looping; failure triggers the rollback.
