@@ -25,6 +25,11 @@ export const NODE_NOTIFY_EVENTS = [
     description: "每天对每台在线服务器向国内目标做一次回程 traceroute，与上次成功路径对比，跳点变化（复测确认）时提醒；不识别 CN2/163 等线路商",
   },
   {
+    key: "kernel_deprecation",
+    label: "内核弃用警告",
+    description: "内核日志出现弃用警告时提醒一次（同版本不重复），升级前需迁移配置",
+  },
+  {
     key: "kernel_error",
     label: "内核运行出错",
     description: "Xray / sing-box / Snell / Mieru 报错时提醒",

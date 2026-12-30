@@ -3824,26 +3824,48 @@ pub async fn backup_import(
                         ));
                         continue;
                     }
+                    // Version-compat gate on import/restore:
+                    // known-bad / below-minimum versions are not
+                    // imported at all. Over-maximum / prerelease
+                    // versions import but WITHOUT confirmation
+                    // (version_risk_confirmed_for reset below, like
+                    // restored firewalls stay unconfirmed): sync
+                    // stays blocked with a prompt until the admin
+                    // explicitly confirms in the kernel page, so a
+                    // backup cannot silently install an unverified
+                    // kernel version.
+                    if let crate::kernel::compat::VersionGate::Blocked(reason) =
+                        crate::kernel::compat::evaluate_version(kernel_type, version, false)
+                    {
+                        skipped_sensitive.push(skipped_entry(
+                            "node_kernel",
+                            &format!("{kernel_type} {version}"),
+                            &format!("{reason}，未导入"),
+                        ));
+                        continue;
+                    }
                     let enabled = nk.get("enabled").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
                     let created_time = nk.get("createdTime").and_then(|v| v.as_i64()).filter(|&v| v > 0).unwrap_or(now);
 
                     let res = if id > 0 {
                         tx.execute(
-                            "INSERT INTO node_kernel (id, node_id, kernel_type, version, enabled, created_time, updated_time)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                            "INSERT INTO node_kernel (id, node_id, kernel_type, version, enabled, version_risk_confirmed_for, created_time, updated_time)
+                             VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7)
                              ON CONFLICT(node_id, kernel_type) DO UPDATE SET
                                 version = excluded.version,
                                 enabled = excluded.enabled,
+                                version_risk_confirmed_for = '',
                                 updated_time = excluded.updated_time",
                             params![id, node_id, kernel_type, version, enabled, created_time, now],
                         )
                     } else {
                         tx.execute(
-                            "INSERT INTO node_kernel (node_id, kernel_type, version, enabled, created_time, updated_time)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                            "INSERT INTO node_kernel (node_id, kernel_type, version, enabled, version_risk_confirmed_for, created_time, updated_time)
+                             VALUES (?1, ?2, ?3, ?4, '', ?5, ?6)
                              ON CONFLICT(node_id, kernel_type) DO UPDATE SET
                                 version = excluded.version,
                                 enabled = excluded.enabled,
+                                version_risk_confirmed_for = '',
                                 updated_time = excluded.updated_time",
                             params![node_id, kernel_type, version, enabled, created_time, now],
                         )

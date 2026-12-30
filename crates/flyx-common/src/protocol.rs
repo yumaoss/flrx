@@ -455,6 +455,25 @@ pub struct KernelControlRequest {
     pub lines: usize,
 }
 
+/// One kernel-log deprecation warning the agent parsed out of the
+/// kernel's own output (e.g. sing-box `legacy DNS servers is
+/// deprecated in sing-box 1.12.0 and will be removed in sing-box
+/// 1.14.0`). Structured, not raw log text: the agent normalizes and
+/// truncates every field before it leaves the node, and the panel
+/// re-validates/caps on ingest. `feature` is the dedupe identity
+/// (same kernel + same feature notifies once per kernel version).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct DeprecationWarning {
+    #[serde(default)]
+    pub feature: String,
+    #[serde(rename = "deprecatedIn", default, skip_serializing_if = "String::is_empty")]
+    pub deprecated_in: String,
+    #[serde(rename = "removedIn", default, skip_serializing_if = "String::is_empty")]
+    pub removed_in: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct KernelState {
     #[serde(rename = "type")]
@@ -471,6 +490,21 @@ pub struct KernelState {
     pub started_at: i64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub logs: Vec<String>,
+    /// Measured binary version: the agent runs the kernel's own
+    /// version command (fixed argv, timeout) and reports what the
+    /// binary says, `"unknown"` when the probe timed out or the
+    /// output did not parse. Empty = old agent that never probes
+    /// (panel shows 未上报, distinct from an honest unknown).
+    #[serde(rename = "binaryVersion", default, skip_serializing_if = "String::is_empty")]
+    pub binary_version: String,
+    /// Deprecation warnings parsed from this kernel's log output,
+    /// deduplicated agent-side by feature. Empty for old agents.
+    #[serde(
+        rename = "deprecationWarnings",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub deprecation_warnings: Vec<DeprecationWarning>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

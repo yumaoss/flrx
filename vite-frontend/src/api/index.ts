@@ -1322,6 +1322,8 @@ export const installKernel = (data: {
   nodeId: number;
   kernelType: string;
   version: string;
+  /** Explicit confirmation for over-verified-max / prerelease. */
+  confirmRisk?: boolean;
 }) =>
   Network.post<{ id: number; syncError?: string }>("/kernel/install", data, {
     timeout: 300 * 1000,

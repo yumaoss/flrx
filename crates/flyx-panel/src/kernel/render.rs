@@ -1,4 +1,5 @@
 use crate::db::{get_config_value, set_config_value};
+use crate::kernel::compat;
 use crate::kernel::share::{
     anytls_idle_session_opt, derive_ss2022_user_psk, mieru_handshake_mode, mieru_multiplexing,
     settings_port_hopping, snell_mode, ss_subscription_users_enabled, valid_mlkem_string,
@@ -2312,20 +2313,10 @@ fn snell_kernel_major(kernel_version: &str) -> i64 {
 
 /// sing-box version at least (major, minor); empty/latest is the
 /// current release line and passes. Unparsable versions pass too
-/// (the pinned-hash download spec rejects them earlier).
+/// (the pinned-hash download spec rejects them earlier). A
+/// prerelease of the floor itself does not pass (compat module).
 fn singbox_version_at_least(version: &str, major: u64, minor: u64) -> bool {
-    let v = version.trim().trim_start_matches('v');
-    if v.is_empty() || v == "latest" {
-        return true;
-    }
-    let mut parts = v.split(['.', '-']);
-    let (Some(maj), Some(min)) = (
-        parts.next().and_then(|p| p.parse::<u64>().ok()),
-        parts.next().and_then(|p| p.parse::<u64>().ok()),
-    ) else {
-        return true;
-    };
-    (maj, min) >= (major, minor)
+    compat::version_at_least(version, major, minor)
 }
 
 
@@ -7521,8 +7512,60 @@ fn singbox_chain_outbounds_mode(
 /// deduplicated client outbounds. Returns target_id -> outbound tag.
 /// `default_block` takes precedence over a default `outbound_id`
 /// (the UI keeps them exclusive); split proxy rules are always honored.
+/// Chain source-kernel version gate: a sing-box source older than
+/// the target protocol/feature cannot express the outbound —
+/// emitting it anyway makes strict decoding refuse the whole
+/// config (or worse, dial a degraded hop). Floors follow upstream:
+/// AnyTLS outbound 1.12, NaiveProxy outbound 1.13, Hysteria2
+/// bbr_profile / gecko obfs 1.14. Empty/latest source version is
+/// the current line and passes (install gate resolves it first).
+fn chain_source_version_issue(
+    kernel_type: &str,
+    kernel_version: &str,
+    src_id: i64,
+    t: &ChainTarget,
+) -> Option<String> {
+    if kernel_type != "singbox" {
+        return None;
+    }
+    let proto = t.protocol.trim().to_ascii_lowercase();
+    let (floor, what): ((u64, u64), String) = match proto.as_str() {
+        "anytls" => ((1, 12), "AnyTLS 出站".into()),
+        "naive" => ((1, 13), "Naive 出站".into()),
+        "hysteria2" => {
+            let bbr = hy2_bbr_profile(&t.settings).ok().flatten().is_some();
+            let gecko = hy2_obfs(&t.settings)
+                .ok()
+                .flatten()
+                .is_some_and(|o| o["type"] == "gecko");
+            if bbr || gecko {
+                (
+                    (1, 14),
+                    if bbr {
+                        "Hysteria2 bbrProfile 出站".into()
+                    } else {
+                        "Hysteria2 gecko obfs 出站".into()
+                    },
+                )
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    if compat::version_at_least(kernel_version, floor.0, floor.1) {
+        None
+    } else {
+        Some(format!(
+            "入站 {src_id} 链式代理目标入站 {}（{}）需要源 sing-box >= {}.{} 才能表达{what}，源内核版本为 {}，请升级源内核或改选目标（拒绝照发无法表达的出站）",
+            t.id, t.name, floor.0, floor.1, kernel_version
+        ))
+    }
+}
+
 fn collect_chain_outbounds(
     kernel_type: &str,
+    kernel_version: &str,
     inbounds: &[&InboundRow],
     ctx: &ChainCtx,
 ) -> Result<(HashMap<i64, String>, Vec<Value>)> {
@@ -7561,6 +7604,11 @@ fn collect_chain_outbounds(
             // config — with the stale chain outbound — running.
             let built = (|| -> Result<Vec<Value>> {
                 let t = validate_chain_target(ctx, ib.id, kernel_type, target_id)?;
+                if let Some(issue) =
+                    chain_source_version_issue(kernel_type, kernel_version, ib.id, t)
+                {
+                    return Err(anyhow!(issue));
+                }
                 match kernel_type {
                     "xray" => Ok(vec![xray_chain_outbound(ctx, ib.id, ib.node_id, t)?]),
                     "singbox" => singbox_chain_outbounds(ctx, ib.id, ib.node_id, t),
@@ -7621,12 +7669,18 @@ fn collect_chain_outbounds(
 fn precheck_chain_issue(
     ctx: &ChainCtx,
     kernel_type: &str,
+    kernel_version: &str,
     src_id: i64,
     src_node_id: i64,
     target_id: i64,
 ) -> Option<(String, &'static str)> {
     let built = (|| -> Result<()> {
         let t = validate_chain_target(ctx, src_id, kernel_type, target_id)?;
+        if let Some(issue) =
+            chain_source_version_issue(kernel_type, kernel_version, src_id, t)
+        {
+            return Err(anyhow!(issue));
+        }
         let mut t = t.clone();
         if t.is_local() {
             if t.protocol.trim().eq_ignore_ascii_case("shadowsocks")
@@ -11513,6 +11567,60 @@ fn kernel_version_issues(
             }
         }
     }
+    if kernel_type == "mieru" && ib.protocol == "mieru" {
+        // mita field introduction versions (official appctl proto
+        // API diffs): dns.dualStack 3.11, trafficPattern
+        // (seed/unlockAll/nonce/tcpFragment enable+maxSleepMs)
+        // 3.28, trafficPattern.padding 3.34,
+        // trafficPattern.lowEntropy 3.35, listenIPAddress 3.37,
+        // tcpFragment target/minLen/maxLen/maxFragments 3.41.
+        // portBindings/portRange/users/loggingLevel/mtu predate
+        // 3.5 and need no floor. An older mita strict-decode
+        // refuses the whole config for the unknown field, so
+        // presence sync-blocks until the kernel is upgraded or
+        // the field is removed (render + precheck share this).
+        let mut gate = |what: &str, minor: u64, issues: &mut Vec<String>| {
+            if !compat::version_at_least(kernel_version, 3, minor) {
+                issues.push(format!(
+                    "入站 {} Mieru {what} 需要 mita >= 3.{minor}，节点内核版本为 {}，请升级内核或删除该字段",
+                    ib.id, kernel_version
+                ));
+            }
+        };
+        let dns_set = mieru_dns_strategy(&ib.settings).ok().flatten().is_some()
+            || matches!(
+                ib.outbound_ip_strategy.as_str(),
+                "ipv4_only" | "ipv6_only" | "prefer_ipv4" | "prefer_ipv6"
+            );
+        if dns_set {
+            gate("dns.dualStack（dnsStrategy）", 11, &mut issues);
+        }
+        let listen_set = mieru_listen_ip(&ib.settings).ok().flatten().is_some()
+            || parse_listen_ip(&ib.listen).ok().flatten().is_some();
+        if listen_set {
+            gate("listenIPAddress（具体监听 IP）", 37, &mut issues);
+        }
+        if let Ok(Some(pattern)) = mieru_traffic_pattern(&ib.settings) {
+            gate("trafficPattern", 28, &mut issues);
+            if pattern.get("padding").is_some() {
+                gate("trafficPattern.padding", 34, &mut issues);
+            }
+            if pattern.get("lowEntropy").is_some() {
+                gate("trafficPattern.lowEntropy", 35, &mut issues);
+            }
+            if let Some(fragment) = pattern.get("tcpFragment") {
+                for key in ["target", "minLen", "maxLen", "maxFragments"] {
+                    if fragment.get(key).is_some() {
+                        gate(
+                            &format!("trafficPattern.tcpFragment.{key}"),
+                            41,
+                            &mut issues,
+                        );
+                    }
+                }
+            }
+        }
+    }
     issues
 }
 
@@ -13184,7 +13292,87 @@ fn extra_nested_issues_parts(
             }
         }
     }
+    if kernel_type == "xray" {
+        // scMaxEachPostBytes range gate: newer Xray rejects a
+        // range starting at 0 (must satisfy 0 < from <= to) and
+        // the whole config fails to start. Scan every nesting
+        // (xhttpSettings, .extra, downloadSettings.xhttpSettings,
+        // flat extra) so stock rows are named in precheck and
+        // save/render reject with the same wording.
+        fn scan_sc_max(value: &Value, path: &str, issues: &mut Vec<(String, bool)>) {
+            match value {
+                Value::Object(map) => {
+                    for (key, child) in map {
+                        let child_path = if path.is_empty() {
+                            key.clone()
+                        } else {
+                            format!("{path}.{key}")
+                        };
+                        if key.eq_ignore_ascii_case("scMaxEachPostBytes")
+                            && !child.is_null()
+                        {
+                            if let Some(reason) = sc_max_each_post_bytes_issue(child) {
+                                issues.push((
+                                    format!("高级配置 {child_path} {reason}"),
+                                    true,
+                                ));
+                            }
+                        }
+                        scan_sc_max(child, &child_path, issues);
+                    }
+                }
+                Value::Array(items) => {
+                    for item in items {
+                        scan_sc_max(item, path, issues);
+                    }
+                }
+                _ => {}
+            }
+        }
+        scan_sc_max(&extra_obj, "", &mut issues);
+    }
     issues
+}
+
+/// `scMaxEachPostBytes` value check: a bare 0, a "0-..." / "0"
+/// range string, or an inverted numeric range is rejected by
+/// current Xray at startup. Non-numeric strings are left to the
+/// type table / kernel (unit forms are not proven invalid here).
+fn sc_max_each_post_bytes_issue(value: &Value) -> Option<String> {
+    let bad = |shown: &str| {
+        Some(format!(
+            "取值 {shown} 不合法：Xray 要求 scMaxEachPostBytes 范围满足 0 < 起始 <= 结束，以 0 开头的范围串会被内核拒绝，请改为正数范围（如 \"100000-1000000\")"
+        ))
+    };
+    match value {
+        Value::Number(n) => {
+            if n.as_u64() == Some(0) {
+                bad("0")
+            } else {
+                None
+            }
+        }
+        Value::String(t) => {
+            let t = t.trim();
+            let mut parts = t.splitn(2, '-');
+            let from = parts.next().unwrap_or("").trim();
+            let to = parts.next().map(|v| v.trim());
+            let (Ok(from_n), to_n) = (from.parse::<u64>(), to.map(|v| v.parse::<u64>()))
+            else {
+                return None;
+            };
+            if from_n == 0 {
+                return bad(t);
+            }
+            if let Some(Ok(to_n)) = to_n {
+                if to_n < from_n {
+                    return bad(t);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 /// Precheck form of `extra_nested_issues_parts`: blocking
@@ -13891,10 +14079,11 @@ pub fn precheck_enabled_inbounds(
     // Disabled kernels do not sync, so their inbounds are not
     // checked (and not counted). DB errors propagate: an empty
     // issue list must mean "clean", never "could not look".
-    let kernels: Vec<(i64, i64, String, String, String)> = {
+    let kernels: Vec<(i64, i64, String, String, String, String)> = {
         let mut stmt = conn
             .prepare(
-                "SELECT k.id, k.node_id, COALESCE(n.name, ''), k.kernel_type, k.version
+                "SELECT k.id, k.node_id, COALESCE(n.name, ''), k.kernel_type, k.version,
+                        COALESCE(k.version_risk_confirmed_for, '')
                  FROM node_kernel k LEFT JOIN node n ON n.id = k.node_id
                  WHERE k.enabled = 1
                  ORDER BY k.id ASC",
@@ -13902,7 +14091,14 @@ pub fn precheck_enabled_inbounds(
             .map_err(|e| format!("数据库错误：预检读取内核失败: {e}"))?;
         let mapped = stmt
             .query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
             })
             .map_err(|e| format!("数据库错误：预检读取内核失败: {e}"))?;
         mapped
@@ -14013,7 +14209,7 @@ pub fn precheck_enabled_inbounds(
             raw_json_issues.insert(*id, reasons);
         }
     }
-    let mut loaded: Vec<(i64, i64, String, String, String, Vec<InboundRow>)> =
+    let mut loaded: Vec<(i64, i64, String, String, String, String, Vec<InboundRow>)> =
         Vec::new();
     // Kernel rows whose stored type render would refuse
     // (unknown, or not the exact lowercase spelling
@@ -14023,7 +14219,7 @@ pub fn precheck_enabled_inbounds(
     // unknown kernel type. Checks below run on the normalized
     // spelling so the rest of the stock is still reported.
     let mut kernel_type_issues: Vec<Value> = Vec::new();
-    for (kernel_id, node_id, node_name, kernel_type, kernel_version) in kernels {
+    for (kernel_id, node_id, node_name, kernel_type, kernel_version, confirmed_for) in kernels {
         let normalized = kernel_type.trim().to_ascii_lowercase();
         if kernel_type != normalized
             || !matches!(normalized.as_str(), "xray" | "singbox" | "snell" | "mieru")
@@ -14049,6 +14245,7 @@ pub fn precheck_enabled_inbounds(
             node_name,
             normalized,
             kernel_version,
+            confirmed_for,
             inbounds,
         ));
     }
@@ -14082,7 +14279,7 @@ pub fn precheck_enabled_inbounds(
             password: "precheck-placeholder".to_string(),
         },
     };
-    for (_, _, _, kernel_type, _, inbounds) in &loaded {
+    for (_, _, _, kernel_type, kernel_version, _, inbounds) in &loaded {
         for ib in inbounds {
             for (reason, category) in precheck_stock_issues(kernel_type, ib) {
                 push_extra(&mut extra_reasons, ib.id, reason, category);
@@ -14109,6 +14306,7 @@ pub fn precheck_enabled_inbounds(
                         if let Some((reason, category)) = precheck_chain_issue(
                             &chain_ctx,
                             kernel_type,
+                            kernel_version,
                             ib.id,
                             ib.node_id,
                             target_id,
@@ -14165,7 +14363,7 @@ pub fn precheck_enabled_inbounds(
     // (TCP/UDP claims, mux sharing, hop ranges).
     {
         let mut flat: Vec<(i64, &InboundRow, Option<Vec<PortOccupancy>>)> = Vec::new();
-        for (_, node_id, _, _, _, inbounds) in &loaded {
+        for (_, node_id, _, _, _, _, inbounds) in &loaded {
             for ib in inbounds {
                 // Occupancy sees extra, so the advanced
                 // hopFrom/hopTo range is claimed here exactly as
@@ -14367,7 +14565,7 @@ pub fn precheck_enabled_inbounds(
         }
     }
     let mut issues = Vec::new();
-    for (kernel_id, node_id, node_name, kernel_type, kernel_version, inbounds) in &loaded {
+    for (kernel_id, node_id, node_name, kernel_type, kernel_version, confirmed_for, inbounds) in &loaded {
         // Kernel-level sync blockers render hits before any
         // inbound: no pinned download spec / bad geodata config.
         let sha_overrides =
@@ -14380,6 +14578,32 @@ pub fn precheck_enabled_inbounds(
                 "inboundName": "", "protocol": kernel_type,
                 "category": "sync-block",
                 "reason": format!("内核下载规格不可用，同步会被拒绝: {e}"),
+            }));
+        }
+        // Version-compat gate: known-bad / unconfirmed over-maximum
+        // or prerelease desired versions sync-block; a confirmed or
+        // grandfathered over-maximum stock version is prompt-only.
+        if let Some(reason) =
+            compat::sync_gate_reason(kernel_type, kernel_version, confirmed_for)
+        {
+            issues.push(json!({
+                "nodeId": node_id, "nodeName": node_name,
+                "kernelId": kernel_id, "kernelType": kernel_type,
+                "kernelVersion": kernel_version, "inboundId": 0,
+                "inboundName": "", "protocol": kernel_type,
+                "category": "sync-block",
+                "reason": reason,
+            }));
+        } else if let Some(note) =
+            compat::version_risk_note(kernel_type, kernel_version)
+        {
+            issues.push(json!({
+                "nodeId": node_id, "nodeName": node_name,
+                "kernelId": kernel_id, "kernelType": kernel_type,
+                "kernelVersion": kernel_version, "inboundId": 0,
+                "inboundName": "", "protocol": kernel_type,
+                "category": "notice",
+                "reason": format!("{note}（存量版本仅提示，不强拆；继续使用请留意上游变更）"),
             }));
         }
         let geodata_config = get_config_value(conn, GEODATA_FILES_KEY).unwrap_or_default();
@@ -14458,7 +14682,7 @@ pub fn precheck_enabled_inbounds(
     {
         let loaded_ids: HashSet<i64> = loaded
             .iter()
-            .flat_map(|l| l.5.iter().map(|ib| ib.id))
+            .flat_map(|l| l.6.iter().map(|ib| ib.id))
             .collect();
         for (id, kernel_id, node_id, name, protocol, ..) in &raw_rows {
             if !loaded_ids.contains(id) {
@@ -15839,7 +16063,7 @@ fn render_xray(
     chain: &ChainCtx,
     stats_port: u16,
 ) -> Result<(Vec<KernelFile>, Vec<String>, Vec<ProcessSpec>)> {
-    let (chain_tags, chain_outbounds) = collect_chain_outbounds("xray", inbounds, chain)?;
+    let (chain_tags, chain_outbounds) = collect_chain_outbounds("xray", "", inbounds, chain)?;
     // Parse + expand split rules up front so category/matcher errors
     // surface before any config is produced.
     let mut per_ib_rules: Vec<Vec<(SplitRule, Matchers)>> = Vec::new();
@@ -16565,7 +16789,8 @@ fn render_singbox(
     stats_port: u16,
     kernel_version: &str,
 ) -> Result<(Vec<KernelFile>, Vec<String>, Vec<ProcessSpec>)> {
-    let (chain_tags, chain_outbounds) = collect_chain_outbounds("singbox", inbounds, chain)?;
+    let (chain_tags, chain_outbounds) =
+        collect_chain_outbounds("singbox", kernel_version, inbounds, chain)?;
     let mut per_ib_rules: Vec<Vec<(SplitRule, Matchers)>> = Vec::new();
     for ib in inbounds {
         let mut expanded = Vec::new();
@@ -17762,6 +17987,34 @@ async fn fill_panel_download_tokens(
     if !req.enabled {
         return Ok(());
     }
+    // Panel-cache distribution is subject to the same version
+    // gate as direct download: a known-bad or unconfirmed
+    // over-maximum/prerelease version must not be cached and
+    // handed to the node through this path either. (sync_node_kernel
+    // checks first; this is defense in depth at the distribution
+    // point itself.)
+    {
+        let confirmed_for: String = state
+            .db
+            .get()
+            .ok()
+            .and_then(|conn| {
+                conn.query_row(
+                    "SELECT COALESCE(version_risk_confirmed_for, '') FROM node_kernel WHERE node_id = ?1 AND kernel_type = ?2",
+                    params![node_id, req.r#type],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+            })
+            .unwrap_or_default();
+        if let Some(reason) =
+            compat::sync_gate_reason(&req.r#type, &req.version, &confirmed_for)
+        {
+            return Err(anyhow!(reason));
+        }
+    }
     let download_via_panel = state
         .db
         .get()
@@ -17958,11 +18211,21 @@ pub(crate) fn sanitize_kernel_last_error(err: &str) -> String {
         }
         out.push(token.to_string());
     }
-    let mut joined = out.join(" ");
-    if joined.chars().count() > 500 {
-        joined = joined.chars().take(500).collect::<String>() + "…";
+    let joined = out.join(" ");
+    // Head+tail truncation: the actionable detail (unknown field
+    // "x", bind error) usually sits at the end of the agent's
+    // multi-line log tail; cutting only the head at 500 chars
+    // used to drop exactly that.
+    if joined.chars().count() > 1000 {
+        let head: String = joined.chars().take(400).collect();
+        let tail: String = joined
+            .chars()
+            .skip(joined.chars().count() - 580)
+            .collect();
+        format!("{head}…{tail}")
+    } else {
+        joined
     }
-    joined
 }
 
 /// Persist a kernel sync outcome. A failed writeback (DB
@@ -18104,6 +18367,33 @@ fn kernel_sync_error_reverting(
 }
 
 pub async fn sync_node_kernel(state: &AppState, kernel_id: i64) -> Result<()> {
+    // Version-compat gate before anything is rendered/dispatched:
+    // known-bad ranges never reach a node; over-maximum/prerelease
+    // desired versions need a recorded explicit confirmation for
+    // exactly that version (import/restore rows have none;
+    // pre-gate stock rows were grandfather-confirmed at migration
+    // and keep syncing). The desired version is NOT reverted here —
+    // it stays visible so the admin can confirm it in the kernel
+    // page; the running kernel is untouched.
+    {
+        let conn = state.db.get()?;
+        let row: Option<(String, String, i32, String)> = conn
+            .query_row(
+                "SELECT kernel_type, version, enabled, COALESCE(version_risk_confirmed_for, '') FROM node_kernel WHERE id = ?1",
+                params![kernel_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        if let Some((kernel_type, version, enabled, confirmed_for)) = row {
+            if enabled != 0 {
+                if let Some(reason) =
+                    compat::sync_gate_reason(&kernel_type, &version, &confirmed_for)
+                {
+                    return Err(kernel_sync_error(&conn, kernel_id, anyhow!(reason)));
+                }
+            }
+        }
+    }
     let (node_id, req) = {
         let conn = state.db.get()?;
         // Credential heal is part of the sync: a read/write
@@ -21243,6 +21533,7 @@ mod tests {
                 id INTEGER PRIMARY KEY, node_id INTEGER NOT NULL,
                 kernel_type TEXT NOT NULL,
                 version TEXT NOT NULL DEFAULT 'latest',
+                version_risk_confirmed_for TEXT NOT NULL DEFAULT '',
                 enabled INTEGER NOT NULL DEFAULT 1);
              CREATE TABLE node_inbound (
                 id INTEGER PRIMARY KEY, kernel_id INTEGER NOT NULL,
@@ -21269,9 +21560,9 @@ mod tests {
                 external INTEGER NOT NULL DEFAULT 0);
              INSERT INTO node VALUES (1, 'node-a'), (2, 'node-b');
              INSERT INTO node_kernel VALUES
-                (1, 1, 'singbox', '1.14.0', 1),
-                (2, 1, 'snell', '6.0.0', 1),
-                (3, 2, 'singbox', '1.12.0', 1);",
+                (1, 1, 'singbox', '1.14.0', '', 1),
+                (2, 1, 'snell', '6.0.0', '', 1),
+                (3, 2, 'singbox', '1.12.0', '', 1);",
         )
         .unwrap();
         #[allow(clippy::too_many_arguments)]
@@ -22937,6 +23228,7 @@ mod tests {
                 id INTEGER PRIMARY KEY, node_id INTEGER NOT NULL,
                 kernel_type TEXT NOT NULL,
                 version TEXT NOT NULL DEFAULT 'latest',
+                version_risk_confirmed_for TEXT NOT NULL DEFAULT '',
                 enabled INTEGER NOT NULL DEFAULT 1);
              CREATE TABLE node_inbound (
                 id INTEGER PRIMARY KEY, kernel_id INTEGER NOT NULL,
@@ -22966,7 +23258,7 @@ mod tests {
                 imported_name TEXT NOT NULL DEFAULT '',
                 tags TEXT NOT NULL DEFAULT '');
              INSERT INTO node VALUES (1, 'node-a', '203.0.113.7', '203.0.113.7');
-             INSERT INTO node_kernel VALUES (1, 1, 'SingBox', '1.14.0', 1);
+             INSERT INTO node_kernel VALUES (1, 1, 'SingBox', '1.14.0', '', 1);
              INSERT INTO node_inbound
                 (id, kernel_id, node_id, name, protocol, port,
                  transport, security, settings, extra, split_rules)
@@ -23014,6 +23306,7 @@ mod tests {
                 id INTEGER PRIMARY KEY, node_id INTEGER NOT NULL,
                 kernel_type TEXT NOT NULL,
                 version TEXT NOT NULL DEFAULT 'latest',
+                version_risk_confirmed_for TEXT NOT NULL DEFAULT '',
                 enabled INTEGER NOT NULL DEFAULT 1);
              CREATE TABLE node_inbound (
                 id INTEGER PRIMARY KEY, kernel_id INTEGER NOT NULL,
@@ -23044,9 +23337,9 @@ mod tests {
                 tags TEXT NOT NULL DEFAULT '');
              INSERT INTO node VALUES (1, 'node-a', '203.0.113.7', '203.0.113.7');
              INSERT INTO node_kernel VALUES
-                (1, 1, 'singbox', '1.14.0', 1),
-                (2, 1, 'snell', '5.0.1', 1),
-                (3, 1, 'mieru', 'latest', 1);",
+                (1, 1, 'singbox', '1.14.0', '', 1),
+                (2, 1, 'snell', '5.0.1', '', 1),
+                (3, 1, 'mieru', 'latest', '', 1);",
         )
         .unwrap();
         // 1: hysteria2 with missing SNI + lone certFile + QUIC
@@ -23137,6 +23430,7 @@ mod tests {
                 id INTEGER PRIMARY KEY, node_id INTEGER NOT NULL,
                 kernel_type TEXT NOT NULL,
                 version TEXT NOT NULL DEFAULT 'latest',
+                version_risk_confirmed_for TEXT NOT NULL DEFAULT '',
                 enabled INTEGER NOT NULL DEFAULT 1);
              CREATE TABLE node_inbound (
                 id INTEGER PRIMARY KEY, kernel_id INTEGER NOT NULL,
@@ -23163,9 +23457,9 @@ mod tests {
                 external INTEGER NOT NULL DEFAULT 0);
              INSERT INTO node VALUES (1, 'node-a');
              INSERT INTO node_kernel VALUES
-                (1, 1, 'snell', '5.0.1', 1),
-                (2, 1, 'singbox', '1.14.0', 1),
-                (3, 1, 'xray', 'latest', 1);",
+                (1, 1, 'snell', '5.0.1', '', 1),
+                (2, 1, 'singbox', '1.14.0', '', 1),
+                (3, 1, 'xray', 'latest', '', 1);",
         )
         .unwrap();
         #[allow(clippy::too_many_arguments)]
@@ -23443,6 +23737,7 @@ mod tests {
                 id INTEGER PRIMARY KEY, node_id INTEGER NOT NULL,
                 kernel_type TEXT NOT NULL,
                 version TEXT NOT NULL DEFAULT 'latest',
+                version_risk_confirmed_for TEXT NOT NULL DEFAULT '',
                 enabled INTEGER NOT NULL DEFAULT 1);
              CREATE TABLE node_inbound (
                 id INTEGER PRIMARY KEY, kernel_id INTEGER NOT NULL,
@@ -23472,7 +23767,7 @@ mod tests {
                 imported_name TEXT NOT NULL DEFAULT '',
                 tags TEXT NOT NULL DEFAULT '');
              INSERT INTO node VALUES (1, 'node-a', '203.0.113.7', '203.0.113.7');
-             INSERT INTO node_kernel VALUES (1, 1, 'singbox', '1.14.0', 1);",
+             INSERT INTO node_kernel VALUES (1, 1, 'singbox', '1.14.0', '', 1);",
         )
         .unwrap();
         #[allow(clippy::too_many_arguments)]
@@ -23590,6 +23885,7 @@ mod tests {
                 id INTEGER PRIMARY KEY, node_id INTEGER NOT NULL,
                 kernel_type TEXT NOT NULL,
                 version TEXT NOT NULL DEFAULT 'latest',
+                version_risk_confirmed_for TEXT NOT NULL DEFAULT '',
                 enabled INTEGER NOT NULL DEFAULT 1);
              CREATE TABLE node_inbound (
                 id INTEGER PRIMARY KEY, kernel_id INTEGER NOT NULL,
@@ -23644,7 +23940,7 @@ mod tests {
              INSERT INTO node VALUES
                 (1, 'node-a', '203.0.113.7', '203.0.113.7', ''),
                 (2, 'relay-host', 'relay.example.com', '', '');
-             INSERT INTO node_kernel VALUES (1, 1, 'singbox', '1.14.0', 1);
+             INSERT INTO node_kernel VALUES (1, 1, 'singbox', '1.14.0', '', 1);
              INSERT INTO node_inbound
                 (id, kernel_id, node_id, name, protocol, port, transport,
                  security, settings, relay_whitelist, inx)
@@ -24207,6 +24503,7 @@ mod tests {
             "CREATE TABLE node (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
              CREATE TABLE node_kernel (id INTEGER PRIMARY KEY, node_id INTEGER NOT NULL,
                 kernel_type TEXT NOT NULL, version TEXT NOT NULL DEFAULT 'latest',
+                version_risk_confirmed_for TEXT NOT NULL DEFAULT '',
                 enabled INTEGER NOT NULL DEFAULT 1);
              CREATE TABLE node_inbound (
                 id INTEGER PRIMARY KEY, kernel_id INTEGER NOT NULL,
@@ -24236,7 +24533,7 @@ mod tests {
                 enabled INTEGER NOT NULL DEFAULT 0, port INTEGER NOT NULL DEFAULT 443,
                 rules TEXT NOT NULL DEFAULT '[]');
              INSERT INTO node VALUES (1, 'node-a');
-             INSERT INTO node_kernel VALUES (1, 1, 'xray', '26.11.9', 1);
+             INSERT INTO node_kernel VALUES (1, 1, 'xray', '26.11.9', '', 1);
              INSERT INTO node_inbound (id, kernel_id, node_id, name, protocol, port, transport, security, settings)
                 VALUES (1, 1, 1, 'vl', 'vless', 8443, '{\"type\":\"tcp\"}',
                         '{\"type\":\"tls\",\"sni\":\"cdn.example.com\"}', '{\"uuid\":\"11111111-1111-1111-1111-111111111111\"}');
@@ -28614,6 +28911,133 @@ mod tests {
         });
         let stream = xray_client_stream(1, &t, "203.0.113.7").unwrap();
         assert_eq!(stream["realitySettings"]["spiderX"], "/spx-path");
+    }
+
+    #[test]
+    fn mieru_field_version_floors() {
+        let mut ib = sample_inbound(1, "mieru");
+        // Plain mieru: no floor.
+        assert!(kernel_version_issues("mieru", "3.5.0", &ib).is_empty());
+        // dns.dualStack needs 3.11.
+        ib.settings = json!({ "dnsStrategy": "prefer_ipv4" });
+        assert!(kernel_version_issues("mieru", "3.10.0", &ib)
+            .iter()
+            .any(|m| m.contains("3.11")));
+        assert!(kernel_version_issues("mieru", "3.11.0", &ib).is_empty());
+        // trafficPattern base 3.28, padding 3.34, lowEntropy 3.35,
+        // tcpFragment.target 3.41.
+        ib.settings = json!({ "trafficPattern": { "seed": 7 } });
+        assert!(kernel_version_issues("mieru", "3.27.0", &ib)
+            .iter()
+            .any(|m| m.contains("3.28")));
+        assert!(kernel_version_issues("mieru", "3.28.0", &ib).is_empty());
+        ib.settings = json!({ "trafficPattern": { "padding": { "maxEndPaddingLen": 10 } } });
+        assert!(kernel_version_issues("mieru", "3.33.0", &ib)
+            .iter()
+            .any(|m| m.contains("3.34")));
+        ib.settings = json!({ "trafficPattern": { "lowEntropy": { "mode": "LOW_ENTROPY_MODE_32" } } });
+        assert!(kernel_version_issues("mieru", "3.34.0", &ib)
+            .iter()
+            .any(|m| m.contains("3.35")));
+        ib.settings = json!({ "trafficPattern": { "tcpFragment": { "enable": true, "target": "TCP_FRAGMENT_TARGET_SESSION" } } });
+        assert!(kernel_version_issues("mieru", "3.40.0", &ib)
+            .iter()
+            .any(|m| m.contains("3.41")));
+        assert!(kernel_version_issues("mieru", "3.41.0", &ib).is_empty());
+        // listenIPAddress needs 3.37 (settings or listen column).
+        ib.settings = json!({ "listen": "192.0.2.5" });
+        assert!(kernel_version_issues("mieru", "3.36.0", &ib)
+            .iter()
+            .any(|m| m.contains("3.37")));
+        ib.settings = json!({});
+        ib.listen = "192.0.2.5".into();
+        assert!(kernel_version_issues("mieru", "3.36.0", &ib)
+            .iter()
+            .any(|m| m.contains("3.37")));
+        assert!(kernel_version_issues("mieru", "3.37.0", &ib).is_empty());
+        // latest/empty passes (download spec fails closed elsewhere).
+        assert!(kernel_version_issues("mieru", "latest", &ib).is_empty());
+    }
+
+    #[test]
+    fn xray_sc_max_each_post_bytes_gate() {
+        let issues = |extra: Value| {
+            extra_nested_issues_parts("xray", "vless", "xhttp", "tls", &extra)
+        };
+        let blocked = |extra: Value| {
+            issues(extra)
+                .iter()
+                .any(|(m, blocking)| *blocking && m.contains("scMaxEachPostBytes"))
+        };
+        // 0-start range at every nesting.
+        assert!(blocked(json!({
+            "streamSettings": { "xhttpSettings": { "scMaxEachPostBytes": "0-1000000" } }
+        })));
+        assert!(blocked(json!({
+            "streamSettings": { "xhttpSettings": { "extra": { "scMaxEachPostBytes": "0-5" } } }
+        })));
+        assert!(blocked(json!({
+            "streamSettings": { "xhttpSettings": { "extra": {
+                "downloadSettings": { "xhttpSettings": { "scMaxEachPostBytes": "0-5" } }
+            } } }
+        })));
+        assert!(blocked(json!({ "scMaxEachPostBytes": 0 })));
+        assert!(blocked(json!({ "scMaxEachPostBytes": "0" })));
+        // Inverted range.
+        assert!(blocked(json!({ "scMaxEachPostBytes": "100-50" })));
+        // Valid values pass.
+        assert!(!blocked(json!({
+            "streamSettings": { "xhttpSettings": { "scMaxEachPostBytes": "100000-1000000" } }
+        })));
+        assert!(!blocked(json!({ "scMaxEachPostBytes": 1000000 })));
+        // Non-xray kernels are not gated here.
+        assert!(extra_nested_issues_parts(
+            "singbox",
+            "vless",
+            "xhttp",
+            "tls",
+            &json!({ "scMaxEachPostBytes": "0-5" })
+        )
+        .iter()
+        .all(|(m, _)| !m.contains("scMaxEachPostBytes")));
+    }
+
+    #[test]
+    fn chain_source_singbox_version_gate() {
+        let anytls = sample_target(2, "anytls", 2);
+        let issue = chain_source_version_issue("singbox", "1.11.0", 1, &anytls)
+            .expect("anytls target on 1.11 source must be gated");
+        assert!(issue.contains("1.12"), "{issue}");
+        assert!(chain_source_version_issue("singbox", "1.12.0", 1, &anytls).is_none());
+        let naive = sample_target(3, "naive", 2);
+        assert!(chain_source_version_issue("singbox", "1.12.0", 1, &naive)
+            .is_some_and(|m| m.contains("1.13")));
+        assert!(chain_source_version_issue("singbox", "1.13.0", 1, &naive).is_none());
+        let mut hy2 = sample_target(4, "hysteria2", 2);
+        hy2.settings = json!({ "bbrProfile": "conservative" });
+        assert!(chain_source_version_issue("singbox", "1.13.0", 1, &hy2)
+            .is_some_and(|m| m.contains("1.14")));
+        assert!(chain_source_version_issue("singbox", "1.14.0", 1, &hy2).is_none());
+        // Plain hy2 target has no 1.14 floor; xray source never gated here.
+        let hy2_plain = sample_target(5, "hysteria2", 2);
+        assert!(chain_source_version_issue("singbox", "1.11.0", 1, &hy2_plain).is_none());
+        assert!(chain_source_version_issue("xray", "26.11.9", 1, &anytls).is_none());
+        // latest/empty source passes.
+        assert!(chain_source_version_issue("singbox", "latest", 1, &anytls).is_none());
+    }
+
+    #[test]
+    fn sanitize_last_error_keeps_tail_detail() {
+        let filler = "log line padding ".repeat(80);
+        let raw = format!(
+            "{filler} | FATAL decode config: unknown field \"certificate_public_key_sha256\""
+        );
+        let out = sanitize_kernel_last_error(&raw);
+        assert!(out.chars().count() <= 1001, "{}", out.chars().count());
+        assert!(
+            out.contains("unknown field \"certificate_public_key_sha256\""),
+            "{out}"
+        );
     }
 
 }

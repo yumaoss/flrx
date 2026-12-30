@@ -1,3 +1,4 @@
+pub mod compat;
 pub mod render;
 pub mod self_cert;
 pub mod share;
@@ -305,6 +306,23 @@ pub fn catalog() -> Vec<KernelInfo> {
 }
 
 pub fn capabilities_json() -> Value {
+    // Inject each kernel's verified-maximum/minimum version line so
+    // the install UI can warn + require confirmation before submit
+    // (the API enforces the same gate regardless).
+    let kernels: Vec<Value> = catalog()
+        .into_iter()
+        .map(|info| {
+            let mut value = serde_json::to_value(&info).unwrap_or_else(|_| json!({}));
+            if let Some(rule) = compat::compat_rule(&info.r#type) {
+                value["verifiedMax"] = json!(format!(
+                    "{}.{}",
+                    rule.verified_max_minor.0, rule.verified_max_minor.1
+                ));
+                value["minVersion"] = json!(rule.min.unwrap_or(""));
+            }
+            value
+        })
+        .collect();
     json!({
         "defaults": {
             "fingerprint": "chrome",
@@ -312,7 +330,7 @@ pub fn capabilities_json() -> Value {
             "realitySni": "www.microsoft.com",
             "ssMethod": "2022-blake3-aes-128-gcm",
         },
-        "kernels": catalog(),
+        "kernels": kernels,
         "splitCategories": crate::kernel::render::split_categories_json(),
         "ssMethods": [
             "2022-blake3-aes-128-gcm",

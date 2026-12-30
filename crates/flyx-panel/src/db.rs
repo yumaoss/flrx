@@ -462,6 +462,10 @@ CREATE TABLE IF NOT EXISTS node_kernel (
     config_hash TEXT NOT NULL DEFAULT '',
     applied_hash TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
+    binary_version TEXT NOT NULL DEFAULT '',
+    deprecation_warnings TEXT NOT NULL DEFAULT '',
+    deprecation_notified TEXT NOT NULL DEFAULT '',
+    version_risk_confirmed_for TEXT NOT NULL DEFAULT '',
     created_time INTEGER NOT NULL,
     updated_time INTEGER NOT NULL,
     UNIQUE(node_id, kernel_type)
@@ -1051,6 +1055,7 @@ CREATE INDEX IF NOT EXISTS idx_user_passkey_uid ON user_passkey(user_id);
     ensure_user_columns(conn)?;
     ensure_inbound_external_column(conn)?;
     ensure_iperf_task_columns(conn)?;
+    ensure_node_kernel_columns(conn)?;
     // ensure_inbound_autoincrement runs after this
     // transaction commits (see migrate_schema).
     repair_invalid_ss2022_inbounds(conn)?;
@@ -1127,6 +1132,62 @@ fn stamp_legacy_traffic_adjust(conn: &Connection) -> Result<()> {
         conn.execute(
             "UPDATE node SET traffic_adjust_period = ?1 WHERE id = ?2",
             params![cycle_start(reset_day), id],
+        )?;
+    }
+    Ok(())
+}
+
+/// Kernel-prevention batch 2 columns on node_kernel:
+/// - binary_version: agent-measured binary version ("unknown" when
+///   the probe failed, "" when an old agent never reported).
+/// - deprecation_warnings: JSON array of agent-parsed deprecation
+///   warnings currently reported for this kernel.
+/// - deprecation_notified: JSON array of "version|feature" keys
+///   already notified, so panel/agent restarts never re-notify.
+/// - version_risk_confirmed_for: the exact desired version an admin
+///   explicitly confirmed despite exceeding the verified maximum /
+///   being a prerelease. Rows that predate the gate are
+///   grandfather-confirmed for their stored version at migration
+///   time (stock over-maximum installs keep syncing, prompt-only in
+///   the UI — never torn down); import/restore deliberately does
+///   not carry confirmation, so a restored over-maximum version
+///   needs a fresh explicit confirmation before it syncs.
+fn ensure_node_kernel_columns(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(node_kernel)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .flatten()
+        .collect();
+    if cols.is_empty() {
+        return Ok(());
+    }
+    let mut added_confirm = false;
+    for name in [
+        "binary_version",
+        "deprecation_warnings",
+        "deprecation_notified",
+        "version_risk_confirmed_for",
+    ] {
+        if !cols.iter().any(|c| c == name) {
+            conn.execute(
+                &format!(
+                    "ALTER TABLE node_kernel ADD COLUMN {name} TEXT NOT NULL DEFAULT ''"
+                ),
+                [],
+            )?;
+            if name == "version_risk_confirmed_for" {
+                added_confirm = true;
+            }
+        }
+    }
+    if added_confirm {
+        // Grandfather pre-gate rows exactly once (the column did not
+        // exist before this migration): confirm each stored desired
+        // version as-is. Later version changes go through the gate.
+        conn.execute(
+            "UPDATE node_kernel SET version_risk_confirmed_for = version
+             WHERE version_risk_confirmed_for = ''",
+            [],
         )?;
     }
     Ok(())

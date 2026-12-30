@@ -43,6 +43,7 @@ import {
 } from "@/api";
 import { showSyncResult } from "@/api/sync-warning";
 import { Button } from "@/shadcn-bridge/heroui/button";
+import { Checkbox } from "@/shadcn-bridge/heroui/checkbox";
 import { Chip } from "@/shadcn-bridge/heroui/chip";
 import { Input } from "@/shadcn-bridge/heroui/input";
 import {
@@ -100,6 +101,40 @@ function shortVersion(v: string): string {
   return m ? m[0] : v;
 }
 
+/**
+ * Client-side mirror of the panel version gate for concrete
+ * versions: above the verified-maximum minor line or prerelease
+ * needs explicit confirmation. `latest` cannot be judged locally;
+ * the API resolves it and answers NEEDS_CONFIRM instead.
+ */
+function versionRiskOf(
+  version: string,
+  verifiedMax?: string,
+): string | null {
+  const v = version.trim().replace(/^v/, "");
+
+  if (!v || v === "latest") return null;
+  const m = v.match(/^(\d+)\.(\d+)(?:\.\d+)?(?:-([0-9A-Za-z.-]+))?/);
+
+  if (!m) return null;
+  const reasons: string[] = [];
+  const max = verifiedMax?.match(/^(\d+)\.(\d+)$/);
+
+  if (max) {
+    const [major, minor] = [Number(m[1]), Number(m[2])];
+    const [maxMajor, maxMinor] = [Number(max[1]), Number(max[2])];
+
+    if (major > maxMajor || (major === maxMajor && minor > maxMinor)) {
+      reasons.push(
+        `高于已验证最高版本 ${verifiedMax}.x，面板尚未适配验证该版本线`,
+      );
+    }
+  }
+  if (m[3]) reasons.push("预发布版本，未经正式发布验证");
+
+  return reasons.length > 0 ? reasons.join("；") : null;
+}
+
 function kernelIcon(type: string, isRelay?: boolean) {
   if (isRelay) return ArrowLeftRight;
   if (type === "singbox") return Layers;
@@ -134,6 +169,10 @@ export function KernelPanel({
     version: "latest",
   });
   const [installing, setInstalling] = useState(false);
+  const [confirmRisk, setConfirmRisk] = useState(false);
+  // Set when the API resolved `latest` above the verified maximum:
+  // the concrete version + reasons to confirm before resubmitting.
+  const [pendingConfirm, setPendingConfirm] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [logsFor, setLogsFor] = useState<KernelApiItem | null>(null);
   const [logs, setLogs] = useState<KernelStateApiData | null>(null);
@@ -158,6 +197,8 @@ export function KernelPanel({
       kernelType: installRequest.kernelType,
       version: "latest",
     });
+    setConfirmRisk(false);
+    setPendingConfirm(null);
     setInstallOpen(true);
     onInstallRequestHandled();
   }, [installRequest, onInstallRequestHandled]);
@@ -180,6 +221,8 @@ export function KernelPanel({
   };
 
   const openInstall = (nodeId?: number, kernelType = "xray") => {
+    setConfirmRisk(false);
+    setPendingConfirm(null);
     setInstallForm({
       nodeId: nodeId ? String(nodeId) : "",
       kernelType,
@@ -203,11 +246,25 @@ export function KernelPanel({
         nodeId: Number(installForm.nodeId),
         kernelType: installForm.kernelType,
         version: installForm.version.trim() || "latest",
+        confirmRisk,
       });
 
       if (res.code === 0) {
         showSyncResult(res, t("内核已安装并启动"));
         setInstallOpen(false);
+      } else if (res.msg?.startsWith("NEEDS_CONFIRM:")) {
+        // latest resolved above the verified maximum (or to a
+        // prerelease): pin the concrete version and ask for
+        // explicit confirmation instead of silently installing.
+        const rest = res.msg.slice("NEEDS_CONFIRM:".length);
+        const resolved = rest.split("。")[0]?.trim();
+
+        if (resolved) {
+          setInstallForm((p) => ({ ...p, version: resolved }));
+          setCustomVersion(true);
+        }
+        setPendingConfirm(rest);
+        setConfirmRisk(false);
       } else {
         toast.error(res.msg || t("安装失败"), { duration: 8000 });
       }
@@ -384,6 +441,12 @@ export function KernelPanel({
     (_key, k) => k.nodeName || t("服务器 {id}", { id: k.nodeId }),
   );
   const sheetKernel = kernels.find((k) => k.id === sheetFor) ?? null;
+  const installRisk =
+    pendingConfirm ??
+    versionRiskOf(
+      installForm.version,
+      capsByType.get(installForm.kernelType)?.verifiedMax,
+    );
 
   const renderKernelRow = (k: KernelApiItem) => {
     const info = capsByType.get(k.kernelType);
@@ -495,6 +558,44 @@ export function KernelPanel({
             <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
             <p className="line-clamp-2 break-all leading-relaxed">
               {k.lastError}
+            </p>
+          </div>
+        )}
+        {(k.deprecationWarnings?.length ?? 0) > 0 && (
+          <div className="mt-2.5 flex items-start gap-2 rounded-lg border border-warning/30 bg-warning/5 px-2.5 py-1.5 text-xs text-warning-700 dark:text-warning">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <div className="min-w-0 leading-relaxed">
+              <p className="font-medium">{t("内核日志弃用警告")}</p>
+              {(k.deprecationWarnings ?? []).map((w) => (
+                <p key={w.feature} className="break-all">
+                  {w.feature}
+                  {w.removedIn
+                    ? `（${t("{version} 移除", { version: w.removedIn })}）`
+                    : ""}
+                </p>
+              ))}
+            </div>
+          </div>
+        )}
+        {k.versionDrift && (
+          <div className="mt-2.5 flex items-start gap-2 rounded-lg border border-warning/30 bg-warning/5 px-2.5 py-1.5 text-xs text-warning-700 dark:text-warning">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <p className="break-all leading-relaxed">
+              {t("实测二进制版本 {binary} 与记录版本 {recorded} 不一致", {
+                binary: k.binaryVersion ?? "",
+                recorded: k.installedVersion || k.version,
+              })}
+            </p>
+          </div>
+        )}
+        {k.versionRisk && (
+          <div className="mt-2.5 flex items-start gap-2 rounded-lg border border-warning/30 bg-warning/5 px-2.5 py-1.5 text-xs text-warning-700 dark:text-warning">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <p className="break-all leading-relaxed">
+              {k.versionRisk}
+              {k.versionNeedsConfirm
+                ? `；${t("同步已暂停，请在安装/更换版本时确认该版本")}`
+                : `；${t("存量版本仅提示，不会自动拆除")}`}
             </p>
           </div>
         )}
@@ -863,15 +964,17 @@ export function KernelPanel({
                       .map((k) => k.type)}
                     label={t("内核")}
                     selectedKeys={[installForm.kernelType]}
-                    onSelectionChange={(keys) =>
+                    onSelectionChange={(keys) => {
+                      setPendingConfirm(null);
+                      setConfirmRisk(false);
                       setInstallForm((p) => ({
                         ...p,
                         kernelType: String(Array.from(keys)[0] ?? "xray"),
                         version:
                           capsByType.get(String(Array.from(keys)[0]))
                             ?.versions?.[0] ?? "latest",
-                      }))
-                    }
+                      }));
+                    }}
                   >
                     {(caps?.kernels ?? [])
                       .filter((k) => !k.relay)
@@ -901,12 +1004,14 @@ export function KernelPanel({
                           ? installForm.version
                           : pinnedVersions[0],
                       ]}
-                      onSelectionChange={(keys) =>
+                      onSelectionChange={(keys) => {
+                        setPendingConfirm(null);
+                        setConfirmRisk(false);
                         setInstallForm((p) => ({
                           ...p,
                           version: String(Array.from(keys)[0] ?? ""),
-                        }))
-                      }
+                        }));
+                      }}
                     >
                       {pinnedVersions.map((v) => (
                         <SelectItem key={v} textValue={v}>
@@ -939,6 +1044,8 @@ export function KernelPanel({
                           onSelectionChange={(keys) => {
                             const v = String(Array.from(keys)[0] ?? "latest");
 
+                            setPendingConfirm(null);
+                            setConfirmRisk(false);
                             setCustomVersion(v === "custom");
                             if (v !== "custom") {
                               setInstallForm((p) => ({ ...p, version: v }));
@@ -999,6 +1106,25 @@ export function KernelPanel({
                       )}
                     </>
                   )}
+                  {installRisk && (
+                    <div className="space-y-2 rounded-lg border border-warning/30 bg-warning/5 px-3 py-2.5">
+                      <p className="flex items-start gap-2 text-xs leading-relaxed text-warning-700 dark:text-warning">
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        <span className="break-all">
+                          {t("版本风险")}：{installRisk}
+                        </span>
+                      </p>
+                      <Checkbox
+                        isSelected={confirmRisk}
+                        size="sm"
+                        onValueChange={setConfirmRisk}
+                      >
+                        <span className="text-xs">
+                          {t("我确认安装该版本，理解其未经面板验证")}
+                        </span>
+                      </Checkbox>
+                    </div>
+                  )}
                 </div>
               </ModalBody>
               <ModalFooter>
@@ -1007,6 +1133,7 @@ export function KernelPanel({
                 </Button>
                 <Button
                   color="primary"
+                  isDisabled={Boolean(installRisk) && !confirmRisk}
                   isLoading={installing}
                   size="sm"
                   onPress={doInstall}

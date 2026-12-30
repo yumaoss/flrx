@@ -1,8 +1,16 @@
 # Changelog
 
-## Unreleased（订阅面审计整批修复 + 内核预防第一批，未发版）
+## Unreleased（订阅面审计整批修复 + 内核预防第一、二批，未发版）
 
 - **内核 staged apply + 自动回滚（行为变化）**：四内核（xray/singbox/snell/mieru）下发改 staging 校验后切换——新二进制哈希校验后先落 staging，用新二进制对新配置跑校验（xray `run -test -c`、sing-box `check -c`；snell/mita 上游无离线 check 命令，改回环临时端口试启动探活、其余配置逐字保留），校验通过才快照上一版二进制+配置+meta 三件套（`.flyx-prev`，只留一代）并交换文件、meta 最后写入；同版本纯配置更新同样先校验。校验失败不停止旧进程、旧配置继续运行，原因记入内核 last_error；切换后启动/settle 失败自动回滚上一版一次并重启旧版，last_error 明示回滚。agent 重启发现上次切换未成功启动（meta pending 标记）且启动失败时同样回滚三件套。校验以每内核降权身份运行、固定 argv 无 shell、20 秒超时、输出截断；快照失败（如存量目录属主形态不允许读取）时明示降级为无自动回滚继续切换，不静默。注意：校验失败的配置不会生效（含删除最后一个 Mieru 用户这类撤销类变更），需按 last_error 修复后重新同步，或删除/停用入站（停用下发不走校验门、直接停止）
+- **内核版本兼容门（行为变化）**：四内核各定已验证最高版本线——sing-box **1.14**、Xray **26.12**、Mieru **3.41**、Snell **6.0**（以当前渲染实际适配/实测版本为准）；min/max/已知坏版本区间同一数据结构（当前无已知坏版本硬拦截区间，结构与测试已备，后续坏版本一行数据即可全路径拦截）。高于已验证最高线或 prerelease（含上游标 prerelease 的 release）安装须显式确认（安装弹窗勾选 + API `confirmRisk` 强制）；`latest` 解析到超上限/预发布时不静默安装，弹窗明示解析出的具体版本、确认后装该具体版本。低于最低线（Xray <26.5.9）与已知坏版本硬拒绝。存量已装超上限不强拆：升级迁移时存量版本自动记为已确认继续同步，内核页与入站预检只提示；备份导入/恢复的内核版本不带确认（超上限/预发布导入后同步暂停并提示，须在内核页重新确认；已知坏/低于最低线不导入并在导入报告列明）。同步与面板缓存下发路径同受此门，未确认版本不下发到节点、运行中内核不受影响
+- **内核弃用警告采集上报（新增）**：agent 解析四内核日志中的 deprecation 警告（sing-box 为主，xray/mieru/snell 同口径；控制字符/ANSI 剥离、URL 去除、字段与消息截断、每内核封顶 20 条），随遥测上报面板，内核页展示；通知事件新增「内核弃用警告」，同内核同字段同版本只通知一次（已报状态落库，面板/agent/内核重启不重报；内核版本变化后可再报），可在全局与单机通知设置中开关
+- **实测二进制版本与漂移明示（新增）**：agent 启动后跑固定 argv 版本命令实测二进制版本（sing-box/xray/mita `version`，2 秒超时、降权身份、按二进制哈希缓存持久化；超时/解析失败诚实报 unknown；Snell 无已核实版本命令、恒报 unknown 不猜），面板与记录版本比对，不一致时内核页明示漂移
+- **lastError 取本次日志尾（行为变化）**：内核启动/settle/退出错误取本次启动新增日志最后数行（不再只取最后一行、也不混入上次运行日志），unknown field 字段名等关键细节保留；150ms 后才退出的内核不再被泛化 `process exited` 覆盖已有日志错误（只追加退出状态）；面板侧截断改头+尾保留，不再砍掉尾部关键行
+- **链式出站源内核版本门（行为变化）**：源 sing-box 版本不足以表达目标协议时同步报错给理由、不照发无效出站——AnyTLS 目标需源 ≥1.12、Naive 目标需源 ≥1.13、Hysteria2 目标带 bbrProfile/gecko obfs 需源 ≥1.14；入站预检同口径列为同步阻断
+- **Mieru 字段版本下限（行为变化）**：按 mita 官方 proto 引入版本设门（渲染与预检同口径，存量列出）：dns.dualStack ≥3.11、trafficPattern ≥3.28、trafficPattern.padding ≥3.34、lowEntropy ≥3.35、listenIPAddress（具体监听 IP）≥3.37、tcpFragment target/minLen/maxLen/maxFragments ≥3.41；低于下限同步阻断并指明字段与所需版本，升级内核或删字段解除。注意 Mieru 3.41 服务端强制 user hint，mieru ≤3.30.1 / mihomo ≤1.19.23 客户端连不上 3.41 服务端（客户端兼容问题，非服务端缺陷，未设拦截）
+- **Xray scMaxEachPostBytes 门（行为变化）**：高级配置任意嵌套（xhttpSettings/.extra/downloadSettings）中 `scMaxEachPostBytes` 为 0、以 0 开头的范围串（如 `"0-1000000"`）或倒置范围时保存/渲染拦截、存量入站预检列为同步阻断（新版 Xray 启动即拒此类取值，要求 0 < 起始 ≤ 结束）
+
 - **内核安装 sync 失败回退期望版本（行为变化）**：安装/升级同步失败（渲染、下载、校验、启动、回滚）时面板 DB 期望版本自动回退到 agent 实报/实际运行版本，任意入站保存不再反复重试坏升级；修复后须在内核页重新安装/升级才再尝试目标版本。成功才推进 installed/applied；遥测 applied_hash 只在内核实际运行（或按要求停止）时推进，失败/回滚不推进。首次安装无上一版可回退时保留期望版本待重试
 
 - **sing-box 订阅（行为变化）**：`domain_strategy`（已移除字段）迁移为 `domain_resolver: {server: "local", strategy}`，带 detour 的节点不发（官方口径 detour 启用时其他 dial 字段全被忽略，不假装生效）；纯节点模式补最小 DNS + `route.default_domain_resolver`，不再悬空；geoip rule-set 的 `download_detour`（1.14 弃用、1.16 移除）迁移为顶层 `http_clients` + `http_client`，**sing-box 订阅最低版本抬到 1.14**；http/h2 transport headers 补发，grpc 带 headers 跳过给理由；导入认 `domain_resolver`（非 local server/额外字段给导入警告不吞）

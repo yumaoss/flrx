@@ -189,6 +189,63 @@ fn normalize_reported_ip(raw: &str) -> Option<String> {
 /// Returns true when the frame may have changed subscription access
 /// (billed user traffic or set an IP suspension), so the caller can
 /// reconcile immediately instead of waiting for the periodic tick.
+/// Panel-side re-validation of agent-reported deprecation warnings:
+/// agent output is node-controlled, so cap count/field lengths,
+/// strip control characters and URLs, and dedupe by feature before
+/// anything lands in the DB or a notification.
+fn sanitize_deprecation_warnings(
+    warnings: &[flyx_common::protocol::DeprecationWarning],
+) -> String {
+    fn clean(raw: &str, cap: usize) -> String {
+        raw.chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>()
+            .split_whitespace()
+            .filter(|t| !t.contains("://"))
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(cap)
+            .collect()
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    for w in warnings.iter().take(20) {
+        let feature = clean(&w.feature, 120);
+        if feature.is_empty() || !seen.insert(feature.to_ascii_lowercase()) {
+            continue;
+        }
+        out.push(json!({
+            "feature": feature,
+            "deprecatedIn": clean(&w.deprecated_in, 32),
+            "removedIn": clean(&w.removed_in, 32),
+            "message": clean(&w.message, 300),
+        }));
+    }
+    if out.is_empty() {
+        String::new()
+    } else {
+        serde_json::Value::Array(out).to_string()
+    }
+}
+
+/// Measured binary version from telemetry: a version-shaped token
+/// or the honest "unknown"; anything else is dropped to "" (old
+/// agent / malformed report), never stored verbatim.
+fn sanitize_binary_version(raw: &str) -> String {
+    let v = raw.trim();
+    if v == "unknown" {
+        return v.to_string();
+    }
+    if v.len() <= 64
+        && crate::kernel::compat::parse_kernel_version(v).is_some()
+    {
+        v.trim_start_matches('v').to_string()
+    } else {
+        String::new()
+    }
+}
+
 fn ingest_kernel_status(state: &AppState, node_id: i64, ks: &KernelStatus) -> bool {
     // M15: bound array sizes before touching the DB. A 4 MiB frame could
     // otherwise carry tens of thousands of samples / arbitrary keys.
@@ -258,13 +315,17 @@ fn ingest_kernel_status_tx(
         } else {
             "stopped"
         };
+        let binary_version = sanitize_binary_version(&k.binary_version);
+        let deprecation_warnings = sanitize_deprecation_warnings(&k.deprecation_warnings);
         tx.execute(
             // applied_hash advances from telemetry only for a
             // kernel actually running (or stopped on request):
             // an enabled-but-dead report must not mark the
-            // config applied.
-            "UPDATE node_kernel SET status = ?1, installed_version = CASE WHEN ?2 != '' THEN ?2 ELSE installed_version END, applied_hash = CASE WHEN ?3 != '' AND (?8 = 0 OR ?9 = 1) THEN ?3 ELSE applied_hash END, last_error = ?4, updated_time = ?5 WHERE node_id = ?6 AND kernel_type = ?7",
-            params![status, k.version, k.config_hash, error, now, node_id, k.r#type, k.enabled as i32, k.running as i32],
+            // config applied. Measured version / deprecation
+            // warnings only overwrite when the agent actually
+            // reported them (empty = old agent, keep last known).
+            "UPDATE node_kernel SET status = ?1, installed_version = CASE WHEN ?2 != '' THEN ?2 ELSE installed_version END, applied_hash = CASE WHEN ?3 != '' AND (?8 = 0 OR ?9 = 1) THEN ?3 ELSE applied_hash END, last_error = ?4, updated_time = ?5, binary_version = CASE WHEN ?10 != '' THEN ?10 ELSE binary_version END, deprecation_warnings = CASE WHEN ?11 != '' OR ?12 = 1 THEN ?11 ELSE deprecation_warnings END WHERE node_id = ?6 AND kernel_type = ?7",
+            params![status, k.version, k.config_hash, error, now, node_id, k.r#type, k.enabled as i32, k.running as i32, binary_version, deprecation_warnings, (!k.binary_version.is_empty()) as i32],
         )?;
     }
 

@@ -1,3 +1,4 @@
+use crate::kernel::compat::{self, VersionGate};
 use crate::kernel::{capabilities_json, generate_ss2022_password};
 use crate::kernel::render::{
     accept_proxy_protocol_issue, check_port_overlap, ensure_client_credential_result,
@@ -66,13 +67,13 @@ fn kernel_control_action_valid(action: &str) -> bool {
 /// inboundCount comes from one GROUP BY subquery joined in, not a
 /// COUNT(*) per kernel row (N+1 on the kernel page).
 const KERNEL_LIST_SQL_ALL: &str =
-    "SELECT k.id, k.node_id, COALESCE(n.name, ''), n.status, k.kernel_type, k.version, k.installed_version, k.status, k.last_error, k.config_hash, k.applied_hash, k.enabled, k.updated_time, COALESCE(ib.cnt, 0)
+    "SELECT k.id, k.node_id, COALESCE(n.name, ''), n.status, k.kernel_type, k.version, k.installed_version, k.status, k.last_error, k.config_hash, k.applied_hash, k.enabled, k.updated_time, COALESCE(ib.cnt, 0), COALESCE(k.binary_version, ''), COALESCE(k.deprecation_warnings, ''), COALESCE(k.version_risk_confirmed_for, '')
      FROM node_kernel k
      LEFT JOIN node n ON n.id = k.node_id
      LEFT JOIN (SELECT kernel_id, COUNT(*) AS cnt FROM node_inbound GROUP BY kernel_id) ib ON ib.kernel_id = k.id
      ORDER BY k.node_id ASC, k.id ASC";
 const KERNEL_LIST_SQL_BY_NODE: &str =
-    "SELECT k.id, k.node_id, COALESCE(n.name, ''), n.status, k.kernel_type, k.version, k.installed_version, k.status, k.last_error, k.config_hash, k.applied_hash, k.enabled, k.updated_time, COALESCE(ib.cnt, 0)
+    "SELECT k.id, k.node_id, COALESCE(n.name, ''), n.status, k.kernel_type, k.version, k.installed_version, k.status, k.last_error, k.config_hash, k.applied_hash, k.enabled, k.updated_time, COALESCE(ib.cnt, 0), COALESCE(k.binary_version, ''), COALESCE(k.deprecation_warnings, ''), COALESCE(k.version_risk_confirmed_for, '')
      FROM node_kernel k
      LEFT JOIN node n ON n.id = k.node_id
      LEFT JOIN (SELECT kernel_id, COUNT(*) AS cnt FROM node_inbound GROUP BY kernel_id) ib ON ib.kernel_id = k.id
@@ -107,9 +108,12 @@ pub async fn kernel_list(State(state): State<AppState>, Json(req): Json<Value>) 
             let enabled: bool = r.get::<_, i32>(11)? != 0;
             let updated: i64 = r.get(12)?;
             let ib_count: i64 = r.get(13)?;
+            let binary_version: String = r.get(14)?;
+            let deprecation_warnings: String = r.get(15)?;
+            let confirmed_for: String = r.get(16)?;
             Ok((
                 kid, nid, nname, ktype, ver, inst_ver, db_status, last_err, cfg_hash, app_hash,
-                enabled, updated, ib_count,
+                enabled, updated, ib_count, binary_version, deprecation_warnings, confirmed_for,
             ))
         };
 
@@ -121,7 +125,19 @@ pub async fn kernel_list(State(state): State<AppState>, Json(req): Json<Value>) 
 
         raw_rows
             .into_iter()
-            .map(|(kid, nid, nname, ktype, ver, inst_ver, db_status, last_err, cfg_hash, app_hash, enabled, updated, ib_count)| {
+            .map(|(kid, nid, nname, ktype, ver, inst_ver, db_status, last_err, cfg_hash, app_hash, enabled, updated, ib_count, binary_version, deprecation_warnings, confirmed_for)| {
+                // Version-risk prompt for stock rows (over verified
+                // maximum / prerelease): display-only, never a
+                // teardown. Drift = measured binary version differs
+                // from the recorded installed version.
+                let risk_version = if inst_ver.trim().is_empty() { &ver } else { &inst_ver };
+                let version_risk = compat::version_risk_note(&ktype, risk_version)
+                    .unwrap_or_default();
+                let needs_confirm = compat::sync_gate_reason(&ktype, &ver, &confirmed_for)
+                    .is_some();
+                let drift = compat::version_drift(&inst_ver, &binary_version);
+                let warnings: Value =
+                    serde_json::from_str(&deprecation_warnings).unwrap_or_else(|_| json!([]));
                 let item = json!({
                     "id": kid,
                     "nodeId": nid,
@@ -129,6 +145,11 @@ pub async fn kernel_list(State(state): State<AppState>, Json(req): Json<Value>) 
                     "kernelType": ktype,
                     "version": ver,
                     "installedVersion": inst_ver,
+                    "binaryVersion": binary_version,
+                    "versionDrift": drift,
+                    "versionRisk": version_risk,
+                    "versionNeedsConfirm": needs_confirm,
+                    "deprecationWarnings": warnings,
                     "status": db_status,
                     "lastError": sanitize_kernel_last_error(&last_err),
                     "synced": !cfg_hash.is_empty() && cfg_hash == app_hash,
@@ -189,7 +210,7 @@ async fn resolve_and_pin_kernel(
     state: &AppState,
     kernel_type: &str,
     version: &str,
-) -> Result<String, String> {
+) -> Result<(String, bool), String> {
     let (repo, assets): (&str, Vec<(&str, String)>) = match kernel_type {
         "xray" => (
             "XTLS/Xray-core",
@@ -216,9 +237,9 @@ async fn resolve_and_pin_kernel(
         // pinned default so the agent receives a concrete version
         // (it rejects unresolved "latest" at install time).
         "snell" if version.trim().is_empty() || version.trim() == "latest" => {
-            return Ok("5.0.1".to_string());
+            return Ok(("5.0.1".to_string(), false));
         }
-        _ => return Ok(version.to_string()),
+        _ => return Ok((version.to_string(), false)),
     };
     let want_latest = version.trim().is_empty() || version.trim() == "latest";
     if !want_latest {
@@ -239,7 +260,7 @@ async fn resolve_and_pin_kernel(
                         .is_some_and(|h| h.len() == 64)
                 });
                 if covered {
-                    return Ok(ver.to_string());
+                    return Ok((ver.to_string(), false));
                 }
             }
         }
@@ -318,6 +339,10 @@ async fn resolve_and_pin_kernel(
     }
     let release: Value = serde_json::from_slice(&body)
         .map_err(|e| format!("解析 {kernel_type} Release 信息失败: {e}"))?;
+    let upstream_prerelease = release
+        .get("prerelease")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let tag = release
         .get("tag_name")
         .and_then(|v| v.as_str())
@@ -379,7 +404,7 @@ async fn resolve_and_pin_kernel(
     )
     .map_err(|e| e.to_string())?;
     tracing::info!(kernel = kernel_type, version = %resolved, "pinned kernel release sha256 digests");
-    Ok(resolved)
+    Ok((resolved, upstream_prerelease))
 }
 
 pub async fn kernel_install(
@@ -427,9 +452,40 @@ pub async fn kernel_install(
     }
     // "latest" (or an unpinned concrete version) is resolved against the
     // official release and pinned; the admin never hand-fills hashes.
-    let version = match resolve_and_pin_kernel(&state, &kernel_type, &version).await {
-        Ok(v) => v,
-        Err(e) => return err_msg(e),
+    let requested_latest = version == "latest";
+    let (version, upstream_prerelease) =
+        match resolve_and_pin_kernel(&state, &kernel_type, &version).await {
+            Ok(v) => v,
+            Err(e) => return err_msg(e),
+        };
+    // Version-compat gate (API-enforced, UI mirrors it): known-bad
+    // and below-minimum versions are hard-refused; above the
+    // verified maximum or prerelease needs explicit confirmRisk.
+    // `latest` resolving above the maximum prompts with the
+    // resolved version instead of silently installing it — the
+    // NEEDS_CONFIRM marker lets the UI resubmit the concrete
+    // version with confirmation.
+    let confirm_risk = bool_field(&req, &["confirmRisk", "confirm_risk"], false);
+    match compat::evaluate_version(&kernel_type, &version, upstream_prerelease) {
+        VersionGate::Blocked(reason) => return err_msg(reason),
+        VersionGate::NeedsConfirm(reasons) if !confirm_risk => {
+            return err_msg(format!(
+                "NEEDS_CONFIRM:{}。{}如确认安装，请勾选确认后重试{}",
+                version,
+                reasons.join("；"),
+                if requested_latest {
+                    format!("（latest 已解析为 {version}，确认后将安装该具体版本）")
+                } else {
+                    String::new()
+                }
+            ));
+        }
+        _ => {}
+    }
+    let confirmed_for = if confirm_risk {
+        version.clone()
+    } else {
+        String::new()
     };
 
     let kernel_id = {
@@ -441,10 +497,10 @@ pub async fn kernel_install(
         // through to the pre-existing row and report the old
         // version as installed.
         match conn.execute(
-            "INSERT INTO node_kernel (node_id, kernel_type, version, status, enabled, created_time, updated_time)
-             VALUES (?1, ?2, ?3, 'pending', 1, ?4, ?4)
-             ON CONFLICT(node_id, kernel_type) DO UPDATE SET version = excluded.version, enabled = 1, updated_time = excluded.updated_time",
-            params![node_id, kernel_type, version, now],
+            "INSERT INTO node_kernel (node_id, kernel_type, version, status, enabled, version_risk_confirmed_for, created_time, updated_time)
+             VALUES (?1, ?2, ?3, 'pending', 1, ?5, ?4, ?4)
+             ON CONFLICT(node_id, kernel_type) DO UPDATE SET version = excluded.version, enabled = 1, version_risk_confirmed_for = excluded.version_risk_confirmed_for, updated_time = excluded.updated_time",
+            params![node_id, kernel_type, version, now, confirmed_for],
         ) {
             Ok(1) => {}
             Ok(_) => return err_code(-2, "保存内核记录失败：未写入任何行"),
@@ -482,13 +538,31 @@ pub async fn kernel_install(
 
 pub async fn kernel_versions(Json(req): Json<Value>) -> ApiResult {
     let ktype = str_field(&req, &["kernelType", "type"]).to_ascii_lowercase();
+    let rule = compat::compat_rule(&ktype);
+    let (verified_max, min_version) = match &rule {
+        Some(rule) => (
+            format!(
+                "{}.{}",
+                rule.verified_max_minor.0, rule.verified_max_minor.1
+            ),
+            rule.min.unwrap_or("").to_string(),
+        ),
+        None => (String::new(), String::new()),
+    };
+    let annotate = |version: &str| {
+        let risk = compat::version_risk_note(&ktype, version).unwrap_or_default();
+        json!({
+            "version": version,
+            "prerelease": compat::parse_kernel_version(version)
+                .is_some_and(|v| v.is_prerelease()),
+            "verifiedMax": verified_max,
+            "minVersion": min_version,
+            "versionRisk": risk,
+        })
+    };
     let versions: Vec<Value> = match ktype.as_str() {
-        "snell" => vec![
-            json!({ "version": "5.0.1", "prerelease": false }),
-            json!({ "version": "6.0.0", "prerelease": false }),
-            json!({ "version": "4.1.1", "prerelease": false }),
-        ],
-        _ => vec![json!({ "version": "latest", "prerelease": false })],
+        "snell" => vec![annotate("5.0.1"), annotate("6.0.0"), annotate("4.1.1")],
+        _ => vec![annotate("latest")],
     };
     ok(json!(versions))
 }
@@ -6204,13 +6278,15 @@ mod tests {
              CREATE TABLE node_kernel (id INTEGER PRIMARY KEY, node_id INTEGER,
                 kernel_type TEXT, version TEXT, installed_version TEXT, status TEXT,
                 last_error TEXT, config_hash TEXT, applied_hash TEXT,
-                enabled INTEGER, updated_time INTEGER);
+                enabled INTEGER, updated_time INTEGER,
+                binary_version TEXT DEFAULT '', deprecation_warnings TEXT DEFAULT '',
+                version_risk_confirmed_for TEXT DEFAULT '');
              CREATE TABLE node_inbound (id INTEGER PRIMARY KEY, kernel_id INTEGER);
              INSERT INTO node VALUES (1, 'n1', 1), (2, 'n2', 0);
              INSERT INTO node_kernel VALUES
-                (10, 1, 'xray', '1', '1', 'running', '', 'h', 'h', 1, 100),
-                (11, 1, 'sing-box', '1', '1', 'running', '', 'h', 'h', 1, 100),
-                (12, 2, 'xray', '1', '1', 'running', '', 'h', 'h', 1, 100);
+                (10, 1, 'xray', '1', '1', 'running', '', 'h', 'h', 1, 100, '', '', ''),
+                (11, 1, 'sing-box', '1', '1', 'running', '', 'h', 'h', 1, 100, '', '', ''),
+                (12, 2, 'xray', '1', '1', 'running', '', 'h', 'h', 1, 100, '', '', '');
              INSERT INTO node_inbound (kernel_id) VALUES (10), (10), (12);",
         )
         .unwrap();

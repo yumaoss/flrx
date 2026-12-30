@@ -541,6 +541,10 @@ export interface KernelInfo {
   protocols: KernelProtocolCap[] | null;
   versions?: string[];
   certModes?: string[];
+  /** Highest minor line the panel is verified against (e.g. "1.14"). */
+  verifiedMax?: string;
+  /** Lowest supported version, when the rendered schema needs one. */
+  minVersion?: string;
 }
 
 /** A preset 分流 category (geosite list, China IPs, BT). */
@@ -581,6 +585,20 @@ export interface KernelApiItem {
   installedVersion: string;
   status: "pending" | "running" | "stopped" | "error" | string;
   lastError: string;
+  /** Agent-measured binary version ("unknown" = probe failed). */
+  binaryVersion?: string;
+  /** Measured version differs from the recorded installed version. */
+  versionDrift?: boolean;
+  /** Over verified-maximum / prerelease prompt for stock rows. */
+  versionRisk?: string;
+  /** Desired version still needs explicit risk confirmation. */
+  versionNeedsConfirm?: boolean;
+  deprecationWarnings?: {
+    feature: string;
+    deprecatedIn?: string;
+    removedIn?: string;
+    message?: string;
+  }[];
   synced: boolean;
   enabled: boolean;
   inboundCount: number;

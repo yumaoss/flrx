@@ -486,6 +486,149 @@ async fn evaluate_kernel_errors(state: &AppState) {
 }
 
 // ---------------------------------------------------------------------------
+// kernel_deprecation: agent-parsed kernel-log deprecation warnings
+// (node_kernel.deprecation_warnings). Notify once per
+// (kernel, feature, kernel version): the notified keys persist in
+// node_kernel.deprecation_notified, so panel/agent restarts and
+// kernel restarts never re-notify; a kernel version change may
+// notify again. Warnings that disappear stay in the notified set
+// (bounded) so a flapping warning does not spam.
+// ---------------------------------------------------------------------------
+
+fn deprecation_notify_plan(
+    warnings_json: &str,
+    notified_json: &str,
+    kernel_version: &str,
+) -> (Vec<(String, String, String)>, String) {
+    // Returns (new warnings as (feature, deprecated_in, removed_in),
+    // updated notified-keys JSON).
+    let warnings: Vec<Value> = serde_json::from_str(warnings_json).unwrap_or_default();
+    let mut notified: Vec<String> = serde_json::from_str(notified_json).unwrap_or_default();
+    let version = kernel_version.trim().trim_start_matches('v');
+    let mut fresh = Vec::new();
+    for w in &warnings {
+        let feature = w.get("feature").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if feature.is_empty() {
+            continue;
+        }
+        let key = format!("{version}|{}", feature.to_ascii_lowercase());
+        if notified.iter().any(|k| k == &key) {
+            continue;
+        }
+        notified.push(key);
+        fresh.push((
+            feature.to_string(),
+            w.get("deprecatedIn")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            w.get("removedIn")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        ));
+    }
+    // Bound the persisted set: keep the most recent 100 keys.
+    if notified.len() > 100 {
+        notified.drain(..notified.len() - 100);
+    }
+    (fresh, Value::Array(notified.into_iter().map(Value::String).collect()).to_string())
+}
+
+fn evaluate_kernel_deprecations(state: &AppState) {
+    if !global_enabled(state, "kernel_deprecation") {
+        return;
+    }
+    let now = Utc::now().timestamp_millis();
+    // (kernel_id, node_name, notify_events, kernel_type, version,
+    //  warnings_json, notified_json)
+    let rows: Vec<(i64, String, String, String, String, String, String)> = state
+        .db
+        .get()
+        .ok()
+        .and_then(|conn| {
+            conn.prepare(
+                "SELECT k.id, COALESCE(n.name, ''), COALESCE(n.notify_events, ''),
+                        k.kernel_type,
+                        CASE WHEN k.installed_version != '' THEN k.installed_version ELSE k.version END,
+                        COALESCE(k.deprecation_warnings, ''),
+                        COALESCE(k.deprecation_notified, '')
+                 FROM node_kernel k JOIN node n ON n.id = k.node_id
+                 WHERE k.enabled = 1 AND COALESCE(k.deprecation_warnings, '') != ''",
+            )
+            .ok()
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                })
+                .ok()
+                .map(|it| it.flatten().collect())
+            })
+        })
+        .unwrap_or_default();
+    for (kernel_id, node_name, notify_events, kernel_type, version, warnings, notified) in rows {
+        if !node_event_enabled(&notify_events, "kernel_deprecation") {
+            continue;
+        }
+        let (fresh, updated_notified) =
+            deprecation_notify_plan(&warnings, &notified, &version);
+        if fresh.is_empty() {
+            continue;
+        }
+        // Persist the notified keys before dispatching: a crash
+        // between the two must not re-notify (at-most-once is the
+        // right side for a warning that stays visible in the UI).
+        let persisted = state.db.get().ok().is_some_and(|conn| {
+            conn.execute(
+                "UPDATE node_kernel SET deprecation_notified = ?1 WHERE id = ?2",
+                params![updated_notified, kernel_id],
+            )
+            .is_ok_and(|n| n == 1)
+        });
+        if !persisted {
+            continue;
+        }
+        let label = format!(
+            "{} · {} 内核{}",
+            clean_name(&node_name, "未命名服务器"),
+            kernel_display_name(&kernel_type),
+            if version.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" {}", version.trim())
+            }
+        );
+        let mut lines = vec![format!("⚠️ 内核弃用警告\n{label} 日志出现弃用警告：")];
+        for (feature, deprecated_in, removed_in) in &fresh {
+            let mut line = format!("- {feature}");
+            if !deprecated_in.is_empty() {
+                line.push_str(&format!("（{deprecated_in} 起弃用"));
+                if !removed_in.is_empty() {
+                    line.push_str(&format!("，{removed_in} 移除"));
+                }
+                line.push('）');
+            } else if !removed_in.is_empty() {
+                line.push_str(&format!("（{removed_in} 移除）"));
+            }
+            lines.push(line);
+        }
+        lines.push(format!(
+            "升级内核前请先迁移相关配置，详情见内核页\n时间: {}",
+            fmt_time(now)
+        ));
+        dispatch(state, "kernel_deprecation", lines.join("\n"));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // inbound_down: agent-side TCP connect to the inbound's effective
 // listen address/port (loopback behind the SNI mux). This proves
 // the kernel is actually listening; it does not prove external
@@ -1503,6 +1646,7 @@ pub async fn evaluate_notify_events(state: &AppState) {
     }
     evaluate_node_offline(state).await;
     evaluate_kernel_errors(state).await;
+    evaluate_kernel_deprecations(state);
     evaluate_node_expiry(state).await;
     evaluate_user_quota(state).await;
     let online: HashSet<i64> = state.ws.online_node_ids().await.into_iter().collect();
@@ -1516,6 +1660,24 @@ pub async fn evaluate_notify_events(state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deprecation_notify_once_per_version() {
+        let warnings = r#"[{"feature":"legacy DNS servers","deprecatedIn":"1.12.0","removedIn":"1.14.0","message":"x"}]"#;
+        let (fresh, notified) = deprecation_notify_plan(warnings, "", "1.13.0");
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].0, "legacy DNS servers");
+        // Same version again: no re-notify (restart-safe).
+        let (fresh2, notified2) = deprecation_notify_plan(warnings, &notified, "1.13.0");
+        assert!(fresh2.is_empty());
+        assert_eq!(notified, notified2);
+        // Version change may notify again.
+        let (fresh3, _) = deprecation_notify_plan(warnings, &notified, "1.14.0");
+        assert_eq!(fresh3.len(), 1);
+        // Garbage JSON is empty, never a panic/spam source.
+        let (fresh4, _) = deprecation_notify_plan("not json", "also not", "1.14.0");
+        assert!(fresh4.is_empty());
+    }
 
     #[test]
     fn node_event_opt_out_parsing() {

@@ -6,9 +6,9 @@ use anyhow::{bail, Context, Result};
 use flate2::read::GzDecoder;
 use flyx_common::netsec::is_forbidden_ssrf_ip;
 use flyx_common::protocol::{
-    KernelApplyRequest, KernelControlRequest, KernelDownload, KernelPort, KernelState,
-    KernelStatus, MuxConfig, MuxState, ProcessSpec, UserCounter, UserOnlineIp,
-    STATS_PORT_RANGE_END, STATS_PORT_RANGE_START,
+    DeprecationWarning, KernelApplyRequest, KernelControlRequest, KernelDownload,
+    KernelPort, KernelState, KernelStatus, MuxConfig, MuxState, ProcessSpec, UserCounter,
+    UserOnlineIp, STATS_PORT_RANGE_END, STATS_PORT_RANGE_START,
 };
 use nft_kernel::{
     kernel_port_covers, ports_require_protection, validate_kernel_ports, EgressGuard,
@@ -846,6 +846,65 @@ struct PersistedKernelMeta {
     /// Absent (false) in legacy meta.
     #[serde(default)]
     pending_start: bool,
+    /// Measured binary version (the binary's own version command)
+    /// and the installed-binary SHA-256 it was measured from, so an
+    /// agent restart reports it without re-probing and a binary swap
+    /// invalidates it. "unknown" = probe timed out / unparsable.
+    #[serde(default)]
+    measured_version: String,
+    #[serde(default)]
+    measured_for_sha256: String,
+}
+
+/// Bounded kernel log buffer with a monotonic sequence per line, so
+/// an apply/start can name exactly the lines it produced ("本次
+/// apply 新增日志") even after older lines were evicted.
+#[derive(Default)]
+struct KernelLog {
+    next_seq: u64,
+    lines: VecDeque<(u64, String)>,
+}
+
+type LogBuf = Arc<Mutex<KernelLog>>;
+/// Agent-side deduplicated deprecation warnings for one kernel.
+type DeprecationBuf = Arc<Mutex<Vec<DeprecationWarning>>>;
+
+fn new_log_buf() -> LogBuf {
+    Arc::new(Mutex::new(KernelLog {
+        next_seq: 0,
+        lines: VecDeque::with_capacity(MAX_LOGS),
+    }))
+}
+
+async fn log_snapshot(logs: &LogBuf) -> Vec<String> {
+    logs.lock()
+        .await
+        .lines
+        .iter()
+        .map(|(_, line)| line.clone())
+        .collect()
+}
+
+async fn log_current_seq(logs: &LogBuf) -> u64 {
+    logs.lock().await.next_seq
+}
+
+/// Last `max_lines` non-empty lines produced after `since_seq`,
+/// each truncated, joined for a one-line last_error. This is what
+/// keeps an `unknown field "x"` line (rarely the very last line)
+/// from being lost behind a generic process-exit message.
+async fn new_log_tail(logs: &LogBuf, since_seq: u64, max_lines: usize) -> String {
+    let guard = logs.lock().await;
+    let mut tail: Vec<String> = guard
+        .lines
+        .iter()
+        .filter(|(seq, line)| *seq > since_seq && !line.trim().is_empty())
+        .map(|(_, line)| line.trim().chars().take(300).collect::<String>())
+        .collect();
+    if tail.len() > max_lines {
+        tail.drain(..tail.len() - max_lines);
+    }
+    tail.join(" | ")
 }
 
 struct SupervisedKernel {
@@ -868,7 +927,15 @@ struct SupervisedKernel {
     started_at: i64,
     consecutive_failures: u32,
     next_restart_at: Option<Instant>,
-    logs: Arc<Mutex<VecDeque<String>>>,
+    logs: LogBuf,
+    deprecations: DeprecationBuf,
+    /// Measured binary version for `binary_version_for_sha`
+    /// ("unknown" when the probe failed, "" before any probe).
+    binary_version: String,
+    binary_version_for_sha: String,
+    /// Log sequence at the most recent spawn, so a later exit can
+    /// quote the lines this start produced.
+    last_start_log_seq: u64,
     children: Vec<Child>,
     args: Vec<String>,
     processes: Vec<ProcessSpec>,
@@ -889,7 +956,12 @@ struct SupervisedKernel {
 }
 
 impl SupervisedKernel {
-    fn to_state(&self, include_logs: bool, logs_snapshot: Vec<String>) -> KernelState {
+    fn to_state(
+        &self,
+        include_logs: bool,
+        logs_snapshot: Vec<String>,
+        deprecation_warnings: Vec<DeprecationWarning>,
+    ) -> KernelState {
         KernelState {
             r#type: self.kernel_type.clone(),
             running: self.running,
@@ -905,7 +977,13 @@ impl SupervisedKernel {
             } else {
                 Vec::new()
             },
+            binary_version: self.binary_version.clone(),
+            deprecation_warnings,
         }
+    }
+
+    async fn deprecation_snapshot(&self) -> Vec<DeprecationWarning> {
+        self.deprecations.lock().await.clone()
     }
 }
 
@@ -1349,7 +1427,17 @@ impl KernelManager {
                                 started_at: 0,
                                 consecutive_failures: 0,
                                 next_restart_at: None,
-                                logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOGS))),
+                                logs: new_log_buf(),
+                                deprecations: Arc::new(Mutex::new(Vec::new())),
+                                binary_version: if !meta.measured_for_sha256.is_empty()
+                                    && meta.measured_for_sha256 == meta.installed_sha256
+                                {
+                                    meta.measured_version.clone()
+                                } else {
+                                    String::new()
+                                },
+                                binary_version_for_sha: meta.measured_for_sha256.clone(),
+                                last_start_log_seq: 0,
                                 children: Vec::new(),
                                 args: meta.args.clone(),
                                 processes: meta.processes.clone(),
@@ -2142,13 +2230,27 @@ impl KernelManager {
             ports: req.ports.clone(),
             stats_port: req.stats_port,
             stats_users: req.stats_users.clone(),
-            installed_sha256,
+            installed_sha256: installed_sha256.clone(),
             archive_sha256,
             extra_archive_sha256,
             extra_sha256,
             extra_versions,
             geo_sha256,
             pending_start: req.enabled,
+            measured_version: if !old_meta.measured_for_sha256.is_empty()
+                && old_meta.measured_for_sha256 == installed_sha256
+            {
+                old_meta.measured_version.clone()
+            } else {
+                String::new()
+            },
+            measured_for_sha256: if !old_meta.measured_for_sha256.is_empty()
+                && old_meta.measured_for_sha256 == installed_sha256
+            {
+                old_meta.measured_for_sha256.clone()
+            } else {
+                String::new()
+            },
         };
 
         // Get or create supervised kernel entry. Reported
@@ -2172,7 +2274,17 @@ impl KernelManager {
                         started_at: 0,
                         consecutive_failures: 0,
                         next_restart_at: None,
-                        logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOGS))),
+                        logs: new_log_buf(),
+                        deprecations: Arc::new(Mutex::new(Vec::new())),
+                        binary_version: if !old_meta.measured_for_sha256.is_empty()
+                            && old_meta.measured_for_sha256 == old_meta.installed_sha256
+                        {
+                            old_meta.measured_version.clone()
+                        } else {
+                            String::new()
+                        },
+                        binary_version_for_sha: old_meta.measured_for_sha256.clone(),
+                        last_start_log_seq: 0,
                         children: Vec::new(),
                         args: old_meta.args.clone(),
                         processes: old_meta.processes.clone(),
@@ -2240,6 +2352,13 @@ impl KernelManager {
         guard.error.clear();
         guard.consecutive_failures = 0;
         guard.next_restart_at = None;
+        if !meta.installed_sha256.is_empty()
+            && guard.binary_version_for_sha != meta.installed_sha256
+        {
+            guard.binary_version.clear();
+            guard.binary_version_for_sha.clear();
+        }
+        guard.deprecations.lock().await.clear();
 
         if !req.enabled {
             guard.running = false;
@@ -2261,8 +2380,9 @@ impl KernelManager {
                 guard.error = err.to_string();
                 return Err(err);
             }
-            let logs_snap = guard.logs.lock().await.iter().cloned().collect();
-            return Ok(guard.to_state(false, logs_snap));
+            let logs_snap = log_snapshot(&guard.logs).await;
+            let warnings = guard.deprecation_snapshot().await;
+            return Ok(guard.to_state(false, logs_snap, warnings));
         }
 
         // Enabled: nft protection first, then start + settle. Any
@@ -2286,8 +2406,9 @@ impl KernelManager {
                     warnings.push(w);
                 }
                 guard.error = warnings.join("；");
-                let logs_snap = guard.logs.lock().await.iter().cloned().collect();
-                Ok(guard.to_state(false, logs_snap))
+                let logs_snap = log_snapshot(&guard.logs).await;
+                let dep_warnings = guard.deprecation_snapshot().await;
+                Ok(guard.to_state(false, logs_snap, dep_warnings))
             }
             Err(err) => {
                 guard.running = false;
@@ -2696,16 +2817,18 @@ impl KernelManager {
         let logs_snap: Vec<String> = {
             let l = guard.logs.lock().await;
             let n = if req.lines > 0 { req.lines } else { MAX_LOGS };
-            l.iter()
+            l.lines
+                .iter()
                 .rev()
                 .take(n)
-                .cloned()
+                .map(|(_, line)| line.clone())
                 .collect::<Vec<_>>()
                 .into_iter()
                 .rev()
                 .collect()
         };
-        Ok(guard.to_state(include_logs, logs_snap))
+        let warnings = guard.deprecation_snapshot().await;
+        Ok(guard.to_state(include_logs, logs_snap, warnings))
     }
 
     pub async fn apply_mux(&self, cfg: MuxConfig) -> MuxState {
@@ -2745,17 +2868,23 @@ impl KernelManager {
         let mut stats_errors: Vec<String> = Vec::new();
         for entry in entries {
             let mut guard = entry.lock().await;
-            // Reap dead children if any
+            // Reap dead children if any. A kernel that exits after
+            // the start probe (150ms) must not have its actionable
+            // log lines overwritten by a generic "process exited":
+            // quote this start's new log tail, and keep any richer
+            // error already recorded.
             let mut alive = true;
-            let mut exit_err = None;
+            let mut exit_status = None;
             for child in &mut guard.children {
                 if let Ok(Some(status)) = child.try_wait() {
                     alive = false;
-                    exit_err = Some(format!("process exited: {status}"));
+                    exit_status = Some(status.to_string());
                 }
             }
-            if let Some(err_msg) = exit_err {
-                guard.error = err_msg;
+            if let Some(status) = exit_status {
+                let tail =
+                    new_log_tail(&guard.logs, guard.last_start_log_seq, 5).await;
+                guard.error = merge_exit_error(&guard.error, &status, &tail);
             }
             if !alive {
                 guard.running = false;
@@ -2837,7 +2966,8 @@ impl KernelManager {
             if !guard.stats_error.is_empty() {
                 stats_errors.push(format!("{}: {}", guard.kernel_type, guard.stats_error));
             }
-            states.push(guard.to_state(false, Vec::new()));
+            let warnings = guard.deprecation_snapshot().await;
+            states.push(guard.to_state(false, Vec::new(), warnings));
         }
 
         // Per-user metering from the kernel stats APIs, summed over
@@ -2987,15 +3117,17 @@ impl KernelManager {
                 continue;
             }
             let mut dead = guard.children.is_empty();
-            let mut exit_err = None;
+            let mut exit_status = None;
             for child in &mut guard.children {
                 if let Ok(Some(status)) = child.try_wait() {
                     dead = true;
-                    exit_err = Some(format!("exited: {status}"));
+                    exit_status = Some(status.to_string());
                 }
             }
-            if let Some(err_msg) = exit_err {
-                guard.error = err_msg;
+            if let Some(status) = exit_status {
+                let tail =
+                    new_log_tail(&guard.logs, guard.last_start_log_seq, 5).await;
+                guard.error = merge_exit_error(&guard.error, &status, &tail);
             }
             if !dead && guard.running {
                 if guard.consecutive_failures > 0
@@ -5048,15 +5180,10 @@ async fn settle_children(k: &mut SupervisedKernel, window: Duration) -> Result<(
                 k.running = false;
                 k.pid = 0;
                 sleep(Duration::from_millis(30)).await;
-                let tail = k
-                    .logs
-                    .lock()
-                    .await
-                    .iter()
-                    .rev()
-                    .find(|l| !l.trim().is_empty())
-                    .cloned()
-                    .unwrap_or_default();
+                // Last several lines this start produced, not just
+                // the final one: the actionable line (unknown
+                // field "x") is rarely last.
+                let tail = new_log_tail(&k.logs, k.last_start_log_seq, 5).await;
                 if tail.is_empty() {
                     bail!("内核启动后立即退出: {status}");
                 } else {
@@ -5172,6 +5299,8 @@ async fn start_kernel_processes(k: &mut SupervisedKernel) -> Result<()> {
         k.processes.clone()
     };
 
+    // Lines after this sequence belong to this start attempt.
+    k.last_start_log_seq = log_current_seq(&k.logs).await;
     for spec in specs {
         let exe = if spec.bin.trim().is_empty() {
             k.bin_path.clone()
@@ -5224,16 +5353,19 @@ async fn start_kernel_processes(k: &mut SupervisedKernel) -> Result<()> {
             k.pid = child.id().unwrap_or(0);
         }
         let logs = k.logs.clone();
+        let deprecations = k.deprecations.clone();
         if let Some(stdout) = child.stdout.take() {
             let l = logs.clone();
+            let d = deprecations.clone();
             tokio::spawn(async move {
-                read_bounded_lines(stdout, l).await;
+                read_bounded_lines(stdout, l, d).await;
             });
         }
         if let Some(stderr) = child.stderr.take() {
             let l = logs.clone();
+            let d = deprecations.clone();
             tokio::spawn(async move {
-                read_bounded_lines(stderr, l).await;
+                read_bounded_lines(stderr, l, d).await;
             });
         }
         k.children.push(child);
@@ -5246,15 +5378,7 @@ async fn start_kernel_processes(k: &mut SupervisedKernel) -> Result<()> {
             k.pid = 0;
             k.running = false;
             sleep(Duration::from_millis(30)).await;
-            let tail = k
-                .logs
-                .lock()
-                .await
-                .iter()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .cloned()
-                .unwrap_or_default();
+            let tail = new_log_tail(&k.logs, k.last_start_log_seq, 5).await;
             if tail.is_empty() {
                 bail!("内核启动后立即退出: {status}");
             } else {
@@ -5264,10 +5388,281 @@ async fn start_kernel_processes(k: &mut SupervisedKernel) -> Result<()> {
     }
     k.running = true;
     k.started_at = chrono_now_ms();
+    // Measured binary version, cached per installed-binary hash:
+    // probe once per binary, not on every restart. The recorded
+    // hash was re-verified above (M20) before anything runs.
+    let installed_sha = meta.installed_sha256.clone();
+    if k.binary_version.is_empty()
+        || (!installed_sha.is_empty() && k.binary_version_for_sha != installed_sha)
+    {
+        k.binary_version =
+            probe_binary_version(&k.kernel_type, &k.bin_path, &k.dir, kernel_ids).await;
+        k.binary_version_for_sha = installed_sha.clone();
+        if let Some(mut stored) = read_meta(&k.dir) {
+            if stored.installed_sha256 == installed_sha
+                && (stored.measured_version != k.binary_version
+                    || stored.measured_for_sha256 != installed_sha)
+            {
+                stored.measured_version = k.binary_version.clone();
+                stored.measured_for_sha256 = installed_sha;
+                let _ = crate::config::write_file_atomic(
+                    &k.dir.join("meta.json"),
+                    &serde_json::to_vec_pretty(&stored).unwrap_or_default(),
+                );
+            }
+        }
+    }
     Ok(())
 }
 
-async fn read_bounded_lines<R: AsyncRead + Unpin>(mut reader: R, logs: Arc<Mutex<VecDeque<String>>>) {
+/// Merge a process-exit observation into the recorded error without
+/// destroying actionable detail: a rich existing error (apply
+/// failure, ACME note, earlier log tail) is kept and annotated once;
+/// an empty/generic error becomes the exit status plus this start's
+/// new log tail.
+fn merge_exit_error(existing: &str, status: &str, tail: &str) -> String {
+    let existing = existing.trim();
+    let generic = existing.is_empty()
+        || existing.starts_with("process exited")
+        || existing.starts_with("exited:");
+    if generic {
+        if tail.is_empty() {
+            format!("process exited: {status}")
+        } else {
+            format!("process exited: {status} ({tail})")
+        }
+    } else if existing.contains("进程已退出") {
+        existing.to_string()
+    } else if tail.is_empty() || existing.contains(tail) {
+        format!("{existing}（进程已退出 {status}）")
+    } else {
+        format!("{existing}（进程已退出 {status}: {tail}）")
+    }
+}
+
+/// Strip control characters (ANSI escapes, CR, NUL...) from a kernel
+/// log line before it is parsed/stored/reported: log content is
+/// attacker-influencable via client-controlled fields and must not
+/// smuggle terminal escapes or fake structure into the panel.
+fn clean_log_line(line: &str) -> String {
+    line.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// First version-looking token at/after `marker` in a cleaned line:
+/// "deprecated in sing-box 1.12.0" -> "1.12.0",
+/// "will be removed in 1.14.0" -> "1.14.0".
+fn version_after_marker(lower: &str, marker: &str) -> String {
+    let Some(pos) = lower.find(marker) else {
+        return String::new();
+    };
+    for token in lower[pos + marker.len()..].split_whitespace().take(4) {
+        let token = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.');
+        let token = token.trim_start_matches('v');
+        let parts: Vec<&str> = token.split('.').collect();
+        if (2..=3).contains(&parts.len())
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return token.to_string();
+        }
+    }
+    String::new()
+}
+
+/// Parse one kernel log line into a structured deprecation warning.
+/// Generic across kernels (sing-box is the primary source; xray /
+/// mieru / snell lines of the same shape parse identically):
+///   WARN[0000] legacy DNS servers is deprecated in sing-box 1.12.0
+///   and will be removed in sing-box 1.14.0, checkout documentation
+///   for migration: https://...
+/// URLs are dropped, every field is truncated, control characters
+/// are stripped — the panel re-validates on ingest regardless.
+fn parse_deprecation_warning(line: &str) -> Option<DeprecationWarning> {
+    let cleaned = clean_log_line(line);
+    let lower = cleaned.to_ascii_lowercase();
+    if !lower.contains("deprecated") && !lower.contains("deprecation") {
+        return None;
+    }
+    // Feature = text before the deprecation verb, minus any
+    // level/timestamp prefix ("WARN[0000] ", "[Warning] ").
+    let verb_pos = [" is deprecated", " are deprecated", " was deprecated", " deprecated"]
+        .iter()
+        .filter_map(|m| lower.find(m))
+        .min()?;
+    let mut feature = cleaned[..verb_pos].trim().to_string();
+    if let Some(bracket) = feature.rfind("] ") {
+        feature = feature[bracket + 2..].trim().to_string();
+    }
+    let feature: String = feature
+        .trim_matches(|c: char| matches!(c, ':' | '-' | '|' | '"'))
+        .trim()
+        .chars()
+        .take(120)
+        .collect();
+    if feature.is_empty() || !feature.chars().any(|c| c.is_alphabetic()) {
+        return None;
+    }
+    let deprecated_in = version_after_marker(&lower, "deprecated in ")
+        .if_empty_then(|| version_after_marker(&lower, "deprecated since "));
+    let removed_in = version_after_marker(&lower, "removed in ");
+    let message: String = cleaned
+        .split_whitespace()
+        .filter(|t| !t.contains("://"))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(300)
+        .collect();
+    Some(DeprecationWarning {
+        feature,
+        deprecated_in,
+        removed_in,
+        message,
+    })
+}
+
+trait IfEmptyThen {
+    fn if_empty_then(self, f: impl FnOnce() -> String) -> String;
+}
+impl IfEmptyThen for String {
+    fn if_empty_then(self, f: impl FnOnce() -> String) -> String {
+        if self.is_empty() {
+            f()
+        } else {
+            self
+        }
+    }
+}
+
+const MAX_DEPRECATION_WARNINGS: usize = 20;
+
+async fn record_deprecation(deprecations: &DeprecationBuf, line: &str) {
+    let Some(warning) = parse_deprecation_warning(line) else {
+        return;
+    };
+    let mut guard = deprecations.lock().await;
+    let key = warning.feature.to_ascii_lowercase();
+    if guard
+        .iter()
+        .any(|w| w.feature.to_ascii_lowercase() == key)
+    {
+        return;
+    }
+    if guard.len() >= MAX_DEPRECATION_WARNINGS {
+        return;
+    }
+    guard.push(warning);
+}
+
+/// Fixed-argv version probe per kernel. Snell has no verified
+/// version flag (an unknown flag may start the server), so it
+/// honestly reports "unknown" instead of guessing; the panel shows
+/// that as measured-unknown, never as drift.
+fn binary_version_args(kernel_type: &str) -> Option<&'static [&'static str]> {
+    match kernel_type {
+        "singbox" | "xray" | "mieru" => Some(&["version"]),
+        _ => None,
+    }
+}
+
+/// First semver-looking token in version-command output:
+/// "sing-box version 1.14.9", "Xray 26.12.22 (Xray, ...)",
+/// mita's banner. Build/go tokens after the version never win
+/// because the scan takes the first match.
+fn parse_binary_version_output(output: &str) -> Option<String> {
+    for token in output.split_whitespace() {
+        let token = token.trim_matches(|c: char| {
+            matches!(c, '(' | ')' | '[' | ']' | ',' | ':' | '"' | '\'')
+        });
+        let token = token.trim_start_matches('v').trim_start_matches('V');
+        let (core, pre) = match token.split_once('-') {
+            Some((c, p)) => (c, Some(p)),
+            None => (token, None),
+        };
+        let parts: Vec<&str> = core.split('.').collect();
+        if parts.len() != 3 {
+            continue;
+        }
+        if !parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        if let Some(pre) = pre {
+            if pre.is_empty()
+                || !pre
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
+            {
+                continue;
+            }
+            return Some(format!("{core}-{pre}"));
+        }
+        return Some(core.to_string());
+    }
+    None
+}
+
+/// Run the kernel's version command under the kernel identity with
+/// a clean environment, 2s timeout and capped output. Any failure
+/// (spawn, timeout, unparsable) is an honest "unknown".
+async fn probe_binary_version(
+    kernel_type: &str,
+    bin: &Path,
+    dir: &Path,
+    kernel_ids: Option<(u32, u32)>,
+) -> String {
+    let Some(args) = binary_version_args(kernel_type) else {
+        return "unknown".to_string();
+    };
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    crate::privs::clean_env_tokio(&mut cmd);
+    kernel_privs::configure_child(&mut cmd, kernel_ids);
+    let run = async {
+        let mut child = cmd.spawn().ok()?;
+        let mut out = Vec::new();
+        if let Some(mut stdout) = child.stdout.take() {
+            let mut buf = [0u8; 4096];
+            loop {
+                match stdout.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        out.extend_from_slice(&buf[..n]);
+                        if out.len() >= 8192 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = child.wait().await;
+        Some(out)
+    };
+    match timeout(Duration::from_secs(2), run).await {
+        Ok(Some(bytes)) => parse_binary_version_output(&String::from_utf8_lossy(&bytes))
+            .unwrap_or_else(|| "unknown".to_string()),
+        _ => "unknown".to_string(),
+    }
+}
+
+async fn read_bounded_lines<R: AsyncRead + Unpin>(
+    mut reader: R,
+    logs: LogBuf,
+    deprecations: DeprecationBuf,
+) {
     let mut chunk = [0u8; 4096];
     let mut line_buf: Vec<u8> = Vec::with_capacity(512);
     let mut discarding_until_nl = false;
@@ -5277,6 +5672,7 @@ async fn read_bounded_lines<R: AsyncRead + Unpin>(mut reader: R, logs: Arc<Mutex
             Ok(0) | Err(_) => {
                 if !line_buf.is_empty() {
                     let s = String::from_utf8_lossy(&line_buf).to_string();
+                    record_deprecation(&deprecations, &s).await;
                     push_log(&logs, s).await;
                 }
                 break;
@@ -5286,6 +5682,7 @@ async fn read_bounded_lines<R: AsyncRead + Unpin>(mut reader: R, logs: Arc<Mutex
                     if b == b'\n' {
                         let s = String::from_utf8_lossy(&line_buf).to_string();
                         if !s.is_empty() || !discarding_until_nl {
+                            record_deprecation(&deprecations, &s).await;
                             push_log(&logs, s).await;
                         }
                         line_buf.clear();
@@ -5338,12 +5735,14 @@ async fn stop_children(children: &mut Vec<Child>) {
     }
 }
 
-async fn push_log(logs: &Mutex<VecDeque<String>>, line: String) {
+async fn push_log(logs: &LogBuf, line: String) {
     let mut g = logs.lock().await;
-    if g.len() >= MAX_LOGS {
-        g.pop_front();
+    if g.lines.len() >= MAX_LOGS {
+        g.lines.pop_front();
     }
-    g.push_back(line);
+    g.next_seq += 1;
+    let seq = g.next_seq;
+    g.lines.push_back((seq, line));
 }
 
 fn redact_url_for_log(raw: &str) -> String {
@@ -7751,6 +8150,89 @@ mod tests {
             "sing-box version 1.14.9\nTags: with_quic,with_clash_api,with_acme\n"
         ));
         assert!(!parse_singbox_version_tags("sing-box version 1.14.9\n"));
+    }
+
+    #[test]
+    fn deprecation_warning_parse_singbox_and_generic() {
+        let w = parse_deprecation_warning(
+            "WARN[0000] legacy DNS servers is deprecated in sing-box 1.12.0 and will be removed in sing-box 1.14.0, checkout documentation for migration: https://sing-box.sagernet.org/migration/",
+        )
+        .unwrap();
+        assert_eq!(w.feature, "legacy DNS servers");
+        assert_eq!(w.deprecated_in, "1.12.0");
+        assert_eq!(w.removed_in, "1.14.0");
+        assert!(!w.message.contains("://"), "{}", w.message);
+        let w = parse_deprecation_warning(
+            "2026/12/30 08:00:00 [Warning] transport/internet: the feature X is deprecated and will be removed in 27.1.0",
+        )
+        .unwrap();
+        assert!(w.feature.contains("feature X"), "{}", w.feature);
+        assert_eq!(w.removed_in, "27.1.0");
+        assert!(parse_deprecation_warning("INFO started").is_none());
+        assert!(parse_deprecation_warning("deprecated").is_none());
+        // Control characters / ANSI are stripped, fields truncated.
+        let long = format!("WARN[0000] \x1b[31m{} is deprecated in 1.12.0", "x".repeat(500));
+        let w = parse_deprecation_warning(&long).unwrap();
+        assert!(w.feature.chars().count() <= 120);
+        assert!(!w.message.contains('\x1b'));
+        assert!(w.message.chars().count() <= 300);
+    }
+
+    #[tokio::test]
+    async fn deprecation_dedupe_and_log_tail() {
+        let deps: DeprecationBuf = Arc::new(Mutex::new(Vec::new()));
+        record_deprecation(&deps, "WARN[0000] legacy DNS servers is deprecated in sing-box 1.12.0").await;
+        record_deprecation(&deps, "WARN[0001] legacy DNS servers is deprecated in sing-box 1.12.0").await;
+        record_deprecation(&deps, "WARN[0002] legacy special outbounds is deprecated in sing-box 1.11.0").await;
+        assert_eq!(deps.lock().await.len(), 2);
+
+        let logs = new_log_buf();
+        push_log(&logs, "old line".into()).await;
+        let since = log_current_seq(&logs).await;
+        push_log(&logs, "FATAL unknown field \"bogus_field\"".into()).await;
+        push_log(&logs, "".into()).await;
+        push_log(&logs, "exit".into()).await;
+        let tail = new_log_tail(&logs, since, 5).await;
+        assert!(tail.contains("unknown field"), "{tail}");
+        assert!(!tail.contains("old line"), "{tail}");
+    }
+
+    #[test]
+    fn binary_version_output_parse() {
+        assert_eq!(
+            parse_binary_version_output("sing-box version 1.14.9\nTags: with_quic\n").as_deref(),
+            Some("1.14.9")
+        );
+        assert_eq!(
+            parse_binary_version_output("Xray 26.12.22 (Xray, Penetrates Everything.) abc (go1.27.1 linux/amd64)\n").as_deref(),
+            Some("26.12.22")
+        );
+        assert_eq!(
+            parse_binary_version_output("mita version 3.41.0").as_deref(),
+            Some("3.41.0")
+        );
+        assert_eq!(
+            parse_binary_version_output("sing-box version 1.15.0-alpha.2").as_deref(),
+            Some("1.15.0-alpha.2")
+        );
+        assert!(parse_binary_version_output("no version here").is_none());
+        assert!(binary_version_args("snell").is_none());
+    }
+
+    #[test]
+    fn merge_exit_error_keeps_rich_detail() {
+        // Generic/empty becomes exit + tail (unknown field survives).
+        let e = merge_exit_error("", "exit status: 1", "unknown field \"x\" | exit");
+        assert!(e.contains("unknown field"), "{e}");
+        // Rich error kept, annotated once.
+        let e = merge_exit_error("校验失败: unknown field \"x\"", "exit status: 1", "tail");
+        assert!(e.starts_with("校验失败"), "{e}");
+        assert!(e.contains("进程已退出"), "{e}");
+        let e2 = merge_exit_error(&e, "exit status: 1", "tail");
+        assert_eq!(e, e2);
+        // Generic previous exit is replaced, not stacked.
+        let e = merge_exit_error("process exited: exit status: 1", "exit status: 2", "");
+        assert_eq!(e, "process exited: exit status: 2");
     }
 
     #[test]
