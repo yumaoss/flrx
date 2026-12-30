@@ -1735,9 +1735,12 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
     // meter-created sets of the same name/type, so stock machines
     // upgrade in one apply and re-applies stay clean on every nft
     // version. Set names/types match what the meter form created.
+    let mut rate_limit_sets: Vec<String> = Vec::new();
     if cfg.allow_icmp {
         out.push_str("  set icmp_echo_v4 { type ipv4_addr; size 65535; flags dynamic; }\n");
         out.push_str("  set icmp_echo_v6 { type ipv6_addr; size 65535; flags dynamic; }\n");
+        rate_limit_sets.push("icmp_echo_v4".into());
+        rate_limit_sets.push("icmp_echo_v6".into());
     }
     for (idx, rule) in cfg.rules.iter().enumerate() {
         if rule.enabled && rule.rate_limit.is_some() {
@@ -1747,6 +1750,8 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
             out.push_str(&format!(
                 "  set rl_fw_{idx}_v6 {{ type ipv6_addr; size 65535; flags dynamic; }}\n"
             ));
+            rate_limit_sets.push(format!("rl_fw_{idx}_v4"));
+            rate_limit_sets.push(format!("rl_fw_{idx}_v6"));
         }
     }
     // 1. Optional prerouting chain for local port redirects
@@ -2054,6 +2059,18 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
     }
     out.push_str("  }\n");
     out.push_str("}\n");
+    // Named sets (and their elements) survive `flush table`, unlike
+    // the anonymous sets the old meter form created on nft < 1.1.0.
+    // A surviving element keeps the limit expression cloned at
+    // insert time, so without this reset a tightened rate would not
+    // apply to sources already in the set, an idx reused by another
+    // rule would inherit the old bucket, and a set filled by spoofed
+    // sources would fail open for every new source forever. Flush
+    // each declared set in the same transaction (quota table
+    // precedent) to restore per-apply bucket reset semantics.
+    for name in &rate_limit_sets {
+        out.push_str(&format!("flush set inet flyx_fw {name}\n"));
+    }
     Ok(out)
 }
 
@@ -2355,6 +2372,13 @@ mod tests {
             "set rl_fw_0_v6 { type ipv6_addr; size 65535; flags dynamic; }",
         ] {
             assert_eq!(script.matches(decl).count(), 1, "{decl}\n{script}");
+        }
+        for name in ["icmp_echo_v4", "icmp_echo_v6", "rl_fw_0_v4", "rl_fw_0_v6"] {
+            assert_eq!(
+                script.matches(&format!("flush set inet flyx_fw {name}")).count(),
+                1,
+                "{name}\n{script}"
+            );
         }
         // allow_icmp=false: no echo opening at all, PMTUD stays.
         let mut no_icmp = plan.clone();
