@@ -14,8 +14,16 @@
       (function () {
         var icon = "/favicon.ico";
         var mode = "";
+        var isSafeFavicon = function (v) {
+          return (
+            /^https?:\/\//i.test(v) ||
+            /^\/[^\\"'<>()\s]+$/.test(v) ||
+            /^data:image\/(png|jpeg|webp|gif|x-icon);base64,[A-Za-z0-9+/=]+$/i.test(v)
+          );
+        };
         try {
-          icon = (localStorage.getItem("vite_config_app_favicon") || "").trim() || icon;
+          var cached = (localStorage.getItem("vite_config_app_favicon") || "").trim();
+          if (isSafeFavicon(cached)) icon = cached;
           mode = localStorage.getItem("flyx:theme") || "";
         } catch (_) {}
         var link = document.createElement("link");

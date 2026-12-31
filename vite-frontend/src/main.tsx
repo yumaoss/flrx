@@ -12,8 +12,10 @@ import "@/styles/globals.css";
 import { loadFlagFont } from "@/utils/flags";
 import { stripHardRefreshParam } from "@/utils/hard-refresh";
 import { healStaleShell } from "@/utils/runtime-version";
+import { purgeLegacySessionKeys } from "@/utils/session";
 
 stripHardRefreshParam();
+purgeLegacySessionKeys();
 
 // If the backend was upgraded but this bundle is the previous build
 // (stale PWA shell), hard-refresh once into the new frontend.

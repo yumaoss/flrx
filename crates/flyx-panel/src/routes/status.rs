@@ -354,7 +354,8 @@ fn load_ping_history(
                 (h.checked_at / ?3) * ?3 AS bucket_ts,
                 AVG(CASE WHEN h.ok != 0 THEN h.latency_ms END), AVG(h.loss_pct)
          FROM node_latency_history h JOIN node n ON n.id = h.node_id
-         WHERE n.status_visible = 1 AND (?1 = 0 OR h.node_id = ?1) AND h.checked_at >= ?2{hidden_filter}
+         WHERE n.status_visible = 1 AND COALESCE(n.forward_mode, 'agent') != 'external'
+           AND (?1 = 0 OR h.node_id = ?1) AND h.checked_at >= ?2{hidden_filter}
          GROUP BY h.point_id,
                   CASE WHEN h.point_id IS NULL THEN h.point_name END, bucket_ts
          ORDER BY bucket_ts ASC, 2 ASC LIMIT 8192"
@@ -464,7 +465,7 @@ pub async fn public_status(
 ) -> ApiResult {
     let client_ip = extract_client_ip(&headers, peer.map(|Extension(ConnectInfo(a))| a));
     if !state
-        .check_rate_limit_ns("status_ip", &client_ip, 60, 60)
+        .check_rate_limit_ns("status_page_ip", &client_ip, 60, 60)
         .await
     {
         return err_code(429, "请求过于频繁");
@@ -874,6 +875,22 @@ static STATUS_HISTORY_CACHE: std::sync::OnceLock<
     std::sync::Mutex<HashMap<String, (std::time::Instant, Value)>>,
 > = std::sync::OnceLock::new();
 
+fn hidden_nodes_key(hidden_nodes: &HashSet<i64>) -> String {
+    let mut ids: Vec<i64> = hidden_nodes.iter().copied().collect();
+    ids.sort_unstable();
+    ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",")
+}
+
+/// Drop every cached public history/ping response (visibility/config/node
+/// edits call this through `AppState::invalidate_public_status_cache`).
+pub fn invalidate_status_history_cache() {
+    if let Some(cache) = STATUS_HISTORY_CACHE.get() {
+        if let Ok(mut map) = cache.lock() {
+            map.clear();
+        }
+    }
+}
+
 fn status_history_cache_get(key: &str) -> Option<Value> {
     let map = STATUS_HISTORY_CACHE
         .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
@@ -908,7 +925,7 @@ pub async fn public_status_history(
 ) -> ApiResult {
     let client_ip = extract_client_ip(&headers, peer.map(|Extension(ConnectInfo(a))| a));
     if !state
-        .check_rate_limit_ns("status_ip", &client_ip, 60, 60)
+        .check_rate_limit_ns("status_hist_ip", &client_ip, 60, 60)
         .await
     {
         return err_code(429, "请求过于频繁");
@@ -944,7 +961,8 @@ pub async fn public_status_history(
         }
     }
 
-    let cache_key = format!("hist:{nid}:{range_str}:{show_traffic}");
+    let hidden_key = hidden_nodes_key(&hidden_nodes);
+    let cache_key = format!("hist:{nid}:{range_str}:{show_traffic}:{hidden_key}");
     if let Some(cached) = status_history_cache_get(&cache_key) {
         return ok(cached);
     }
@@ -968,7 +986,8 @@ pub async fn public_status_history(
                 CAST(AVG(m.net_in_speed) AS INTEGER), CAST(AVG(m.net_out_speed) AS INTEGER),
                 AVG(m.swap_usage), CAST(AVG(m.process_count) AS INTEGER)
          FROM node_metric m JOIN node n ON n.id = m.node_id
-         WHERE n.status_visible = 1 AND (?1 = 0 OR m.node_id = ?1) AND m.timestamp >= ?2{hidden_filter}
+         WHERE n.status_visible = 1 AND COALESCE(n.forward_mode, 'agent') != 'external'
+           AND (?1 = 0 OR m.node_id = ?1) AND m.timestamp >= ?2{hidden_filter}
          GROUP BY (m.timestamp / ?3)
          ORDER BY bucket_ts DESC LIMIT 1000"
     );
@@ -1039,7 +1058,7 @@ pub async fn public_status_ping_history(
     // and a named node must be visible and not hidden.
     let client_ip = extract_client_ip(&headers, peer.map(|Extension(ConnectInfo(a))| a));
     if !state
-        .check_rate_limit_ns("status_ip", &client_ip, 60, 60)
+        .check_rate_limit_ns("status_ping_ip", &client_ip, 60, 60)
         .await
     {
         return err_code(429, "请求过于频繁");
@@ -1072,7 +1091,7 @@ pub async fn public_status_ping_history(
             return err_code(404, "服务器不存在或未公开");
         }
     }
-    let cache_key = format!("ping:{nid}:{range_str}");
+    let cache_key = format!("ping:{nid}:{range_str}:{}", hidden_nodes_key(&hidden_nodes));
     if let Some(cached) = status_history_cache_get(&cache_key) {
         return ok(cached);
     }
@@ -2228,7 +2247,7 @@ pub async fn public_status_theme_config(
     peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
 ) -> ApiResult {
     let client_ip = extract_client_ip(&headers, peer.map(|Extension(ConnectInfo(a))| a));
-    if !state.check_rate_limit_ns("status_ip", &client_ip, 60, 60).await {
+    if !state.check_rate_limit_ns("status_cfg_ip", &client_ip, 60, 60).await {
         return err_code(429, "请求过于频繁");
     }
     let Ok(conn) = state.db.get() else {
@@ -2860,7 +2879,26 @@ pub fn asset_cache_control(base_dir: &std::path::Path, target: &std::path::Path)
         .and_then(|c| c.as_os_str().to_str())
         == Some("assets")
     {
-        return Some("public, max-age=31536000, immutable");
+        // Only Vite-style content-hashed filenames (e.g.
+        // index-B3xz9Q2A.js) are safe to cache forever; an uploaded
+        // theme may ship unhashed assets/app.js whose content can be
+        // replaced by a theme update.
+        let hashed = fname
+            .rsplit_once('.')
+            .map(|(stem, _)| {
+                stem.rsplit_once('-').is_some_and(|(_, hash)| {
+                    hash.len() >= 8
+                        && hash
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                })
+            })
+            .unwrap_or(false);
+        return Some(if hashed {
+            "public, max-age=31536000, immutable"
+        } else {
+            "public, max-age=300"
+        });
     }
     None
 }
@@ -3020,7 +3058,7 @@ mod tests {
     fn latency_conn() -> rusqlite::Connection {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(
-            "CREATE TABLE node (id INTEGER PRIMARY KEY, status_visible INTEGER NOT NULL DEFAULT 1);
+            "CREATE TABLE node (id INTEGER PRIMARY KEY, status_visible INTEGER NOT NULL DEFAULT 1, forward_mode TEXT NOT NULL DEFAULT 'agent');
              CREATE TABLE node_latency_history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 node_id INTEGER NOT NULL, point_id INTEGER, point_name TEXT NOT NULL,
@@ -3347,7 +3385,7 @@ mod tests {
         );
         assert_eq!(
             resp.headers().get(header::CACHE_CONTROL).unwrap(),
-            "public, max-age=31536000, immutable"
+            "public, max-age=300"
         );
         assert_eq!(resp.headers().get(header::CONTENT_LENGTH).unwrap(), "14");
         let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)

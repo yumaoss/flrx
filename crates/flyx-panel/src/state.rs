@@ -337,6 +337,7 @@ impl AppState {
 
     pub async fn invalidate_public_status_cache(&self) {
         *self.public_status_cache.write().await = None;
+        crate::routes::status::invalidate_status_history_cache();
     }
 
     pub async fn issue_ws_ticket(&self, user_id: i64, token: String) -> String {
@@ -510,16 +511,22 @@ impl AppState {
         }
     }
 
-    /// Atomically reserves one login attempt for both the client IP and the
-    /// username before any password/captcha work happens. Counting attempts
-    /// (not only completed failures) closes the concurrency window where many
-    /// requests all observe a zero failure count before bcrypt finishes.
+    /// Atomically reserves one login attempt for the client IP before any
+    /// password/captcha work happens. Counting attempts (not only completed
+    /// failures) closes the concurrency window where many requests all observe
+    /// a zero failure count before bcrypt finishes.
+    ///
+    /// The per-username counter is still recorded (for diagnostics/cleanup),
+    /// but it must NOT reject before password verification: a global
+    /// per-username cap let any unauthenticated attacker lock the real admin
+    /// out of password login from every IP with 5 requests/minute. Account
+    /// brute-force protection is keyed by (username, IP) in the persistent
+    /// lockout table and by this per-IP bucket.
     pub async fn try_reserve_login_attempt(
         &self,
         ip: &str,
         user_key: &str,
         ip_max: usize,
-        user_max: usize,
     ) -> bool {
         let ip_key = Self::bounded_login_key(ip);
         let user_key = Self::bounded_login_key(user_key);
@@ -533,8 +540,7 @@ impl AppState {
         });
 
         let ip_count = guard.get(&ip_key).map_or(0, Vec::len);
-        let user_count = guard.get(&user_key).map_or(0, Vec::len);
-        if ip_count >= ip_max || user_count >= user_max {
+        if ip_count >= ip_max {
             return false;
         }
 

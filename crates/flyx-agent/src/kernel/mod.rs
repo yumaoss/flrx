@@ -6439,9 +6439,12 @@ fn is_dangerous_env_key(key: &str) -> bool {
         )
 }
 
-fn validate_env(env: &HashMap<String, String>) -> Result<()> {
+fn validate_env(ktype: &str, env: &HashMap<String, String>) -> Result<()> {
     if env.len() > MAX_ENV_PER_PROCESS {
         bail!("进程环境变量过多: {} > {MAX_ENV_PER_PROCESS}", env.len());
+    }
+    if ktype != "mieru" && !env.is_empty() {
+        bail!("内核 {ktype} 不支持进程环境变量");
     }
     for (k, v) in env {
         if k.is_empty()
@@ -6459,6 +6462,28 @@ fn validate_env(env: &HashMap<String, String>) -> Result<()> {
         }
         if v.len() > MAX_ENV_VALUE_BYTES || v.contains('\0') || v.contains('\n') {
             bail!("环境变量 {k} 的值过长或含非法字符");
+        }
+        if k == "MITA_CONFIG_JSON_FILE" && !is_safe_name(v) {
+            bail!("MITA_CONFIG_JSON_FILE 必须是安全的配置文件名");
+        }
+        if k == "MITA_UDS_PATH" {
+            // Only the agent's own /run/mita socket directory; the
+            // check/probe path removes this file and mita creates it.
+            let Some(rest) = v.strip_prefix("/run/mita/") else {
+                bail!("MITA_UDS_PATH 必须位于 /run/mita/ 下");
+            };
+            if rest.is_empty()
+                || rest.len() > 128
+                || rest.contains('/')
+                || rest == "."
+                || rest == ".."
+                || rest.contains("..")
+                || !rest
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            {
+                bail!("MITA_UDS_PATH 文件名不合法");
+            }
         }
     }
     Ok(())
@@ -6525,7 +6550,7 @@ fn validate_process_specs(
             bail!("进程 {} 的二进制 {} 未在 extras 中声明", p.name, p.bin);
         }
         validate_kernel_args(ktype, &p.args)?;
-        validate_env(&p.env)?;
+        validate_env(ktype, &p.env)?;
     }
     Ok(())
 }

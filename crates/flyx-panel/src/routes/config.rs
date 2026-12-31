@@ -758,6 +758,8 @@ pub async fn config_list(
 
 pub async fn config_get(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
     auth: Option<Extension<AuthUser>>,
     Json(req): Json<Value>,
 ) -> ApiResult {
@@ -766,6 +768,16 @@ pub async fn config_get(
         return err_msg("配置名称无效");
     }
     let is_admin = matches!(auth, Some(Extension(ref u)) if u.role_id == 0);
+    if !is_admin {
+        let client_ip =
+            extract_client_ip(&headers, peer.map(|Extension(ConnectInfo(a))| a));
+        if !state
+            .check_rate_limit_ns("config_get_ip", &client_ip, 60, 60)
+            .await
+        {
+            return err_code(429, "请求过于频繁，请稍后再试");
+        }
+    }
     if !is_admin && !PUBLIC_CONFIG_KEYS.contains(&name.as_str()) {
         return err_code(403, "无权访问该配置");
     }
@@ -1318,6 +1330,20 @@ fn cached_update_check(channel_key: &str) -> Option<CachedUpdateCheck> {
 /// `dev` (RC/prerelease) keeps only prereleases (`prerelease == true`) so
 /// RC installs stay strictly on the RC track instead of being pushed onto
 /// same-core stable releases. Sorted newest-version-first; drafts dropped.
+/// Only official project release URLs are ever returned to the UI
+/// (the value comes from GitHub's html_url and is rendered as an href).
+fn safe_release_url(raw: &str) -> String {
+    const FALLBACK: &str = "https://github.com/yumaoss/flrx/releases";
+    let t = raw.trim();
+    if t.starts_with("https://github.com/yumaoss/flrx/releases/")
+        && !t.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        t.to_string()
+    } else {
+        FALLBACK.to_string()
+    }
+}
+
 fn parse_panel_releases(body: &Value, channel_key: &str) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let Some(items) = body.as_array() else {
@@ -1344,11 +1370,11 @@ fn parse_panel_releases(body: &Value, channel_key: &str) -> Vec<Value> {
         if parse_version(&version).is_none() {
             continue;
         }
-        let release_url = item
-            .get("html_url")
-            .and_then(|v| v.as_str())
-            .unwrap_or("https://github.com/yumaoss/flrx/releases")
-            .to_string();
+        let release_url = safe_release_url(
+            item.get("html_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("https://github.com/yumaoss/flrx/releases"),
+        );
         let notes: String = item
             .get("body")
             .and_then(|v| v.as_str())
@@ -1415,7 +1441,7 @@ pub async fn system_version(State(state): State<AppState>, Json(req): Json<Value
                 } else {
                     "当前已是最新版本"
                 },
-                "releaseUrl": cached.release_url,
+                "releaseUrl": safe_release_url(&cached.release_url),
                 "notes": cached.notes,
                 "capability": system_upgrade_capability(&state.cfg),
             }))
@@ -1593,11 +1619,12 @@ pub async fn system_check_updates(
         .and_then(|v| v.as_str())
         .unwrap_or_default()
         .to_string();
-    let release_url = latest_entry
-        .get("releaseUrl")
-        .and_then(|v| v.as_str())
-        .unwrap_or("https://github.com/yumaoss/flrx/releases")
-        .to_string();
+    let release_url = safe_release_url(
+        latest_entry
+            .get("releaseUrl")
+            .and_then(|v| v.as_str())
+            .unwrap_or("https://github.com/yumaoss/flrx/releases"),
+    );
     let notes = latest_entry
         .get("notes")
         .and_then(|v| v.as_str())
@@ -1905,6 +1932,9 @@ async fn backup_export_inner(
                     // it cannot be decrypted the ciphertext is kept
                     // and import reports it must be re-entered.
                     let canon = canonical_config_key(&k);
+                    if canon == "jwt_secret" {
+                        continue;
+                    }
                     let v = if include_secrets && canon == "github_oauth_secret" {
                         state
                             .master_key
@@ -4008,19 +4038,28 @@ pub async fn backup_import(
                     }
                     // extra is deep-merged into kernel config: apply
                     // the same protected-path validation as a save.
-                    {
-                        let extra_value = crate::kernel::render::normalize_extra(
-                            &serde_json::from_str::<Value>(extra)
-                                .unwrap_or_else(|_| json!(extra)),
-                        );
-                        if let Err(e) = crate::kernel::render::validate_advanced_extra(&extra_value) {
+                    let extra_value = match if extra.trim().is_empty() {
+                        Ok(json!({}))
+                    } else {
+                        serde_json::from_str::<Value>(extra)
+                    } {
+                        Ok(v) => crate::kernel::render::normalize_extra(&v),
+                        Err(e) => {
                             skipped_sensitive.push(skipped_entry(
                                 "inbound_extra",
                                 name,
-                                &format!("高级配置校验失败，整条跳过: {e}"),
+                                &format!("extra 不是合法 JSON，整条跳过: {e}"),
                             ));
                             continue;
                         }
+                    };
+                    if let Err(e) = crate::kernel::render::validate_advanced_extra(&extra_value) {
+                        skipped_sensitive.push(skipped_entry(
+                            "inbound_extra",
+                            name,
+                            &format!("高级配置校验失败，整条跳过: {e}"),
+                        ));
+                        continue;
                     }
                     let share_address_mode = ni.get("shareAddressMode").and_then(|v| v.as_str()).unwrap_or("auto");
                     let share_host = ni.get("shareHost").and_then(|v| v.as_str()).unwrap_or("");
@@ -4091,6 +4130,56 @@ pub async fn backup_import(
                         }
                     }
 
+                    // Local rows must pass the same protocol/
+                    // transport/security/settings/extra validator as
+                    // inbound_create; otherwise a hostile confirmed
+                    // backup can plant configs the normal save path
+                    // refuses (relying only on later render failure).
+                    if local_ok {
+                        let ktype: Option<String> = tx
+                            .query_row(
+                                "SELECT kernel_type FROM node_kernel WHERE id = ?1",
+                                params![kernel_id],
+                                |r| r.get(0),
+                            )
+                            .ok();
+                        let Some(ktype) = ktype.filter(|k: &String| !k.trim().is_empty()) else {
+                            skipped_sensitive.push(skipped_entry(
+                                "inbound_config",
+                                name,
+                                "入站所属内核不存在，整条跳过",
+                            ));
+                            continue;
+                        };
+                        let parse_obj = |raw: &str, label: &str| -> Result<Value, String> {
+                            if raw.trim().is_empty() {
+                                return Ok(json!({}));
+                            }
+                            serde_json::from_str::<Value>(raw)
+                                .map_err(|e| format!("{label} 不是合法 JSON: {e}"))
+                        };
+                        let validated = (|| -> Result<(), String> {
+                            let transport_v = parse_obj(&transport, "transport")?;
+                            let security_v = parse_obj(&security, "security")?;
+                            let settings_v = parse_obj(&settings, "settings")?;
+                            crate::kernel::render::validate_inbound_combo_pub(
+                                &ktype,
+                                &protocol,
+                                &transport_v,
+                                &security_v,
+                                &settings_v,
+                                &extra_value,
+                            )
+                        })();
+                        if let Err(e) = validated {
+                            skipped_sensitive.push(skipped_entry(
+                                "inbound_config",
+                                name,
+                                &format!("入站配置校验失败，整条跳过: {e}"),
+                            ));
+                            continue;
+                        }
+                    }
                     let res = if id > 0 {
                         tx.execute(
                             "INSERT INTO node_inbound (id, kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, share_address_mode, share_host, share_port, mux_port, remark, relay_only, accept_proxy_protocol, relay_whitelist, whitelist_extra, enabled, inx, created_time, updated_time, outbound_id, split_rules, default_block, rate_up_mbps, rate_down_mbps, outbound_ip_strategy, tags, source_id, source_order, imported_name, external)

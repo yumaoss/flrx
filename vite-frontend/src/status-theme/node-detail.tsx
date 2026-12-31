@@ -349,8 +349,11 @@ export default function NodeDetail({ id }: { id: number }) {
 
     for (const s of pings?.points ?? []) {
       for (const sample of s.samples) {
-        const row = byT.get(sample.t) ?? { t: sample.t };
+        // Null-prototype row: a server-provided probe name such as
+        // "__proto__" must not mutate the object's prototype.
+        const row = byT.get(sample.t) ?? (Object.create(null) as Record<string, number | null>);
 
+        row.t = sample.t;
         row[s.name] = sample.ms;
         byT.set(sample.t, row);
       }

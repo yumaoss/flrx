@@ -293,7 +293,7 @@ if [ -f "$CFG_DIR/config.json" ]; then
       *[!A-Za-z0-9._/+@,=:~-]*|*/../*|*/..|*/./*|*/.|*//*) _bad_data_dir=1 ;;
     esac
     case "$_custom_data_dir" in
-      /|/etc|/usr|/usr/local|/var|/var/lib|/var/log|/var/cache|/var/tmp|/home|/home/*|/root|/root/*|/bin|/sbin|/lib|/lib64|/proc|/sys|/dev|/run|/boot|/opt|/tmp|/lost+found|"$CFG_DIR"|"$CFG_DIR"/*) _bad_data_dir=1 ;;
+      /|/etc|/etc/*|/usr|/usr/*|/var|/var/lib|/var/lib/*|/var/log|/var/log/*|/var/cache|/var/cache/*|/var/tmp|/var/tmp/*|/home|/home/*|/root|/root/*|/bin|/sbin|/lib|/lib64|/proc|/sys|/dev|/run|/run/*|/boot|/boot/*|/opt|/opt/*|/tmp|/lost+found|"$CFG_DIR"|"$CFG_DIR"/*) _bad_data_dir=1 ;;
     esac
     if [ -L "$_custom_data_dir" ]; then _bad_data_dir=1; fi
     if [ -e "$_custom_data_dir" ] && [ ! -d "$_custom_data_dir" ]; then _bad_data_dir=1; fi
@@ -621,10 +621,14 @@ if [ "$KEEP_CONFIG" = 0 ]; then
   if [ "$HAD_CONFIG" = 1 ]; then
     echo "警告: 现有 config.json 与本次面板地址/密钥/协议不一致，将被重写，allow_private_targets/download_hosts 等本地策略字段会丢失（安装成功后备份即删除，如需保留请先自行备份）" >&2
   fi
-  rm -f /etc/flyx-agent/config.json.tmp
-  (
+  # Root-only temp directory in /etc (same filesystem as CFG_DIR) so
+  # the flyx-agent-owned CFG_DIR cannot symlink-race the write; the
+  # final rename atomically replaces (never follows) config.json.
+  _cfg_tmp_dir="$(mktemp -d /etc/.flyx-agent-cfg.XXXXXX)" || exit 1
+  chmod 700 "$_cfg_tmp_dir"
+  if ! (
     umask 077
-    cat > /etc/flyx-agent/config.json.tmp <<EOF
+    cat > "$_cfg_tmp_dir/config.json" <<EOF
 {
   "addr": "${PANEL_ADDR}",
   "secret": "${NODE_SECRET}",
@@ -632,13 +636,17 @@ if [ "$KEEP_CONFIG" = 0 ]; then
   "data_dir": "$DATA_DIR"${ALLOW_INSECURE_JSON}
 }
 EOF
-  )
-  if [ -L /etc/flyx-agent/config.json.tmp ]; then
-    echo "Refusing symlink at /etc/flyx-agent/config.json.tmp" >&2
+    chmod 600 "$_cfg_tmp_dir/config.json"
+    [ ! -L "$_cfg_tmp_dir/config.json" ]
+  ); then
+    rm -rf "$_cfg_tmp_dir"
     exit 1
   fi
-  chmod 600 /etc/flyx-agent/config.json.tmp
-  mv /etc/flyx-agent/config.json.tmp /etc/flyx-agent/config.json
+  if ! mv -f "$_cfg_tmp_dir/config.json" /etc/flyx-agent/config.json; then
+    rm -rf "$_cfg_tmp_dir"
+    exit 1
+  fi
+  rmdir "$_cfg_tmp_dir" 2>/dev/null || true
 fi
 chown -h flyx-agent:flyx-agent /etc/flyx-agent/config.json
 chmod 600 /etc/flyx-agent/config.json

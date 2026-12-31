@@ -106,7 +106,21 @@ pub(crate) fn cookie_csrf_rejected(req: &Request) -> bool {
                 .filter(|v| !v.is_empty())
                 .map(|v| (v, true))
         });
-    if let Some((raw, is_referer)) = source_header {
+    let Some((raw, is_referer)) = source_header else {
+        // No Origin/Referer on a cookie-authenticated mutation: fail
+        // closed unless the browser explicitly identified the request
+        // as same-origin (or user-initiated `none`). Legacy/privacy
+        // clients that strip both headers cannot be CSRF-verified.
+        let allowed = headers
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .is_some_and(|v| {
+                v.eq_ignore_ascii_case("same-origin") || v.eq_ignore_ascii_case("none")
+            });
+        return !allowed;
+    };
+    {
         let host = headers
             .get("host")
             .and_then(|v| v.to_str().ok())

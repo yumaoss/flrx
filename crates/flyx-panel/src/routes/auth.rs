@@ -306,7 +306,7 @@ pub async fn login(
         .into_response();
     }
     if !state
-        .try_reserve_login_attempt(&client_ip, &user_rl_key, 10, 5)
+        .try_reserve_login_attempt(&client_ip, &user_rl_key, 10)
         .await
     {
         return err_code(429, "登录失败次数过多，请稍后再试").into_response();
@@ -973,6 +973,7 @@ pub async fn user_update(
         None
     };
 
+    let mut admin_pwd_changed = false;
     {
         let Ok(mut conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
@@ -1006,6 +1007,7 @@ pub async fn user_update(
         else {
             return err_msg("用户不存在");
         };
+        admin_pwd_changed = role_id == 0 && hashed_pwd.is_some();
 
         let new_user = if !username.is_empty() {
             username
@@ -1168,6 +1170,13 @@ pub async fn user_update(
 
         if tx.commit().is_err() {
             return err_code(-2, "提交用户更新失败");
+        }
+    }
+    if admin_pwd_changed {
+        if let Some(parent) = state.cfg.db_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::remove_file(parent.join("initial-admin-password"));
+            }
         }
     }
     enforce_user_forward_quota(&state, id).await;

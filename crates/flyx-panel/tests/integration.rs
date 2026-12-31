@@ -3622,6 +3622,7 @@ async fn cookie_session_csrf_and_logout_revocation() {
     let cookie_only_body: Value = client
         .post(format!("{base}/api/v1/node/list"))
         .header("Cookie", &cookie)
+        .header("Origin", base.clone())
         .json(&json!({}))
         .send()
         .await
@@ -3678,6 +3679,7 @@ async fn cookie_session_csrf_and_logout_revocation() {
     let logout_resp = client
         .post(format!("{base}/api/v1/user/logout"))
         .header("Cookie", &cookie)
+        .header("Origin", base.clone())
         .json(&json!({}))
         .send()
         .await
@@ -3695,6 +3697,7 @@ async fn cookie_session_csrf_and_logout_revocation() {
     let after_logout: Value = client
         .post(format!("{base}/api/v1/node/list"))
         .header("Cookie", &cookie)
+        .header("Origin", base.clone())
         .json(&json!({}))
         .send()
         .await

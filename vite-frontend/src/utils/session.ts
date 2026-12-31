@@ -38,8 +38,12 @@ const parseNumber = (value: string | null): number | null => {
   return Number.isNaN(parsed) ? null : parsed;
 };
 
+// Demo mode is a compile-time property of the build; a localStorage flag
+// alone must never enable authenticated/demo UI in a production bundle.
+const DEMO_BUILD = import.meta.env.VITE_DEMO === "true";
+
 export const isDemoSession = (): boolean =>
-  storageGet("local", SESSION_STORAGE_KEYS.demo) === "true";
+  DEMO_BUILD && storageGet("local", SESSION_STORAGE_KEYS.demo) === "true";
 
 // Kept for legacy/dev callers; the production JWT lives in an HttpOnly cookie.
 export const getToken = (): string | null => storageGet("local", "token");
@@ -95,6 +99,17 @@ export const writeLoginSession = (payload: LoginSessionPayload): void => {
     storageRemove("local", SESSION_STORAGE_KEYS.demo);
   }
   window.dispatchEvent(new Event(SESSION_EVENT_NAME));
+};
+
+/// Remove legacy bearer-JWT / stale demo markers at application boot.
+/// Older frontends stored the raw JWT in localStorage; it is not used
+/// anymore (HttpOnly cookie session) and must not linger for its 7-day
+/// lifetime where scripts or local inspection could read it.
+export const purgeLegacySessionKeys = (): void => {
+  storageRemove("local", "token");
+  if (!isDemoSession()) {
+    storageRemove("local", SESSION_STORAGE_KEYS.demo);
+  }
 };
 
 export const clearSession = (): void => {

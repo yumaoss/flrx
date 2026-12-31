@@ -38,6 +38,24 @@ pub fn build_app_with_pool(
     let state = AppState::new(cfg, pool, jwt_secret);
     if let Ok(conn) = state.db.get() {
         let _ = conn.execute("UPDATE node SET status = 0 WHERE status != 0", []);
+        // Once an admin password has ever been changed, the initial
+        // plaintext password file is stale and must not linger on disk
+        // (covers user_update / restore / upgrades that bypassed the
+        // normal updatePassword path).
+        let admin_changed: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(password_changed_at), 0) FROM \"user\" WHERE role_id = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if admin_changed > 0 {
+            if let Some(parent) = state.cfg.db_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::remove_file(parent.join("initial-admin-password"));
+                }
+            }
+        }
     }
     // Re-encrypt legacy JWT-derived credential ciphertexts under the
     // master key (no-op once everything is enc2:).

@@ -1001,16 +1001,37 @@ fn stage_copy(src: &Path, dir: &Path, prefix: &str, cap: u64) -> Result<TempFile
 /// anything. A binary that cannot even start (wrong interpreter,
 /// missing libs, corrupt) is rejected while the old agent is still
 /// intact. When `expected` is known the reported version must match.
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn smoke_test_binary(path: &Path, expected: Option<&str>) -> Result<()> {
     // The candidate is untrusted until installed: run it dropped to
     // nobody with all capabilities cleared, NO_NEW_PRIVS, cleared
     // environment and rlimits, so a malicious/poisoned binary cannot
     // inherit the agent's ambient caps (CAP_SETUID -> root) or read
-    // the agent config. If nobody cannot traverse to the staged file
-    // (spawn permission error before any candidate code runs), retry
-    // as the agent uid but still with every capability cleared.
+    // the agent config. The candidate lives under the agent's 0700
+    // data dir, unreachable by nobody; copy it into a fresh 0711
+    // world-traversable temp dir so nobody can exec it without ever
+    // falling back to running untrusted code as the agent uid.
+    let smoke_dir = std::env::temp_dir().join(format!("flyx-smoke-{}", unique_suffix()));
+    std::fs::create_dir(&smoke_dir)
+        .with_context(|| format!("创建冒烟测试目录失败: {}", smoke_dir.display()))?;
+    let _smoke_dir_guard = TempDirGuard(smoke_dir.clone());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&smoke_dir, std::fs::Permissions::from_mode(0o711));
+    }
+    let smoke_copy = stage_copy(path, &smoke_dir, "candidate-", MAX_BACKUP_BYTES)
+        .context("暂存冒烟测试候选二进制失败")?;
+    let run_path = smoke_copy.path().to_path_buf();
     let spawn = |mode: crate::privs::ChildPrivs| {
-        let mut cmd = std::process::Command::new(path);
+        let mut cmd = std::process::Command::new(&run_path);
         cmd.arg("--version")
             .current_dir("/")
             .stdin(std::process::Stdio::null())
@@ -1020,18 +1041,8 @@ fn smoke_test_binary(path: &Path, expected: Option<&str>) -> Result<()> {
         crate::privs::harden_std(&mut cmd, mode);
         cmd.spawn()
     };
-    let mut child = match spawn(crate::privs::ChildPrivs::Nobody) {
-        Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            warn!(%e, "smoke test as nobody could not exec staged binary; retrying with caps cleared");
-            spawn(crate::privs::ChildPrivs::ClearCaps)
-                .with_context(|| format!("新版 agent 冒烟测试无法启动: {}", path.display()))?
-        }
-        Err(e) => {
-            return Err(e)
-                .with_context(|| format!("新版 agent 冒烟测试无法启动: {}", path.display()))
-        }
-    };
+    let mut child = spawn(crate::privs::ChildPrivs::Nobody)
+        .with_context(|| format!("新版 agent 冒烟测试无法启动: {}", path.display()))?;
     // Drain both pipes concurrently with a cap so a chatty candidate
     // cannot deadlock on a full pipe buffer or exhaust memory.
     let drain = |pipe: Option<std::process::ChildStdout>| {

@@ -2695,7 +2695,10 @@ export default function ConfigPage() {
                           className="flex items-center justify-between gap-3"
                         >
                           <span className="min-w-0 truncate">
-                            {release.releaseUrl ? (
+                            {release.releaseUrl &&
+                            /^https:\/\/github\.com\/yumaoss\/flrx\//i.test(
+                              release.releaseUrl,
+                            ) ? (
                               <a
                                 className="text-primary hover:underline"
                                 href={release.releaseUrl}
@@ -2747,7 +2750,10 @@ export default function ConfigPage() {
             )}
 
             <div className="flex flex-wrap justify-end gap-2 border-t border-divider/70 pt-3">
-              {systemUpgradeInfo?.releaseUrl && (
+              {systemUpgradeInfo?.releaseUrl &&
+                /^https:\/\/github\.com\/yumaoss\/flrx\//i.test(
+                  systemUpgradeInfo.releaseUrl,
+                ) && (
                 <Button
                   size="sm"
                   variant="flat"
@@ -2755,7 +2761,7 @@ export default function ConfigPage() {
                     window.open(
                       systemUpgradeInfo.releaseUrl,
                       "_blank",
-                      "noreferrer",
+                      "noopener,noreferrer",
                     )
                   }
                 >

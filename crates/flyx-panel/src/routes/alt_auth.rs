@@ -529,7 +529,18 @@ fn begin_github(state: &AppState, headers: &HeaderMap, trusted_peer: bool, flow:
                 map.retain(|_, v| v.expires_ms > now);
             }
             if map.len() >= MAX_PENDING_STATES {
-                return err_msg("请求过于频繁，请稍后再试").into_response();
+                // Evict the oldest pending state instead of refusing new
+                // logins; otherwise a distributed attacker can fill the map
+                // and lock legitimate admins out of GitHub login.
+                if let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.expires_ms)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest);
+                } else {
+                    return err_msg("请求过于频繁，请稍后再试").into_response();
+                }
             }
             map.insert(
                 oauth_state.clone(),
@@ -1022,7 +1033,15 @@ fn new_challenge(kind: &'static str, user_id: i64, rp_id: String, origin: String
         map.retain(|_, v| v.expires_ms > now);
     }
     if map.len() >= MAX_PENDING_STATES {
-        return None;
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, v)| v.expires_ms)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        } else {
+            return None;
+        }
     }
     map.insert(
         session_id.clone(),
