@@ -42,7 +42,8 @@
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
+use sha2::{Digest, Sha256};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -54,6 +55,10 @@ const AGENT_BIN_PATH: &str = "/usr/local/bin/flyx-agent";
 const AGENT_SERVICE: &str = "flyx-agent.service";
 const MAX_STAGED_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_HELPER_ARG_BYTES: usize = 256 * 1024;
+const MAX_CHECKSUMS_BYTES: u64 = 1024 * 1024;
+const MAX_BUNDLE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_AGENT_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_DECOMPRESSED_SCAN_BYTES: u64 = 512 * 1024 * 1024;
 
 /// systemd unit this process runs under, if any (from cgroup).
 pub fn systemd_unit() -> Option<String> {
@@ -106,6 +111,7 @@ pub fn unique_suffix() -> String {
 pub enum RootOp {
     EnsureFwEarly,
     Persist,
+    PersistRelease,
     Watchdog,
     Restart,
     FirewallTakeover,
@@ -118,6 +124,7 @@ impl RootOp {
         match self {
             RootOp::EnsureFwEarly => "ensure-fw-early",
             RootOp::Persist => "persist",
+            RootOp::PersistRelease => "persist-release",
             RootOp::Watchdog => "watchdog",
             RootOp::Restart => "restart",
             RootOp::FirewallTakeover => "firewall-takeover",
@@ -130,6 +137,7 @@ impl RootOp {
         Some(match id {
             "ensure-fw-early" => RootOp::EnsureFwEarly,
             "persist" => RootOp::Persist,
+            "persist-release" => RootOp::PersistRelease,
             "watchdog" => RootOp::Watchdog,
             "restart" => RootOp::Restart,
             "firewall-takeover" => RootOp::FirewallTakeover,
@@ -142,7 +150,7 @@ impl RootOp {
     fn script(self) -> &'static str {
         match self {
             RootOp::EnsureFwEarly => crate::upgrade::ENSURE_FW_EARLY_SCRIPT,
-            RootOp::Persist => crate::upgrade::PERSIST_SCRIPT,
+            RootOp::Persist | RootOp::PersistRelease => crate::upgrade::PERSIST_SCRIPT,
             RootOp::Watchdog => crate::upgrade::WATCHDOG_SCRIPT,
             RootOp::Restart => crate::upgrade::RESTART_SCRIPT,
             RootOp::FirewallTakeover => crate::firewall::FIREWALL_TAKEOVER_SCRIPT,
@@ -427,16 +435,17 @@ fn validate_op_args_client_side(op: RootOp, args: &[String]) -> Result<()> {
                 bail!("ensure-fw-early 参数数量错误");
             }
         }
-        RootOp::Persist => {
-            if args.len() != 3 || args[1] != AGENT_BIN_PATH {
-                bail!("persist 参数或目标路径非法");
+        RootOp::Persist | RootOp::PersistRelease => {
+            let want = if op == RootOp::Persist { 3 } else { 7 };
+            if args.len() != want || args[1] != AGENT_BIN_PATH {
+                bail!("{} 参数或目标路径非法", op.id());
             }
             if args[2].len() != 64
                 || !args[2]
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             {
-                bail!("persist 期望哈希非法");
+                bail!("{} 期望哈希非法", op.id());
             }
         }
         RootOp::Watchdog => {
@@ -629,6 +638,9 @@ fn helper_main_inner() -> Result<()> {
     if op == RootOp::Persist {
         return helper_run_persist(prefix, &args, caller);
     }
+    if op == RootOp::PersistRelease {
+        return helper_run_persist_release(prefix, &args, caller);
+    }
     helper_run_systemd_op(op, prefix, &args)
 }
 
@@ -766,6 +778,7 @@ fn validate_root_op_args(op: RootOp, prefix: &str, args: &[String], caller: Call
             }
         }
         RootOp::Persist => validate_persist_args(args, caller)?,
+        RootOp::PersistRelease => validate_persist_release_args(args, caller)?,
         RootOp::Watchdog => validate_watchdog_args(args, caller)?,
         RootOp::Restart | RootOp::Uninstall => {
             if args.len() != 1 || args[0] != AGENT_SERVICE {
@@ -822,6 +835,95 @@ fn validate_persist_args(args: &[String], caller: Caller) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// Open a file the agent claims as release input / staged binary:
+/// trusted data dir, regular file, caller-owned, O_NOFOLLOW, bounded
+/// size. Shared by persist and signed-release self-update.
+fn open_owned_regular(
+    path: &str,
+    caller: Caller,
+    max_bytes: u64,
+) -> Result<std::fs::File> {
+    let norm = normalize_abs_path(path).ok_or_else(|| anyhow!("文件路径非法"))?;
+    if !path_under_trusted_data_dir(&norm) {
+        bail!("文件不在受信任数据目录: {norm}");
+    }
+    if let Some(parent) = Path::new(&norm).parent() {
+        if let Ok(pm) = std::fs::symlink_metadata(parent) {
+            if pm.file_type().is_symlink() || !pm.is_dir() {
+                bail!("文件父目录不安全: {}", parent.display());
+            }
+        }
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&norm)
+        .with_context(|| format!("打开文件失败: {norm}"))?;
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.uid() != caller.uid
+        || meta.uid() == 0
+        || meta.size() == 0
+        || meta.size() > max_bytes
+    {
+        bail!("文件属性不安全: {norm}");
+    }
+    Ok(file)
+}
+
+fn validate_owned_regular_path(
+    path: &str,
+    caller: Caller,
+    max_bytes: u64,
+    what: &str,
+) -> Result<String> {
+    let norm = normalize_abs_path(path).ok_or_else(|| anyhow!("{what} 路径非法"))?;
+    if !path_under_trusted_data_dir(&norm) {
+        bail!("{what} 不在受信任数据目录");
+    }
+    let meta = std::fs::symlink_metadata(&norm)
+        .with_context(|| format!("检查 {what} 失败: {norm}"))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        bail!("{what} 不是普通文件或为符号链接");
+    }
+    if meta.uid() != caller.uid || meta.uid() == 0 {
+        bail!("{what} 必须由调用者用户所有");
+    }
+    if meta.size() == 0 || meta.size() > max_bytes {
+        bail!("{what} 大小非法");
+    }
+    if let Some(parent) = Path::new(&norm).parent() {
+        if let Ok(pm) = std::fs::symlink_metadata(parent) {
+            if pm.file_type().is_symlink() || !pm.is_dir() {
+                bail!("{what} 父目录不安全");
+            }
+        }
+    }
+    Ok(norm)
+}
+
+fn expected_release_asset() -> Result<&'static str> {
+    match std::env::consts::ARCH {
+        "x86_64" => Ok("flrx-linux-amd64.tar.gz"),
+        "aarch64" => Ok("flrx-linux-arm64.tar.gz"),
+        _ => bail!("当前架构无受支持的发布包"),
+    }
+}
+
+fn validate_persist_release_args(args: &[String], caller: Caller) -> Result<()> {
+    if args.len() != 7 {
+        bail!("persist-release 参数数量错误");
+    }
+    validate_persist_args(&args[..3], caller)?;
+    if args[6] != expected_release_asset()? {
+        bail!("persist-release 发布包资产名与当前架构不符");
+    }
+    validate_owned_regular_path(&args[3], caller, MAX_CHECKSUMS_BYTES, "checksums")?;
+    validate_owned_regular_path(&args[4], caller, 4096, "signature")?;
+    validate_owned_regular_path(&args[5], caller, MAX_BUNDLE_BYTES, "bundle")?;
     Ok(())
 }
 
@@ -1057,7 +1159,17 @@ fn helper_run_systemd_op(op: RootOp, prefix: &str, args: &[String]) -> Result<()
 }
 
 fn helper_run_persist(prefix: &str, args: &[String], caller: Caller) -> Result<()> {
-    let mut staged = open_persist_staged(&args[0], caller)?;
+    let staged = open_persist_staged(&args[0], caller)?;
+    helper_run_persist_stream(prefix, &args[1], &args[2], staged, false)
+}
+
+fn helper_run_persist_stream(
+    prefix: &str,
+    target: &str,
+    expected: &str,
+    mut staged: std::fs::File,
+    update_helper: bool,
+) -> Result<()> {
     let unit_name = transient_unit_name(prefix)?;
     let systemd_run = crate::privs::trusted_program_or_err("systemd-run")?;
     // The root script receives the verified binary on stdin, never
@@ -1066,11 +1178,15 @@ fn helper_run_persist(prefix: &str, args: &[String], caller: Caller) -> Result<(
     // file (e.g. /etc/shadow) into the world-readable agent binary.
     let mut run_args = transient_run_args_with_caps(&unit_name, true, RootOp::Persist.caps());
     run_args.insert(2, "--pipe".to_string());
+    let mut script_args = vec!["stdin".to_string(), target.to_string(), expected.to_string()];
+    if update_helper {
+        script_args.push("yes".to_string());
+    }
     let mut cmd = Command::new(&systemd_run);
     crate::privs::clean_env_std(&mut cmd);
     cmd.args(&run_args)
         .args(["/bin/sh", "-c", RootOp::Persist.script(), "sh"])
-        .args(["stdin", &args[1], &args[2]])
+        .args(&script_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -1087,6 +1203,113 @@ fn helper_run_persist(prefix: &str, args: &[String], caller: Caller) -> Result<(
         bail!("systemd-run persist 失败（退出码 {:?}）", status.code());
     }
     Ok(())
+}
+
+/// Signed-release self-update: verifies checksums.txt against the
+/// pinned release key, the archive hash against the signed
+/// checksums, and that the agent binary inside the archive hashes to
+/// `expected`; only then streams the staged binary to the root script
+/// which atomically updates main binary + setuid helper copy.
+fn helper_run_persist_release(prefix: &str, args: &[String], caller: Caller) -> Result<()> {
+    if args[6] != expected_release_asset()? {
+        bail!("persist-release 发布包资产名不符");
+    }
+    let asset = args[6].as_str();
+    let sums_file = open_owned_regular(&args[3], caller, MAX_CHECKSUMS_BYTES)?;
+    let mut signature = Vec::new();
+    {
+        let sig_file = open_owned_regular(&args[4], caller, 4096)?;
+        sig_file
+            .take(4097)
+            .read_to_end(&mut signature)
+            .context("读取发布签名失败")?;
+    }
+    if signature.len() != flyx_common::release::RELEASE_SIGNATURE_LEN {
+        bail!("发布签名长度非法");
+    }
+    let mut sums_bytes = Vec::new();
+    sums_file
+        .take(MAX_CHECKSUMS_BYTES + 1)
+        .read_to_end(&mut sums_bytes)
+        .context("读取 checksums 失败")?;
+    if sums_bytes.is_empty() || sums_bytes.len() as u64 > MAX_CHECKSUMS_BYTES {
+        bail!("checksums 大小非法");
+    }
+    flyx_common::release::verify_release_checksums(&sums_bytes, &signature)
+        .map_err(|e| anyhow!("发布清单签名校验失败: {e}"))?;
+    let sums_text = String::from_utf8_lossy(&sums_bytes);
+    let archive_expected = crate::upgrade::parse_checksum(&sums_text, asset)
+        .ok_or_else(|| anyhow!("checksums 缺少 {asset}"))?;
+    let expected = args[2].to_ascii_lowercase();
+    let mut archive_file = open_owned_regular(&args[5], caller, MAX_BUNDLE_BYTES)?;
+    let mut archive_hasher = Sha256::new();
+    let mut total: u64 = 0;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = archive_file.read(&mut buf).context("读取发布包失败")?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > MAX_BUNDLE_BYTES {
+            bail!("发布包过大");
+        }
+        archive_hasher.update(&buf[..n]);
+    }
+    let archive_hash: String = archive_hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if archive_hash != archive_expected.to_ascii_lowercase() {
+        bail!("发布包 SHA-256 与签名清单不符");
+    }
+    archive_file
+        .seek(SeekFrom::Start(0))
+        .context("重置发布包读取位置失败")?;
+    let gz = flate2::read::GzDecoder::new(&mut archive_file);
+    let mut archive = tar::Archive::new(gz.take(MAX_DECOMPRESSED_SCAN_BYTES));
+    let mut found = false;
+    for entry in archive.entries().context("发布包解包失败")? {
+        let mut entry = entry.context("发布包条目读取失败")?;
+        let path = entry
+            .path()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        if path != "flyx-agent" && !path.ends_with("/target/release/flyx-agent") {
+            continue;
+        }
+        if entry.header().entry_type() != tar::EntryType::Regular {
+            bail!("发布包中 flyx-agent 不是普通文件");
+        }
+        if entry.size() > MAX_AGENT_BYTES {
+            bail!("发布包中 flyx-agent 过大");
+        }
+        let mut h = Sha256::new();
+        let mut n_total: u64 = 0;
+        loop {
+            let n = entry.read(&mut buf).context("读取发布包中 flyx-agent 失败")?;
+            if n == 0 {
+                break;
+            }
+            n_total += n as u64;
+            if n_total > MAX_AGENT_BYTES {
+                bail!("发布包中 flyx-agent 过大");
+            }
+            h.update(&buf[..n]);
+        }
+        let bin_hash: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        if bin_hash != expected {
+            bail!("发布包内 flyx-agent 哈希与待安装文件不一致");
+        }
+        found = true;
+        break;
+    }
+    if !found {
+        bail!("发布包中未找到 flyx-agent 二进制");
+    }
+    let staged = open_persist_staged(&args[0], caller)?;
+    helper_run_persist_stream(prefix, &args[1], &args[2], staged, true)
 }
 
 /// Ask the setuid helper to send SIGTERM/SIGKILL to a managed
@@ -1468,6 +1691,7 @@ mod tests {
         for op in [
             RootOp::EnsureFwEarly,
             RootOp::Persist,
+            RootOp::PersistRelease,
             RootOp::Watchdog,
             RootOp::Restart,
             RootOp::FirewallTakeover,

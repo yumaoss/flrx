@@ -105,7 +105,7 @@ panel.example.com {
    bash install-panel.sh                  # 升最新正式版
    FLYX_VERSION=v4.2.0-rc bash install-panel.sh  # 升/切到指定版本（含 rc）
    ```
-3. **节点 agent 升级**：面板节点列表 → 操作菜单 → 升级，选择目标版本，agent 自行下载校验、原子安装到 `/usr/local/bin` 并重启确认，失败自动回滚，无需手动 `install`；开启面板通道的节点经面板缓存拉取。面板与 agent 建议同批升级到同一版本。**注意**：在线自升级不会由非特权 agent 覆盖 setuid root helper（防止被攻陷的 agent 借此提权）；helper 由 root 安装脚本安装/更新。需要更新 helper 或切换新版权限模型时，请在节点重跑一键/手动安装脚本。
+3. **节点 agent 升级**：面板节点列表 → 操作菜单 → 升级，选择目标版本，agent 自行下载校验、原子安装到 `/usr/local/bin` 并重启确认，失败自动回滚，无需手动 `install`；开启面板通道的节点经面板缓存拉取。面板与 agent 建议同批升级到同一版本。**helper 更新说明**：支持 `persist-release` 的 setuid helper 会独立复核发布包签名、签名清单与包内 `flyx-agent` 哈希，确认无误后在同一次持久化安装中原子刷新 `/usr/local/lib/flyx/flyx-agent-helper`（源字节必须等于签名发布包内二进制）；从更旧版本（旧 helper 尚无该操作）首次升级时仅更新主二进制并告警，需重跑一次一键/手动安装脚本刷新 helper。
 
 **降级注意**：面板内升级选择旧版本需二次确认；面板与 Agent 均禁止未经节点本地 root 授权的降级：面板需在面板机创建 root 拥有的 `/etc/flyx-panel/allow-downgrade`，Agent 需在节点创建 root 拥有的 `/etc/flyx-agent/allow-downgrade`（均须为非符号链接普通文件）。降级只能到支持 `--version` 冒烟校验的版本（自升级功能首版起），更旧版本会被拒绝，请改用脚本指定 `FLYX_VERSION` 降级。降级前务必备份数据库与 `master.key`，新版数据库结构未必与旧版兼容，必要时连同备份一起恢复。
 

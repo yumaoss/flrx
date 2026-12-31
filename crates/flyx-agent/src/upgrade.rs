@@ -39,9 +39,13 @@
 //! legacy CAP_SETUID) does the agent fall back to exec'ing the
 //! staged binary, with a response message saying plainly that a
 //! service restart would revert until an operator installs it in place.
-//! The helper copy itself is intentionally NOT overwritten by the
-//! unprivileged agent's self-upgrade: it is a setuid-root binary and
-//! is refreshed only by the root install script.
+//! The setuid helper copy is refreshed by the helper's
+//! `persist-release` opcode: the helper independently verifies the
+//! signed checksums, archive hash and archive-inner binary hash
+//! before installing the same verified bytes to both the main binary
+//! and `/usr/local/lib/flyx/flyx-agent-helper`. Older helpers without
+//! that opcode fall back to main-binary-only persist (with a warning),
+//! so a one-time installer rerun is needed when migrating from them.
 
 use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
@@ -687,6 +691,17 @@ fn copy_capped(reader: &mut impl Read, writer: &mut impl Write, cap: u64) -> Res
     Ok(copied)
 }
 
+/// Files proving an upgrade candidate came from a signed release
+/// archive. They live in the agent-owned data dir and are passed to
+/// the setuid helper's persist-release op, which independently
+/// verifies the signature, archive hash and inner binary hash.
+struct ReleaseProof {
+    asset: String,
+    sums: PathBuf,
+    sig: PathBuf,
+    archive: PathBuf,
+}
+
 /// Temp file removed on drop, including error paths.
 struct TempFileGuard(PathBuf);
 
@@ -1303,7 +1318,10 @@ fn persist_target(exe: &Path, staging: &Path) -> Option<PathBuf> {
 /// symlinks, backs the current target up to `<target>.bak` with a
 /// hash sidecar, then atomically installs 0755 and re-verifies.
 pub(crate) const PERSIST_SCRIPT: &str = r#"
-staged="$1"; target="$2"; expected="$3"
+staged="$1"; target="$2"; expected="$3"; update_helper="${4:-no}"
+helper_tmp=""
+cleanup_helper_tmp() { if [ -n "$helper_tmp" ]; then rm -f "$helper_tmp"; fi; }
+trap cleanup_helper_tmp 0
 if [ "$staged" != "stdin" ]; then
   [ -f "$staged" ] && [ ! -L "$staged" ] || exit 10
   actual=$(sha256sum "$staged" 2>/dev/null | awk '{print $1}')
@@ -1329,6 +1347,20 @@ fi
 chmod 755 "$tmp" || { rm -f "$tmp"; exit 15; }
 installed=$(sha256sum "$tmp" 2>/dev/null | awk '{print $1}')
 [ "$installed" = "$expected" ] || { rm -f "$tmp"; exit 16; }
+# Signed-release self-update also refreshes the setuid root helper
+# from the same verified bytes (root-owned 4750 root:flyx-agent).
+if [ "$update_helper" = "yes" ]; then
+  helper=/usr/local/lib/flyx/flyx-agent-helper
+  helper_dir=/usr/local/lib/flyx
+  [ -d "$helper_dir" ] && [ ! -L "$helper_dir" ] || { rm -f "$tmp"; exit 18; }
+  [ ! -L "$helper" ] || { rm -f "$tmp"; exit 18; }
+  helper_tmp=$(mktemp "$helper_dir/.flyx-agent-helper.XXXXXX") || { rm -f "$tmp"; exit 18; }
+  cp "$tmp" "$helper_tmp" || { rm -f "$tmp"; exit 18; }
+  chown root:flyx-agent "$helper_tmp" || { rm -f "$tmp"; exit 18; }
+  chmod 4750 "$helper_tmp" || { rm -f "$tmp"; exit 18; }
+  helper_hash=$(sha256sum "$helper_tmp" 2>/dev/null | awk '{print $1}')
+  [ "$helper_hash" = "$expected" ] || { rm -f "$tmp"; exit 18; }
+fi
 if [ -f "$target" ]; then
   bak_tmp=$(mktemp "$dir/.flyx-agent.bak.XXXXXX") || { rm -f "$tmp"; exit 13; }
   cp "$target" "$bak_tmp" && chmod 755 "$bak_tmp" && mv -f "$bak_tmp" "$target.bak" \
@@ -1349,6 +1381,10 @@ if [ -f "$target" ]; then
   fi
 fi
 mv -f "$tmp" "$target" || { rm -f "$tmp"; exit 17; }
+if [ -n "$helper_tmp" ]; then
+  mv -f "$helper_tmp" /usr/local/lib/flyx/flyx-agent-helper || exit 18
+  helper_tmp=""
+fi
 sync
 exit 0
 "#;
@@ -1375,6 +1411,51 @@ fn persist_staged_install(staged: &Path, target: &Path) -> Result<PathBuf> {
         .with_context(|| format!("持久化后无法读取 {}", target.display()))?;
     if installed != expected {
         bail!("持久化后目标哈希不符，拒绝确认升级");
+    }
+    Ok(bak_path(target))
+}
+
+/// Persist a signed-release candidate AND refresh the setuid helper
+/// from the same verified bytes. The helper re-verifies the release
+/// signature/checksums/archive independently before touching either
+/// privileged file.
+fn persist_release_install(
+    staged: &Path,
+    target: &Path,
+    proof: &ReleaseProof,
+) -> Result<PathBuf> {
+    if systemd_unit().is_none() {
+        bail!("不在 systemd 下运行，无法通过 setuid helper 持久化安装");
+    }
+    if unsafe { libc::geteuid() } == 0 || !crate::root_helper::setuid_helper_available() {
+        bail!("setuid helper 不可用，无法执行签名 helper 自更新");
+    }
+    let expected = sha256_file(staged)?;
+    validate_sha256_hex(&expected)?;
+    run_root_op_wait(
+        crate::root_helper::RootOp::PersistRelease,
+        "flyx-upgrade-install",
+        [
+            staged.as_os_str(),
+            target.as_os_str(),
+            std::ffi::OsStr::new(&expected),
+            proof.sums.as_os_str(),
+            proof.sig.as_os_str(),
+            proof.archive.as_os_str(),
+            std::ffi::OsStr::new(&proof.asset),
+        ],
+        Duration::from_secs(120),
+    )
+    .context("签名发布包持久化安装失败")?;
+    let installed = sha256_file(target)
+        .with_context(|| format!("持久化后无法读取 {}", target.display()))?;
+    if installed != expected {
+        bail!("持久化后目标哈希不符，拒绝确认升级");
+    }
+    let helper_hash = sha256_file(Path::new(crate::root_helper::ROOT_HELPER_PATH))
+        .context("读取更新后的 setuid helper 失败")?;
+    if helper_hash != expected {
+        bail!("setuid helper 未更新到已验证的新版本");
     }
     Ok(bak_path(target))
 }
@@ -1717,13 +1798,39 @@ pub async fn upgrade_agent_with_options(
         bail!("SHA-256 校验失败：期望 {expected}，实际 {actual}，拒绝安装");
     }
     let candidate = extract_agent_binary_file(bundle_guard.path(), &dir)?;
-    drop(bundle_guard);
-    install_binary_file(
+    // Keep the signed checksums/signature/archive alongside the
+    // extracted candidate so the root helper can independently
+    // verify them before refreshing its own setuid copy.
+    let (sums_guard, mut sums_file) = create_unique_file(&dir, ".release-sums-", 0o600)?;
+    sums_file
+        .write_all(&sums)
+        .context("写入 release checksums 证明失败")?;
+    sums_file.sync_all().context("fsync release checksums 证明失败")?;
+    drop(sums_file);
+    let (sig_guard, mut sig_file) = create_unique_file(&dir, ".release-sig-", 0o600)?;
+    sig_file
+        .write_all(&signature)
+        .context("写入 release signature 证明失败")?;
+    sig_file.sync_all().context("fsync release signature 证明失败")?;
+    drop(sig_file);
+    let proof = ReleaseProof {
+        asset: asset.clone(),
+        sums: sums_guard.path().to_path_buf(),
+        sig: sig_guard.path().to_path_buf(),
+        archive: bundle_guard.path().to_path_buf(),
+    };
+    let result = install_binary_file(
         candidate.path(),
         &version,
         Some(&version),
         MAX_AGENT_BYTES,
-    )
+        Some(&proof),
+    );
+    drop(candidate);
+    drop(bundle_guard);
+    drop(sums_guard);
+    drop(sig_guard);
+    result
 }
 
 /// Verify candidate ELF matches the running binary's ELF identity,
@@ -1748,6 +1855,7 @@ fn install_binary_file(
     version: &str,
     expected_version: Option<&str>,
     max_candidate_bytes: u64,
+    proof: Option<&ReleaseProof>,
 ) -> Result<UpgradeOutcome> {
     let exe = normalize_exe_path(&std::env::current_exe().context("无法确定当前 agent 二进制路径")?);
     let exe_dir = exe
@@ -1813,7 +1921,17 @@ fn install_binary_file(
             // (with .bak), then the normal systemd restart runs it
             // for good. No manual install step.
             if let Some(target) = persist_target(&exe, &dir) {
-                match persist_staged_install(&staged, &target) {
+                let persist_result = match proof {
+                    Some(proof) => match persist_release_install(&staged, &target, proof) {
+                        Ok(bak) => Ok(bak),
+                        Err(e) => {
+                            warn!(%e, "signed-release helper refresh failed; falling back to main-binary-only persist (re-run install script to refresh helper)");
+                            persist_staged_install(&staged, &target)
+                        }
+                    },
+                    None => persist_staged_install(&staged, &target),
+                };
+                match persist_result {
                     Ok(bak) => {
                         info!(%version, target = %target.display(), "agent upgrade persisted via systemd-run");
                         ensure_fw_early_unit_best_effort();
@@ -1888,6 +2006,7 @@ pub async fn rollback_agent() -> Result<UpgradeOutcome> {
         "rollback",
         recorded_version.as_deref(),
         MAX_BACKUP_BYTES,
+        None,
     )?;
     if let Some(v) = &recorded_version {
         outcome.version = v.clone();
@@ -2264,6 +2383,12 @@ mod tests {
         // of naming an agent-writable staged path to the root script.
         assert!(PERSIST_SCRIPT.contains("[ \"$staged\" = \"stdin\" ]"));
         assert!(PERSIST_SCRIPT.contains("cat > \"$tmp\""));
+        // Signed-release path refreshes the helper copy from the same
+        // verified bytes with exact root:flyx-agent 4750 ownership.
+        assert!(PERSIST_SCRIPT.contains("update_helper=\"${4:-no}\""));
+        assert!(PERSIST_SCRIPT.contains("chown root:flyx-agent \"$helper_tmp\""));
+        assert!(PERSIST_SCRIPT.contains("chmod 4750 \"$helper_tmp\""));
+        assert!(PERSIST_SCRIPT.contains("mv -f \"$helper_tmp\" /usr/local/lib/flyx/flyx-agent-helper"));
     }
 
     #[test]
