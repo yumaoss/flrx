@@ -6,7 +6,12 @@ import { LatencyCell, probePoints } from "@/components/latency-cell";
 import { ListRow } from "@/components/page-kit";
 import { useI18n } from "@/i18n";
 import { getConnectionStatusMeta } from "@/pages/node/display";
-import { firewallBadgeKind, Node, type NodeUpgradeProgress } from "@/pages/node/types";
+import {
+  firewallBadgeAriaLabel,
+  firewallBadgeKind,
+  Node,
+  type NodeUpgradeProgress,
+} from "@/pages/node/types";
 import { getNodeExpiryMeta, SortableItem } from "@/pages/node/helpers";
 import { NodeLiveStats } from "@/pages/node/node-live-stats";
 import { formatUptime } from "@/pages/node/format";
@@ -156,11 +161,7 @@ const NodeRowContent = memo(function NodeRowContent({
         <>
           {!node.external && (
             <button
-              aria-label={
-                firewallBadgeKind(node) === "healthy"
-                  ? t("宿主机防火墙已开启，点击管理")
-                  : t("宿主机防火墙未开启，宿主机端口未受保护，点击配置")
-              }
+              aria-label={t(firewallBadgeAriaLabel(node))}
               className={`inline-flex shrink-0 items-center justify-center rounded-md p-1 transition-colors ${
                 firewallBadgeKind(node) === "healthy"
                   ? "bg-success/15 text-success-600 dark:text-success-400 hover:bg-success/25"

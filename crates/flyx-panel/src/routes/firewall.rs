@@ -3466,7 +3466,7 @@ pub async fn node_firewall_apply(
     // manual confirmation is panel-side knowledge the agent
     // does not have. Probe failure keeps warnings unsuppressed.
     let ssh_probe = probe_firewall_host(&state, node_id, Duration::from_secs(10)).await;
-    let (ssh_state, _ssh_stale) = {
+    let (ssh_state, ssh_confirmation_stale) = {
         let confirmation = state
             .db
             .get()
@@ -3653,9 +3653,15 @@ pub async fn node_firewall_apply(
                                         firewall_configs_match(active, &cfg)
                                     })
                             {
-                                let now_ms = Utc::now().timestamp_millis();
-                                let rollback_in = probe.rollback_at_ms.map(|at| {
-                                    ((at - now_ms).max(0) as u64).div_ceil(1000)
+                                // Prefer the agent's relative
+                                // remaining seconds (FW-13);
+                                // only older agents force the
+                                // panel-clock subtraction.
+                                let rollback_in = probe.rollback_in_secs.or_else(|| {
+                                    let now_ms = Utc::now().timestamp_millis();
+                                    probe.rollback_at_ms.map(|at| {
+                                        flyx_common::firewall::rollback_in_secs_from(at, now_ms)
+                                    })
                                 });
                                 recovered = Some(FirewallApplyResult {
                                     applied: true,
@@ -3840,6 +3846,11 @@ pub async fn node_firewall_apply(
         "warnings": response_warnings,
         "structuredWarnings": warnings_json(&structured_warnings, &warning_acks),
         "sshAuthState": ssh_state.as_str(),
+        // FW-27: the apply response used to drop this, so a
+        // manual SSH confirmation invalidated by the applied
+        // config kept looking valid in the modal until the
+        // next GET.
+        "sshKeyLoginConfirmationStale": ssh_confirmation_stale,
     }))
 }
 

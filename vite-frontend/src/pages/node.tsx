@@ -68,7 +68,10 @@ import { GroupHeader, groupItems, useCollapsed } from "@/pages/inbound/group";
 import { NodeTuneModal } from "@/pages/node/tune-modal";
 import { NodeIperfModal } from "@/pages/node/iperf-modal";
 import { UpgradeBatchModal } from "@/pages/node/upgrade-batch-modal";
-import { NodeFirewallModal } from "@/pages/node/firewall-modal";
+import {
+  NodeFirewallModal,
+  type FirewallStatusPatch,
+} from "@/pages/node/firewall-modal";
 import { NodeBillingModal } from "@/pages/node/billing-modal";
 import { NodePortMuxModal } from "@/pages/node/port-mux-modal";
 import { copyWithToast } from "@/utils/clipboard";
@@ -212,28 +215,54 @@ export default function NodePage({
   const [tuneNode, setTuneNode] = useState<Node | null>(null);
   const [iperfNode, setIperfNode] = useState<Node | null>(null);
   const [firewallNode, setFirewallNode] = useState<Node | null>(null);
+  // Set when the firewall modal actually changed list state;
+  // closing then silently reloads the list once so badge
+  // fields the modal could not know (background sync racing
+  // the modal session) converge to server truth (FW-34).
+  const firewallListDirtyRef = useRef(false);
   const handleFirewallStatusChange = useCallback(
-    (nodeId: number, active: boolean) => {
+    (nodeId: number, patch: FirewallStatusPatch) => {
       setNodeList((prev) => {
         const target = prev.find((n) => n.id === nodeId);
-
+        if (!target) return prev;
+        const next: Node = {
+          ...target,
+          ...(patch.enabled !== undefined
+            ? { firewallEnabled: patch.enabled }
+            : {}),
+          ...(patch.confirmed !== undefined
+            ? { firewallConfirmed: patch.confirmed }
+            : {}),
+          ...(patch.configured !== undefined
+            ? { firewallConfigured: patch.configured }
+            : {}),
+          ...(patch.badge !== undefined
+            ? { firewallBadge: patch.badge }
+            : {}),
+          ...(patch.hasError !== undefined
+            ? { firewallHasError: patch.hasError }
+            : {}),
+          ...(patch.unackedWarnings !== undefined
+            ? { firewallUnackedWarnings: patch.unackedWarnings }
+            : {}),
+          ...(patch.lastError !== undefined
+            ? { firewallLastError: patch.lastError }
+            : {}),
+        };
         if (
-          !target ||
-          (Boolean(target.firewallEnabled) === active &&
-            Boolean(target.firewallConfirmed) === active)
+          next.firewallEnabled === target.firewallEnabled &&
+          next.firewallConfirmed === target.firewallConfirmed &&
+          next.firewallConfigured === target.firewallConfigured &&
+          next.firewallBadge === target.firewallBadge &&
+          next.firewallHasError === target.firewallHasError &&
+          next.firewallUnackedWarnings ===
+            target.firewallUnackedWarnings &&
+          next.firewallLastError === target.firewallLastError
         ) {
           return prev;
         }
-
-        return prev.map((n) =>
-          n.id === nodeId
-            ? {
-                ...n,
-                firewallEnabled: active,
-                firewallConfirmed: active,
-              }
-            : n,
-        );
+        firewallListDirtyRef.current = true;
+        return prev.map((n) => (n.id === nodeId ? next : n));
       });
     },
     [],
@@ -2628,7 +2657,13 @@ export default function NodePage({
       <NodeIperfModal node={iperfNode} onClose={() => setIperfNode(null)} />
       <NodeFirewallModal
         node={firewallNode}
-        onClose={() => setFirewallNode(null)}
+        onClose={() => {
+          setFirewallNode(null);
+          if (firewallListDirtyRef.current) {
+            firewallListDirtyRef.current = false;
+            void loadNodes({ silent: true });
+          }
+        }}
         onStatusChange={handleFirewallStatusChange}
       />
       <NodePortMuxModal

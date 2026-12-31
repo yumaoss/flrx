@@ -164,8 +164,11 @@ export function firewallBadgeKind(node: Node): FirewallBadgeKind {
   }
   if (node.firewallHasError) return "error";
   if (node.firewallBadge === undefined && node.firewallLastError) {
-    // Legacy panel: warnings merged into lastError.
-    return /后台同步防火墙失败|已暂停免确认后台同步|启动恢复防火墙失败|无 nftables 权限|自动回滚失败/.test(
+    // Legacy panel: warnings merged into lastError. Marker
+    // list mirrors the panel's firewall_last_error_is_failure
+    // in full (FW-27): a partial list downgraded real
+    // failures (预检失败/安全拦截/持久化失败/…) to warnings.
+    return /后台同步防火墙失败|已暂停免确认后台同步|启动恢复防火墙失败|持久化防火墙规则无效|无 nftables 权限|重新应用失败|自动回滚失败|可能无防火墙防护|表缺失\/为空|持久化失败|degraded|回收过期临时|SSH 端口集已变更|不支持受限临时放行|nftables 规则预检失败|应用防火墙规则失败|安全拦截：|已暂停同步/.test(
       node.firewallLastError,
     )
       ? "error"
@@ -177,4 +180,24 @@ export function firewallBadgeKind(node: Node): FirewallBadgeKind {
   if (node.firewallConfigured === false) return "unconfigured";
   if (node.connectionStatus !== "online") return "offline";
   return "off";
+}
+
+/** Accessible label for the node-list firewall badge button,
+ * per badge kind (FW-27): error/warning/offline/unconfigured
+ * must not all read as 未开启 to assistive tech. */
+export function firewallBadgeAriaLabel(node: Node): string {
+  switch (firewallBadgeKind(node)) {
+    case "healthy":
+      return "宿主机防火墙已开启，点击管理";
+    case "error":
+      return "宿主机防火墙异常，点击查看";
+    case "warning":
+      return "宿主机防火墙有未确认风险警告，点击查看";
+    case "unconfigured":
+      return "宿主机防火墙未配置，宿主机端口未受保护，点击配置";
+    case "offline":
+      return "宿主机防火墙状态未知（服务器离线），点击查看";
+    default:
+      return "宿主机防火墙未开启，宿主机端口未受保护，点击配置";
+  }
 }

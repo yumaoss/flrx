@@ -1202,6 +1202,10 @@ export interface FirewallHostProbe {
   pendingConfirm: boolean;
   confirmToken?: string | null;
   rollbackAtMs?: number | null;
+  /** Relative seconds until rollback, computed on the agent
+   * clock (FW-13); anchor the countdown on this, not on the
+   * agent wall-clock rollbackAtMs. Absent on older agents. */
+  rollbackInSecs?: number | null;
   sshPorts: number[];
   /** Detection source: "sshd -T" (authoritative) / "config" fallback etc. */
   sshPortsSource?: string;
@@ -1222,6 +1226,13 @@ export interface FirewallHostProbe {
   firewalldActive: boolean;
   otherNftTables: string[];
   canTakeoverExternal: boolean;
+  /** False when the agent cannot read/modify nftables
+   * (no CAP_NET_ADMIN); applying would fail, so the modal
+   * disables apply. Absent on older agents (= ok). */
+  nftPermissionOk?: boolean;
+  /** Whether the agent holds a persisted confirmed plan;
+   * null/absent on older agents that do not report it. */
+  hasConfirmedState?: boolean | null;
   lastError: string;
   activeConfig?: FirewallConfig | null;
 }
@@ -1284,6 +1295,9 @@ export interface NodeFirewallApplyResult {
   warnings?: string[];
   structuredWarnings?: FirewallWarning[];
   sshAuthState?: SshAuthState;
+  /** Stored manual SSH confirmation no longer matches the
+   * applied config; re-confirmation required (FW-27). */
+  sshKeyLoginConfirmationStale?: boolean;
 }
 
 export interface SshKeyLoginConfirmResult {
@@ -1291,4 +1305,7 @@ export interface SshKeyLoginConfirmResult {
   sshKeyLoginConfirmedAt: number;
   sshKeyLoginConfirmationStale: boolean;
   message?: string;
+  /** Refreshed warning snapshot after the SSH state change;
+   * null when the panel could not recompute it. */
+  structuredWarnings?: FirewallWarning[] | null;
 }

@@ -83,6 +83,69 @@ const parseCsv = (raw: string): string[] =>
 const shortNftVersion = (raw: string): string =>
   raw.replace(/\s*\([^)]*\)\s*/g, "").trim() || "nftables 可用";
 
+/** Partial node-list firewall state the modal reports back
+ * after every action (FW-34): enabled/confirmed alone left
+ * the list badge (firewallBadge/firewallHasError/
+ * firewallUnackedWarnings/firewallLastError/
+ * firewallConfigured) stale after ack / ack-all / SSH
+ * key-login confirm / confirm / apply until a full list
+ * reload. Absent fields keep the list's current value. */
+export interface FirewallStatusPatch {
+  enabled?: boolean;
+  confirmed?: boolean;
+  configured?: boolean;
+  badge?: boolean;
+  hasError?: boolean;
+  unackedWarnings?: number;
+  lastError?: string;
+}
+
+/** Badge fields mirroring the panel's
+ * firewall_badge_state_for_enabled: a real error or an
+ * unacknowledged standing warning badges; acknowledged
+ * warnings do not, and a disabled firewall does not badge
+ * for a stale old_agent_degraded entry (FW-42). */
+const badgePatchFields = (
+  enabled: boolean,
+  warnings: FirewallWarning[],
+  lastError: string,
+): Required<
+  Pick<
+    FirewallStatusPatch,
+    "badge" | "hasError" | "unackedWarnings" | "lastError"
+  >
+> => {
+  const unackedWarnings = warnings.filter(
+    (w) => !w.acked && (enabled || w.kind !== "old_agent_degraded"),
+  ).length;
+  const hasError = Boolean(lastError.trim());
+
+  return {
+    badge: hasError || unackedWarnings > 0,
+    hasError,
+    unackedWarnings,
+    lastError,
+  };
+};
+
+/** Local-clock rollback deadline (FW-13): anchor on the
+ * agent-reported relative seconds so a browser clock ahead
+ * of the agent cannot expire the countdown instantly and
+ * re-probe in a loop. Older agents without rollbackInSecs
+ * fall back to their wall-clock rollbackAtMs (the expiry
+ * handler probes only once per token, so even that cannot
+ * storm). */
+const localRollbackDeadlineMs = (
+  rollbackInSecs: number | null | undefined,
+  rollbackAtMs: number | null | undefined,
+): number | null => {
+  if (rollbackInSecs != null && Number.isFinite(rollbackInSecs)) {
+    return Date.now() + Math.max(0, rollbackInSecs) * 1000;
+  }
+
+  return rollbackAtMs ?? null;
+};
+
 function FieldLabel({ children }: { children: React.ReactNode }) {
   return (
     <span className="text-xs font-medium text-default-600">{children}</span>
@@ -143,7 +206,7 @@ export function NodeFirewallModal({
 }: {
   node: FirewallNode | null;
   onClose: () => void;
-  onStatusChange?: (nodeId: number, active: boolean) => void;
+  onStatusChange?: (nodeId: number, patch: FirewallStatusPatch) => void;
 }) {
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -160,7 +223,12 @@ export function NodeFirewallModal({
 
   // Confirmation rollback countdown state
   const [pendingToken, setPendingToken] = useState<string | null>(null);
-  const [rollbackAtMs, setRollbackAtMs] = useState<number | null>(null);
+  // Local-clock deadline derived from rollbackInSecs (FW-13),
+  // never the agent wall clock directly.
+  const [rollbackDeadlineMs, setRollbackDeadlineMs] = useState<number | null>(
+    null,
+  );
+  const [loadFailed, setLoadFailed] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Preview state
@@ -180,15 +248,25 @@ export function NodeFirewallModal({
   const [warningSummaryOpen, setWarningSummaryOpen] = useState(false);
   const [warningsExpanded, setWarningsExpanded] = useState(false);
   const promptedWarningKeysRef = useRef<Set<string>>(new Set());
-  const currentNodeIdRef = useRef<number | null>(null);
-  currentNodeIdRef.current = node?.id ?? null;
 
   // Takeover confirmation guard
   const [takeoverArm, setTakeoverArm] = useState<"ufw" | "firewalld" | null>(
     null,
   );
 
+  // Modal-session generation (FW-14): bumped only when the
+  // modal switches node or closes. Every async action, the
+  // disconnect-retry timers and ack/ssh-confirm callbacks
+  // capture it and drop their result when it has moved on,
+  // so a slow response for node A can never write into node
+  // B's panel (or clear B's busy flags). fetchSeq separately
+  // orders overlapping fetches within one session.
   const generation = useRef(0);
+  const fetchSeq = useRef(0);
+  // Token whose countdown expiry already triggered a
+  // re-probe; prevents a 1s RPC loop when an older agent's
+  // wall-clock deadline stays in the past (FW-13).
+  const expiredTokenRef = useRef<string | null>(null);
   const confirmBannerRef = useRef<HTMLDivElement | null>(null);
   const recoveryTimersRef = useRef<number[]>([]);
   const onStatusChangeRef = useRef(onStatusChange);
@@ -234,59 +312,113 @@ export function NodeFirewallModal({
     setLfSourcesTextMap(lfm);
   }, []);
 
+  const syncStatus = useCallback(
+    (nodeId: number, patch: FirewallStatusPatch) => {
+      onStatusChangeRef.current?.(nodeId, patch);
+    },
+    [],
+  );
+
   const fetchStatus = useCallback(
     async (nodeId: number, silent = false) => {
-      const cur = ++generation.current;
-      if (!silent) setLoading(true);
+      const gen = generation.current;
+      const seq = ++fetchSeq.current;
+      const stale = () =>
+        generation.current !== gen || fetchSeq.current !== seq;
+      if (!silent) {
+        setLoading(true);
+        setLoadFailed(false);
+      }
       try {
         const res = await getNodeFirewall(nodeId);
-        if (generation.current !== cur) return;
+        if (stale()) return;
         if (res.code !== 0 || !res.data) {
+          setLoadFailed(true);
           toast.error(res.msg || "读取防火墙配置失败");
           return;
         }
-        setData(res.data);
-        onStatusChangeRef.current?.(
-          nodeId,
-          Boolean(res.data.enabled && res.data.confirmed),
-        );
-        const activeCfg = res.data.pendingConfig ?? res.data.config;
+        const d = res.data;
+        setLoadFailed(false);
+        setData(d);
+        // Sync every list-badge field, not just enabled/
+        // confirmed (FW-34). While a candidate awaits
+        // confirmation its warnings must not badge the node
+        // yet (the panel snapshots only the confirmed set),
+        // so badge fields sync only outside the pending
+        // window.
+        const pending = Boolean(d.pendingConfig || d.probe?.pendingConfirm);
+        syncStatus(nodeId, {
+          enabled: d.enabled,
+          confirmed: d.confirmed,
+          configured: d.updatedTime > 0 || pending,
+          ...(pending
+            ? {}
+            : badgePatchFields(d.enabled, d.warnings ?? [], d.lastError)),
+        });
+        const activeCfg = d.pendingConfig ?? d.config;
         hydrateConfig(activeCfg ?? DEFAULT_CONFIG);
-        setPreviewScript(res.data.previewScript ?? "");
-        const probe = res.data.probe;
-        if (probe?.pendingConfirm && probe.confirmToken && probe.rollbackAtMs) {
+        setPreviewScript(d.previewScript ?? "");
+        const probe = d.probe;
+        const deadline = probe
+          ? localRollbackDeadlineMs(probe.rollbackInSecs, probe.rollbackAtMs)
+          : null;
+        if (probe?.pendingConfirm && probe.confirmToken && deadline) {
+          if (deadline > Date.now()) expiredTokenRef.current = null;
           setPendingToken(probe.confirmToken);
-          setRollbackAtMs(probe.rollbackAtMs);
+          setRollbackDeadlineMs(deadline);
+          setNowMs(Date.now());
         } else {
           setPendingToken(null);
-          setRollbackAtMs(null);
+          setRollbackDeadlineMs(null);
         }
       } catch {
-        if (generation.current === cur) {
+        if (!stale()) {
+          setLoadFailed(true);
           toast.error("读取防火墙状态失败");
         }
       } finally {
-        if (generation.current === cur) setLoading(false);
+        if (!stale()) setLoading(false);
       }
     },
-    [hydrateConfig],
+    [hydrateConfig, syncStatus],
   );
 
   useEffect(() => {
+    // Full reset on node switch / close (FW-14): every piece
+    // of per-node state, so a failed probe for the next node
+    // can never render (or preview/apply) the previous
+    // node's residual form.
     clearRecoveryTimers();
     setData(null);
+    setCfg(DEFAULT_CONFIG);
+    setSourcesTextMap({});
+    setLfSourcesTextMap({});
+    setCustomIfacesText("");
+    setMssText("1420");
     setPendingToken(null);
-    setRollbackAtMs(null);
+    setRollbackDeadlineMs(null);
     setPreviewOpen(false);
+    setPreviewScript("");
+    setPreviewSshCovered(true);
+    setPreviewLoading(false);
+    setBusy(false);
+    setWarningAckBusy(null);
+    setSshKeyLoginBusy(false);
+    setAckAllBusy(false);
+    setLoading(false);
+    setLoadFailed(false);
     setTakeoverArm(null);
     setWarningSummaryOpen(false);
     setWarningsExpanded(false);
     promptedWarningKeysRef.current.clear();
-    setAckAllBusy(false);
+    expiredTokenRef.current = null;
     if (!node) return;
     void fetchStatus(node.id);
     return () => {
+      // Invalidate every in-flight action/timer/fetch of
+      // this session (FW-14).
       generation.current++;
+      fetchSeq.current++;
       clearRecoveryTimers();
     };
   }, [node?.id, fetchStatus, clearRecoveryTimers]);
@@ -303,28 +435,40 @@ export function NodeFirewallModal({
     });
   }, [pendingToken]);
 
-  // Countdown tick while pending confirmation
+  // Countdown tick while pending confirmation. The deadline
+  // is on the local clock (FW-13); expiry re-probes exactly
+  // once per token — if the agent still reports the same
+  // candidate (older agent, skewed wall clock), the banner
+  // stays at 0s with confirm/rollback still usable instead
+  // of flashing and re-probing every second.
   useEffect(() => {
-    if (!pendingToken || !rollbackAtMs || !node) return;
+    if (!pendingToken || !rollbackDeadlineMs || !node) return;
+    const gen = generation.current;
+    const nodeId = node.id;
+    const token = pendingToken;
     setNowMs(Date.now());
     const timer = window.setInterval(() => {
+      if (generation.current !== gen) {
+        window.clearInterval(timer);
+        return;
+      }
       const t = Date.now();
       setNowMs(t);
-      if (t >= rollbackAtMs + 1500) {
+      if (t >= rollbackDeadlineMs + 1500) {
         window.clearInterval(timer);
-        setPendingToken(null);
-        setRollbackAtMs(null);
+        if (expiredTokenRef.current === token) return;
+        expiredTokenRef.current = token;
         toast("确认倒计时已结束，正在同步节点回滚状态…");
-        void fetchStatus(node.id, true);
+        void fetchStatus(nodeId, true);
       }
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [pendingToken, rollbackAtMs, node, fetchStatus]);
+  }, [pendingToken, rollbackDeadlineMs, node?.id, fetchStatus]);
 
   const remainingSecs = useMemo(() => {
-    if (!rollbackAtMs) return 0;
-    return Math.max(0, Math.ceil((rollbackAtMs - nowMs) / 1000));
-  }, [rollbackAtMs, nowMs]);
+    if (!rollbackDeadlineMs) return 0;
+    return Math.max(0, Math.ceil((rollbackDeadlineMs - nowMs) / 1000));
+  }, [rollbackDeadlineMs, nowMs]);
 
   const probe = data?.probe ?? null;
   const sshPorts = probe?.sshPorts?.length ? probe.sshPorts : [22];
@@ -370,7 +514,7 @@ export function NodeFirewallModal({
         r.enabled &&
         r.action === "accept" &&
         r.protocol !== "udp" &&
-        !(sourcesTextMap[r.id] ?? r.sources.join(",")).trim() &&
+        parseCsv(sourcesTextMap[r.id] ?? r.sources.join(",")).length === 0 &&
         r.sourceNodeIds.length === 0 &&
         sshPorts.some((sp) =>
           r.port.split(",").some((tok) => {
@@ -416,7 +560,19 @@ export function NodeFirewallModal({
   const unackedWarnings = firewallWarnings.filter((w) => !w.acked);
   const ackedWarningCount = firewallWarnings.length - unackedWarnings.length;
   const warningKey = (w: FirewallWarning) => `${w.kind}:${w.fingerprint}`;
-  const unackedWarningKeys = unackedWarnings.map(warningKey).join("\n");
+  // Only backend-returned (applied, fingerprinted) warnings
+  // may auto-pop the summary (FW-35). Locally synthesized
+  // edit-state entries (ssh_any_source:local-unapplied,
+  // relay-only:local-relay-only) appear/disappear as the
+  // admin types — clearing the SSH source box to type a new
+  // IP, first enabling the firewall, or revoking the SSH
+  // confirmation must not steal focus with a popup that
+  // cannot even be acknowledged; they stay inline in the
+  // collapsed hint area.
+  const promptableWarnings = unackedWarnings.filter(
+    (w) => !w.fingerprint.startsWith("local-"),
+  );
+  const promptableWarningKeys = promptableWarnings.map(warningKey).join("\n");
   const ackedWarningKeys = firewallWarnings
     .filter((w) => w.acked)
     .map(warningKey)
@@ -433,21 +589,30 @@ export function NodeFirewallModal({
     for (const w of firewallWarnings) {
       if (w.acked) promptedWarningKeysRef.current.add(warningKey(w));
     }
-    const fresh = unackedWarnings.filter(
+    const fresh = promptableWarnings.filter(
       (w) => !promptedWarningKeysRef.current.has(warningKey(w)),
     );
     if (fresh.length > 0) {
       for (const w of fresh) promptedWarningKeysRef.current.add(warningKey(w));
       setWarningSummaryOpen(true);
     }
-  }, [unackedWarningKeys, ackedWarningKeys, node?.id, Boolean(data), pendingToken]);
-  // Close the summary by itself once nothing unacknowledged
-  // remains (row-by-row ack / SSH manual confirmation inside).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [promptableWarningKeys, ackedWarningKeys, node?.id, Boolean(data), pendingToken]);
+  // Close the summary by itself once no promptable
+  // unacknowledged warning remains (row-by-row ack / SSH
+  // manual confirmation inside); a leftover local edit-state
+  // entry alone does not keep it open (FW-35).
   useEffect(() => {
-    if (warningSummaryOpen && data && unackedWarnings.length === 0 && !ackAllBusy) {
+    if (
+      warningSummaryOpen &&
+      data &&
+      promptableWarnings.length === 0 &&
+      !ackAllBusy
+    ) {
       setWarningSummaryOpen(false);
     }
-  }, [warningSummaryOpen, Boolean(data), unackedWarnings.length, ackAllBusy]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [warningSummaryOpen, Boolean(data), promptableWarningKeys, ackAllBusy]);
   const sshProbeError = probe?.sshAuthProbeError ?? null;
   const sshAuthFromConfig = probe?.sshAuthSource === "config";
   const sourceNodes = data?.sourceNodes ?? [];
@@ -628,12 +793,20 @@ export function NodeFirewallModal({
     }
   };
 
+  // Every async action captures the session generation
+  // (FW-14): a result arriving after a node switch / close
+  // is dropped whole — no state writes, no toasts, no busy
+  // flag clearing for the new session.
   const handlePreview = async () => {
-    if (!node) return;
+    if (!node || !data) return;
+    const gen = generation.current;
+    const nodeId = node.id;
+    const stale = () => generation.current !== gen;
     setPreviewLoading(true);
     try {
       const payload = buildPayloadConfig();
-      const res = await previewNodeFirewall(node.id, payload, sshPorts);
+      const res = await previewNodeFirewall(nodeId, payload, sshPorts);
+      if (stale()) return;
       if (res.code !== 0 || !res.data) {
         toast.error(res.msg || "生成预览失败");
         return;
@@ -655,22 +828,30 @@ export function NodeFirewallModal({
       showFirewallWarnings(res.data.warnings);
       setPreviewOpen(true);
     } catch {
-      toast.error("请求预览失败");
+      if (!stale()) toast.error("请求预览失败");
     } finally {
-      setPreviewLoading(false);
+      if (!stale()) setPreviewLoading(false);
     }
   };
 
   const handleApply = async () => {
-    if (!node) return;
+    if (!node || !data) return;
+    // No nftables permission: apply can only fail (FW-27).
+    if (probe?.nftPermissionOk === false) return;
+    const gen = generation.current;
+    const nodeId = node.id;
+    const stale = () => generation.current !== gen;
     clearRecoveryTimers();
     setBusy(true);
-    const nodeId = node.id;
     const payload = buildPayloadConfig();
     const scheduleReprobeAfterInterrupt = () => {
       if (!payload.enabled) return;
       for (const delayMs of [2500, 6500]) {
         const timerId = window.setTimeout(() => {
+          // Disconnect-retry timers belong to this session
+          // only (FW-14): never re-probe a previous node
+          // into the current panel.
+          if (generation.current !== gen) return;
           void fetchStatus(nodeId, true);
         }, delayMs);
         recoveryTimersRef.current.push(timerId);
@@ -680,6 +861,7 @@ export function NodeFirewallModal({
       const res = await applyNodeFirewall(nodeId, payload, {
         confirmTimeoutSecs: 60,
       });
+      if (stale()) return;
       if (res.code !== 0 || !res.data) {
         const msg = res.msg || "应用防火墙规则失败";
         const mayBeMidFlightDisconnect =
@@ -698,25 +880,61 @@ export function NodeFirewallModal({
       setPreviewScript(res.data.script ?? "");
       if (res.data.sshAuthState) {
         setData((d) =>
-          d ? { ...d, sshAuthState: res.data!.sshAuthState } : d,
+          d
+            ? {
+                ...d,
+                sshAuthState: res.data!.sshAuthState,
+                // FW-27: a manual confirmation invalidated by
+                // the applied config must show as stale now,
+                // not after the next GET.
+                sshKeyLoginConfirmationStale:
+                  res.data!.sshKeyLoginConfirmationStale ??
+                  d.sshKeyLoginConfirmationStale,
+              }
+            : d,
         );
       }
       showFirewallWarnings(res.data.warnings);
       const apply = res.data.apply;
-      if (apply.pendingConfirm && apply.confirmToken && apply.rollbackAtMs) {
+      const deadline = localRollbackDeadlineMs(
+        apply.rollbackInSecs,
+        apply.rollbackAtMs,
+      );
+      if (apply.pendingConfirm && apply.confirmToken && deadline) {
+        expiredTokenRef.current = null;
         setPendingToken(apply.confirmToken);
-        setRollbackAtMs(apply.rollbackAtMs);
+        setRollbackDeadlineMs(deadline);
+        setNowMs(Date.now());
+        // Candidate not confirmed yet: the list keeps the
+        // confirmed enabled/confirmed + badge state (FW-34).
+        syncStatus(nodeId, {
+          enabled: data.enabled,
+          confirmed: data.confirmed,
+          configured: true,
+        });
         toast.success("规则已临时生效，请在 60 秒内确认保留！");
       } else {
         setPendingToken(null);
-        setRollbackAtMs(null);
-        onStatusChangeRef.current?.(nodeId, Boolean(payload.enabled));
+        setRollbackDeadlineMs(null);
+        syncStatus(nodeId, {
+          enabled: Boolean(payload.enabled),
+          confirmed: true,
+          configured: true,
+          ...(res.data.structuredWarnings
+            ? {
+                unackedWarnings: res.data.structuredWarnings.filter(
+                  (w) => !w.acked,
+                ).length,
+              }
+            : {}),
+        });
         toast.success(
           payload.enabled ? "防火墙规则已应用" : "宿主机防火墙已关闭并清理",
         );
         await fetchStatus(nodeId, true);
       }
     } catch {
+      if (stale()) return;
       if (payload.enabled) {
         toast("下发连接中断，规则可能已在节点临时生效，正在自动重新探测…");
         scheduleReprobeAfterInterrupt();
@@ -724,64 +942,88 @@ export function NodeFirewallModal({
         toast.error("下发防火墙规则失败");
       }
     } finally {
-      setBusy(false);
+      if (!stale()) setBusy(false);
     }
   };
 
   const handleConfirm = async () => {
     if (!node || !pendingToken) return;
+    const gen = generation.current;
+    const nodeId = node.id;
+    const stale = () => generation.current !== gen;
     setBusy(true);
     try {
-      const res = await confirmNodeFirewall(node.id, pendingToken);
+      const res = await confirmNodeFirewall(nodeId, pendingToken);
+      if (stale()) return;
       if (res.code !== 0) {
         toast.error(res.msg || "确认失败");
         return;
       }
       setPendingToken(null);
-      setRollbackAtMs(null);
-      onStatusChangeRef.current?.(node.id, true);
+      setRollbackDeadlineMs(null);
+      syncStatus(nodeId, {
+        enabled: true,
+        confirmed: true,
+        configured: true,
+        ...(res.data?.structuredWarnings
+          ? {
+              unackedWarnings: res.data.structuredWarnings.filter(
+                (w) => !w.acked,
+              ).length,
+            }
+          : {}),
+      });
       toast.success("防火墙规则已确认并持久化（重启后自动恢复）");
       showFirewallWarnings(res.data?.warnings);
-      await fetchStatus(node.id, true);
+      await fetchStatus(nodeId, true);
     } catch {
-      toast.error("确认请求失败");
+      if (!stale()) toast.error("确认请求失败");
     } finally {
-      setBusy(false);
+      if (!stale()) setBusy(false);
     }
   };
 
   const handleRollback = async () => {
     if (!node) return;
+    const gen = generation.current;
+    const nodeId = node.id;
+    const stale = () => generation.current !== gen;
     setBusy(true);
     try {
-      const res = await rollbackNodeFirewall(
-        node.id,
-        pendingToken ?? undefined,
-      );
+      const res = await rollbackNodeFirewall(nodeId, pendingToken ?? undefined);
+      if (stale()) return;
       if (res.code !== 0) {
         toast.error(res.msg || "回滚失败");
         return;
       }
       setPendingToken(null);
-      setRollbackAtMs(null);
+      setRollbackDeadlineMs(null);
       toast.success("已回滚至上一次确认状态");
-      await fetchStatus(node.id, true);
+      await fetchStatus(nodeId, true);
     } catch {
-      toast.error("回滚请求失败");
+      if (!stale()) toast.error("回滚请求失败");
     } finally {
-      setBusy(false);
+      if (!stale()) setBusy(false);
     }
   };
 
   const handleSshKeyLoginConfirm = async (confirmed: boolean) => {
-    if (!node) return;
+    if (!node || !data) return;
+    // Mutually exclusive with warning ack / ack-all (FW-47):
+    // concurrent writes race the warning snapshot and can
+    // surface as bogus failures.
+    if (ackAllBusy || warningAckBusy) return;
+    const gen = generation.current;
+    const nodeId = node.id;
+    const stale = () => generation.current !== gen;
     setSshKeyLoginBusy(true);
     try {
       const res = await setNodeFirewallSshKeyLoginConfirmed(
-        node.id,
+        nodeId,
         confirmed,
         buildPayloadConfig(),
       );
+      if (stale()) return;
       if (res.code !== 0 || !res.data) {
         toast.error(res.msg || "保存密钥登录确认失败");
         return;
@@ -790,7 +1032,25 @@ export function NodeFirewallModal({
       // have unapplied rule edits in the modal that a refetch
       // would overwrite. The confirmation binds to the exact
       // config sent above; applying a different SSH source
-      // rule set invalidates it server-side.
+      // rule set invalidates it server-side. The refreshed
+      // structuredWarnings snapshot (revoke brings the SSH
+      // warning back) is authoritative when present.
+      const nextWarnings =
+        res.data.structuredWarnings ??
+        (confirmed
+          ? backendWarnings.filter((w) => w.kind !== "ssh_any_source")
+          : backendWarnings);
+      const nextLastError = confirmed
+        ? data.lastError
+            .split("；")
+            .map((seg) => seg.trim())
+            .filter(
+              (seg) =>
+                seg &&
+                !(seg.includes("SSH 端口") && seg.includes("对任意来源放行")),
+            )
+            .join("；")
+        : data.lastError;
       setData((d) =>
         d
           ? {
@@ -799,26 +1059,17 @@ export function NodeFirewallModal({
               sshKeyLoginConfirmedAt: res.data!.sshKeyLoginConfirmedAt,
               sshKeyLoginConfirmationStale:
                 res.data!.sshKeyLoginConfirmationStale,
-              lastError: confirmed
-                ? d.lastError
-                    .split("；")
-                    .map((seg) => seg.trim())
-                    .filter(
-                      (seg) =>
-                        seg &&
-                        !(
-                          seg.includes("SSH 端口") &&
-                          seg.includes("对任意来源放行")
-                        ),
-                    )
-                    .join("；")
-                : d.lastError,
-              warnings: confirmed
-                ? (d.warnings ?? []).filter((w) => w.kind !== "ssh_any_source")
-                : d.warnings,
+              lastError: nextLastError,
+              warnings: nextWarnings,
             }
           : d,
       );
+      syncStatus(nodeId, {
+        enabled: data.enabled,
+        confirmed: data.confirmed,
+        configured: true,
+        ...badgePatchFields(data.enabled, nextWarnings, nextLastError),
+      });
       toast.success(
         confirmed
           ? res.data.message ||
@@ -826,9 +1077,9 @@ export function NodeFirewallModal({
           : "已撤销 SSH 密钥登录确认",
       );
     } catch {
-      toast.error("保存密钥登录确认失败");
+      if (!stale()) toast.error("保存密钥登录确认失败");
     } finally {
-      setSshKeyLoginBusy(false);
+      if (!stale()) setSshKeyLoginBusy(false);
     }
   };
 
@@ -836,7 +1087,8 @@ export function NodeFirewallModal({
     warning: FirewallWarning,
     acked: boolean,
     nodeId: number,
-  ): Promise<{ ok: boolean; msg?: string }> => {
+    gen: number,
+  ): Promise<{ ok: boolean; msg?: string; warnings?: FirewallWarning[] }> => {
     try {
       const res = await setNodeFirewallWarningAck(
         nodeId,
@@ -847,28 +1099,52 @@ export function NodeFirewallModal({
       if (res.code !== 0 || !res.data) {
         return { ok: false, msg: res.msg || undefined };
       }
-      // Merge in place only if the modal still shows this
-      // node: a slow ack must not write one node's warnings
-      // into another node's panel. Unapplied rule edits in
-      // the modal are not overwritten by a refetch.
-      if (currentNodeIdRef.current === nodeId) {
+      // Merge in place only if this modal session still
+      // shows the node (FW-14): a slow ack must not write
+      // one node's warnings into another node's panel.
+      // Unapplied rule edits are not overwritten by a
+      // refetch.
+      if (generation.current === gen) {
         setData((d) => (d ? { ...d, warnings: res.data!.warnings } : d));
       }
-      return { ok: true };
+      return { ok: true, warnings: res.data.warnings };
     } catch {
       return { ok: false };
     }
   };
 
+  const syncBadgeFromWarnings = (
+    nodeId: number,
+    warnings: FirewallWarning[],
+  ) => {
+    if (!data) return;
+    syncStatus(nodeId, {
+      enabled: data.enabled,
+      confirmed: data.confirmed,
+      configured: true,
+      ...badgePatchFields(data.enabled, warnings, data.lastError),
+    });
+  };
+
   const handleWarningAck = async (warning: FirewallWarning, acked: boolean) => {
-    if (!node || ackAllBusy) return;
+    if (!node || ackAllBusy || sshKeyLoginBusy) return;
+    const gen = generation.current;
+    const nodeId = node.id;
+    const stale = () => generation.current !== gen;
     setWarningAckBusy(`${warning.kind}:${warning.fingerprint}`);
-    const { ok, msg } = await ackOneWarning(warning, acked, node.id);
+    const { ok, msg, warnings } = await ackOneWarning(
+      warning,
+      acked,
+      nodeId,
+      gen,
+    );
+    if (stale()) return;
     setWarningAckBusy(null);
     if (!ok) {
       toast.error(msg || "保存已知悉确认失败");
       return;
     }
+    if (warnings) syncBadgeFromWarnings(nodeId, warnings);
     toast.success(
       acked
         ? "已确认已知悉，该警告降为弱提示（相关配置变化后会重新提示）"
@@ -881,8 +1157,14 @@ export function NodeFirewallModal({
   // each response's warning set stays authoritative).
   // Unackable entries stay listed as 需修复后消失.
   const handleAckAllWarnings = async () => {
-    if (!node || ackAllBusy) return;
+    if (!node) return;
+    // FW-47: never race a single ack or the SSH key-login
+    // confirmation; the summary button is disabled in those
+    // states too, this guards the entry point itself.
+    if (ackAllBusy || warningAckBusy || sshKeyLoginBusy) return;
+    const gen = generation.current;
     const nodeId = node.id;
+    const stale = () => generation.current !== gen;
     const targets = unackedWarnings.filter((w) => w.ackable);
     if (targets.length === 0) {
       setWarningSummaryOpen(false);
@@ -891,16 +1173,19 @@ export function NodeFirewallModal({
     setAckAllBusy(true);
     let failed = 0;
     let firstMsg: string | undefined;
+    let lastWarnings: FirewallWarning[] | undefined;
     for (const w of targets) {
-      if (currentNodeIdRef.current !== nodeId) break;
-      const { ok, msg } = await ackOneWarning(w, true, nodeId);
+      if (stale()) break;
+      const { ok, msg, warnings } = await ackOneWarning(w, true, nodeId, gen);
+      if (warnings) lastWarnings = warnings;
       if (!ok) {
         failed++;
         firstMsg ??= msg;
       }
     }
+    if (stale()) return;
     setAckAllBusy(false);
-    if (currentNodeIdRef.current !== nodeId) return;
+    if (lastWarnings) syncBadgeFromWarnings(nodeId, lastWarnings);
     if (failed > 0) {
       toast.error(
         firstMsg
@@ -919,20 +1204,24 @@ export function NodeFirewallModal({
 
   const handleTakeover = async (target: "ufw" | "firewalld") => {
     if (!node) return;
+    const gen = generation.current;
+    const nodeId = node.id;
+    const stale = () => generation.current !== gen;
     setBusy(true);
     try {
-      const res = await takeoverExternalFirewall(node.id, target);
+      const res = await takeoverExternalFirewall(nodeId, target);
+      if (stale()) return;
       if (res.code !== 0) {
         toast.error(res.msg || `停用 ${target} 失败`);
         return;
       }
       setTakeoverArm(null);
       toast.success(res.data?.message || `已停用 ${target}`);
-      await fetchStatus(node.id, true);
+      await fetchStatus(nodeId, true);
     } catch {
-      toast.error(`停用 ${target} 请求失败`);
+      if (!stale()) toast.error(`停用 ${target} 请求失败`);
     } finally {
-      setBusy(false);
+      if (!stale()) setBusy(false);
     }
   };
 
@@ -982,7 +1271,7 @@ export function NodeFirewallModal({
           sshAuthState === "unknown" && (
             <Button
               color="primary"
-              isDisabled={ackAllBusy}
+              isDisabled={ackAllBusy || Boolean(warningAckBusy)}
               isLoading={sshKeyLoginBusy}
               size="sm"
               variant="flat"
@@ -993,7 +1282,7 @@ export function NodeFirewallModal({
           )}
         {w.ackable ? (
           <Button
-            isDisabled={ackAllBusy}
+            isDisabled={ackAllBusy || sshKeyLoginBusy}
             isLoading={warningAckBusy === `${w.kind}:${w.fingerprint}`}
             size="sm"
             variant="flat"
@@ -1057,10 +1346,28 @@ export function NodeFirewallModal({
         </ModalHeader>
 
         <ModalBody className="space-y-4">
-          {loading && !data ? (
-            <div className="flex items-center justify-center py-12">
-              <Spinner label="正在探测节点防火墙环境..." size="md" />
-            </div>
+          {!data ? (
+            loadFailed && !loading ? (
+              <div className="flex flex-col items-center justify-center gap-3 py-12">
+                <p className="text-sm text-default-500">
+                  读取防火墙状态失败，未加载到该节点的配置。
+                </p>
+                {node && (
+                  <Button
+                    size="sm"
+                    startContent={<RefreshCw className="h-3.5 w-3.5" />}
+                    variant="flat"
+                    onPress={() => void fetchStatus(node.id)}
+                  >
+                    重试
+                  </Button>
+                )}
+              </div>
+            ) : (
+              <div className="flex items-center justify-center py-12">
+                <Spinner label="正在探测节点防火墙环境..." size="md" />
+              </div>
+            )
           ) : (
             <>
               {/* Live environment status strip */}
@@ -1148,6 +1455,14 @@ export function NodeFirewallModal({
                 />
               )}
 
+              {probe?.nftPermissionOk === false && (
+                <Alert
+                  color="danger"
+                  description="agent 无 nftables 权限（需要 CAP_NET_ADMIN），无法读取/应用宿主机防火墙规则，「应用规则」已禁用。请以 root 或带 CAP_NET_ADMIN 的方式运行 agent 后刷新检测。"
+                  title="无 nftables 权限"
+                />
+              )}
+
               {/* Standing risk warnings collapse to a one-line
                   weak hint once acknowledged (the summary popup
                   handles unacknowledged ones on open); notices
@@ -1155,7 +1470,12 @@ export function NodeFirewallModal({
                   stay in the red error box above, never here. */}
               {(firewallWarnings.length > 0 ||
                 firewallNotices.length > 0 ||
-                sshAuthState === "key_only_confirmed") && (
+                sshAuthState === "key_only_confirmed" ||
+                // FW-46: key-only judged from the config file
+                // (sshd -T failed) must stay visible even with
+                // no warnings/notices, or the explanation and
+                // probe error below can never render.
+                (sshKeyOnly && sshAuthFromConfig)) && (
                 <div className="rounded-lg border border-divider bg-default-50/70 dark:bg-default-100/30 px-3 py-2">
                   <button
                     aria-expanded={warningsExpanded}
@@ -1190,6 +1510,9 @@ export function NodeFirewallModal({
                         firewallNotices.length === 0
                           ? "SSH 密钥登录已确认"
                           : "",
+                        sshKeyOnly && sshAuthFromConfig
+                          ? "SSH 按 sshd 配置文件判定"
+                          : "",
                       ]
                         .filter(Boolean)
                         .join(" · ")}
@@ -1205,6 +1528,7 @@ export function NodeFirewallModal({
                             来源规则变化后需重新确认，检测到密码登录开启时确认自动失效）
                           </p>
                           <Button
+                            isDisabled={ackAllBusy || Boolean(warningAckBusy)}
                             isLoading={sshKeyLoginBusy}
                             size="sm"
                             variant="flat"
@@ -1536,7 +1860,7 @@ export function NodeFirewallModal({
                       (r) =>
                         r.enabled &&
                         r.action === "accept" &&
-                        !(sourcesTextMap[r.id] ?? r.sources.join(",")).trim() &&
+                        parseCsv(sourcesTextMap[r.id] ?? r.sources.join(",")).length === 0 &&
                         r.sourceNodeIds.length === 0 &&
                         [2375, 2379, 3306, 5432, 5984, 6379, 9200, 10250, 11211, 27017].some(
                           (sp) =>
@@ -2327,7 +2651,7 @@ export function NodeFirewallModal({
 
         <ModalFooter className="flex flex-wrap items-center justify-between gap-2">
           <Button
-            isDisabled={!node || loading}
+            isDisabled={!node || !data || loading}
             isLoading={previewLoading}
             size="sm"
             startContent={<Code2 className="h-4 w-4" />}
@@ -2342,7 +2666,12 @@ export function NodeFirewallModal({
             </Button>
             <Button
               color={cfg.enabled ? "primary" : "warning"}
-              isDisabled={!data?.online || !probe?.nftAvailable || busy}
+              isDisabled={
+                !data?.online ||
+                !probe?.nftAvailable ||
+                probe?.nftPermissionOk === false ||
+                busy
+              }
               isLoading={busy}
               size="sm"
               startContent={<Shield className="h-4 w-4" />}
@@ -2401,6 +2730,7 @@ export function NodeFirewallModal({
           </Button>
           <Button
             color="primary"
+            isDisabled={Boolean(warningAckBusy) || sshKeyLoginBusy}
             isLoading={ackAllBusy}
             size="sm"
             onPress={() => void handleAckAllWarnings()}

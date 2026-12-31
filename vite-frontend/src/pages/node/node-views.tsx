@@ -8,7 +8,12 @@ import { formatSpeed, formatUptime } from "@/pages/node/format";
 import { getNodeExpiryMeta, SortableItem } from "@/pages/node/helpers";
 import { type NodeRowActions } from "@/pages/node/node-row";
 import { nodeRegionFlag } from "@/pages/node/region";
-import { firewallBadgeKind, type Node, type NodeUpgradeProgress } from "@/pages/node/types";
+import {
+  firewallBadgeAriaLabel,
+  firewallBadgeKind,
+  type Node,
+  type NodeUpgradeProgress,
+} from "@/pages/node/types";
 import { Checkbox } from "@/shadcn-bridge/heroui/checkbox";
 import { Chip } from "@/shadcn-bridge/heroui/chip";
 
@@ -286,11 +291,7 @@ const NodeCardBody = memo(function NodeCardBody({
           >
             {!node.external && (
               <button
-                aria-label={
-                  firewallBadgeKind(node) === "healthy"
-                    ? t("宿主机防火墙已开启，点击管理")
-                    : t("宿主机防火墙未开启，宿主机端口未受保护，点击配置")
-                }
+                aria-label={t(firewallBadgeAriaLabel(node))}
                 className={`inline-flex items-center justify-center rounded-md p-1 transition-colors ${
                   firewallBadgeKind(node) === "healthy"
                     ? "bg-success/15 text-success-600 dark:text-success-400 hover:bg-success/25"
@@ -644,11 +645,7 @@ export function NodeTable({
                     </span>
                     {!node.external && (
                       <button
-                        aria-label={
-                          firewallBadgeKind(node) === "healthy"
-                            ? t("宿主机防火墙已开启，点击管理")
-                            : t("宿主机防火墙未开启，宿主机端口未受保护，点击配置")
-                        }
+                        aria-label={t(firewallBadgeAriaLabel(node))}
                         className={`inline-flex shrink-0 items-center justify-center rounded-md p-0.5 transition-colors ${
                           firewallBadgeKind(node) === "healthy"
                             ? "bg-success/15 text-success-600 dark:text-success-400 hover:bg-success/25"

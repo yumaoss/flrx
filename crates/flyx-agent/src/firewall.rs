@@ -9,7 +9,8 @@ use flyx_common::crypto::constant_time_eq;
 use flyx_common::firewall::{
     classify_sshd_t_failure, config_uncovered_ssh_ports, firewall_risk_warnings,
     parse_cidr_or_ip, parse_port_expr, parse_sshd_t_ssh_auth, partition_firewall_segments,
-    render_firewall_script, resolve_sshd_config_auth, sanitize_stderr_excerpt,
+    render_firewall_script, resolve_sshd_config_auth, rollback_in_secs_from,
+    sanitize_stderr_excerpt,
     scan_sshd_config_match_password, split_sshd_arguments, sshd_t_fallback_allowed,
     sshd_t_failure_allows_config_fallback, ssh_auth_key_only, unresolved_source_warnings,
     validate_firewall_plan, FirewallApplyResult, FirewallConfig, FirewallHostProbe,
@@ -386,27 +387,36 @@ impl FirewallManager {
                 probe_error = format!("{probe_error}; {msg}");
             }
         }
-        let (pending_confirm, confirm_token, rollback_at_ms, active_config) = match &rt.pending {
-            Some(p) => (
-                true,
-                Some(p.token.clone()),
-                Some(p.rollback_at_ms),
-                Some(p.candidate_plan.config.clone()),
-            ),
-            None => (
-                false,
-                None,
-                None,
-                if table_active {
-                    rt.confirmed_plan
-                        .as_ref()
-                        .filter(|p| p.config.enabled)
-                        .map(|p| p.config.clone())
-                } else {
-                    None
-                },
-            ),
-        };
+        let (pending_confirm, confirm_token, rollback_at_ms, rollback_in_secs, active_config) =
+            match &rt.pending {
+                Some(p) => (
+                    true,
+                    Some(p.token.clone()),
+                    Some(p.rollback_at_ms),
+                    // Relative remaining time on this (agent) clock
+                    // so the browser countdown never compares its
+                    // own clock against rollback_at_ms (FW-13).
+                    Some(rollback_in_secs_from(
+                        p.rollback_at_ms,
+                        Utc::now().timestamp_millis(),
+                    )),
+                    Some(p.candidate_plan.config.clone()),
+                ),
+                None => (
+                    false,
+                    None,
+                    None,
+                    None,
+                    if table_active {
+                        rt.confirmed_plan
+                            .as_ref()
+                            .filter(|p| p.config.enabled)
+                            .map(|p| p.config.clone())
+                    } else {
+                        None
+                    },
+                ),
+            };
         FirewallHostProbe {
             nft_available,
             nft_version,
@@ -415,6 +425,7 @@ impl FirewallManager {
             pending_confirm,
             confirm_token,
             rollback_at_ms,
+            rollback_in_secs,
             ssh_ports,
             ssh_ports_source,
             confirmed_ssh_ports: rt

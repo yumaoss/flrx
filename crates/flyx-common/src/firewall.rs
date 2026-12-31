@@ -1321,6 +1321,14 @@ pub fn is_ssh_any_source_warning(segment: &str) -> bool {
     segment.contains("SSH 端口") && segment.contains("对任意来源放行")
 }
 
+/// Whole seconds remaining until `rollback_at_ms` on the
+/// same (agent) clock that produced it, rounded up so the
+/// countdown never shows 0 while the candidate is still
+/// confirmable; 0 once the deadline has passed (FW-13).
+pub fn rollback_in_secs_from(rollback_at_ms: i64, now_ms: i64) -> u64 {
+    ((rollback_at_ms - now_ms).max(0) as u64).div_ceil(1000)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct FirewallHostProbe {
@@ -1334,6 +1342,17 @@ pub struct FirewallHostProbe {
     pub confirm_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollback_at_ms: Option<i64>,
+    /// Relative seconds until the pending candidate rolls
+    /// back, computed on the agent's own clock (FW-13). The
+    /// panel/browser countdown must anchor on this
+    /// (`Date.now() + rollbackInSecs * 1000`), never compare
+    /// the browser clock against the agent wall-clock
+    /// `rollbackAtMs`: a browser clock ahead of the agent by
+    /// more than the confirm window made the countdown expire
+    /// instantly and re-probe in a 1s loop. `None` from older
+    /// agents (fall back to `rollbackAtMs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_in_secs: Option<u64>,
     #[serde(default)]
     pub ssh_ports: Vec<u16>,
     /// Where `ssh_ports` came from: `"sshd -T"` (effective config,
@@ -4090,6 +4109,18 @@ mod tests {
         )
         .unwrap();
         assert!(old.ssh_auth.is_none());
+        // FW-13: old probe JSON has no rollbackInSecs; the
+        // relative-seconds helper rounds up and floors at 0.
+        assert_eq!(old.rollback_in_secs, None);
+        assert_eq!(rollback_in_secs_from(61_500, 1_500), 60);
+        assert_eq!(rollback_in_secs_from(61_501, 1_500), 61);
+        assert_eq!(rollback_in_secs_from(1_500, 1_500), 0);
+        assert_eq!(rollback_in_secs_from(1_000, 61_500), 0);
+        let mut with_rollback = old.clone();
+        with_rollback.rollback_in_secs = Some(42);
+        assert!(serde_json::to_string(&with_rollback)
+            .unwrap()
+            .contains("\"rollbackInSecs\":42"));
         assert!(!serde_json::to_string(&old).unwrap().contains("sshAuth"));
         let mut with_auth = old.clone();
         with_auth.ssh_auth = Some(auth);
