@@ -2550,7 +2550,11 @@ fn skipped_comment(name: &str, reason: &str) -> String {
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    format!("# {} skipped: {reason}", clean.trim())
+    let clean_reason: String = reason
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    format!("# {} skipped: {}", clean.trim(), clean_reason.trim())
 }
 
 fn vless_encryption_missing_client_comment(node: &ShareNode) -> String {

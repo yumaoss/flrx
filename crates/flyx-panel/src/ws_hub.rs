@@ -955,7 +955,49 @@ pub async fn ws_handler(
                 &key_id_lower,
             )
         });
-        let Some(tombstone) = tombstone.filter(|t| {
+        if let Some(tombstone) = tombstone.filter(|t| {
+            constant_time_eq(ws_auth_key_id(&t.secret).as_bytes(), key_id_lower.as_bytes())
+                && verify_ws_auth_mac(&t.secret, ts_ms, &challenge, &mac_lower)
+        }) {
+            if !state
+                .ws
+                .check_and_record_v2_handshake(tombstone.node_id, ts_ms, &mac_lower)
+                .await
+            {
+                warn!(
+                    node_id = tombstone.node_id,
+                    "rejecting replayed v2 websocket handshake (pending uninstall)"
+                );
+                return (StatusCode::FORBIDDEN, "forbidden").into_response();
+            }
+            let node_id = tombstone.node_id;
+            let secret = tombstone.secret;
+            let last_attempt_time = tombstone.last_attempt_time;
+            return ws
+                .max_message_size(4 << 20)
+                .max_frame_size(1 << 20)
+                .on_upgrade(move |socket| {
+                    handle_pending_uninstall_ws(socket, state, node_id, secret, last_attempt_time)
+                });
+        }
+        // Old agent detached by delete-without-uninstall / external
+        // switch / secret rotation: authenticate against the
+        // teardown tombstone and run only the cleanup sequence so
+        // its stale nft/firewall/kernel/mux state cannot survive.
+        let teardown = state.db.get().ok().and_then(|conn| {
+            let t = crate::pending_teardown::lookup_by_key_id(
+                &conn,
+                &state.master_key,
+                &state.jwt_secret,
+                &key_id_lower,
+            )?;
+            if crate::pending_teardown::should_dispatch(&conn, t.node_id, &key_id_lower) {
+                Some(t)
+            } else {
+                None
+            }
+        });
+        let Some(teardown) = teardown.filter(|t| {
             constant_time_eq(ws_auth_key_id(&t.secret).as_bytes(), key_id_lower.as_bytes())
                 && verify_ws_auth_mac(&t.secret, ts_ms, &challenge, &mac_lower)
         }) else {
@@ -963,23 +1005,31 @@ pub async fn ws_handler(
         };
         if !state
             .ws
-            .check_and_record_v2_handshake(tombstone.node_id, ts_ms, &mac_lower)
+            .check_and_record_v2_handshake(teardown.node_id, ts_ms, &mac_lower)
             .await
         {
             warn!(
-                node_id = tombstone.node_id,
-                "rejecting replayed v2 websocket handshake (pending uninstall)"
+                node_id = teardown.node_id,
+                "rejecting replayed v2 websocket handshake (pending teardown)"
             );
             return (StatusCode::FORBIDDEN, "forbidden").into_response();
         }
-        let node_id = tombstone.node_id;
-        let secret = tombstone.secret;
-        let last_attempt_time = tombstone.last_attempt_time;
+        let node_id = teardown.node_id;
+        let secret = teardown.secret;
+        let kernel_types = teardown.kernel_types;
+        let last_attempt_time = teardown.last_attempt_time;
         return ws
             .max_message_size(4 << 20)
             .max_frame_size(1 << 20)
             .on_upgrade(move |socket| {
-                handle_pending_uninstall_ws(socket, state, node_id, secret, last_attempt_time)
+                handle_pending_teardown_ws(
+                    socket,
+                    state,
+                    node_id,
+                    secret,
+                    kernel_types,
+                    last_attempt_time,
+                )
             });
     }
 
@@ -1326,6 +1376,198 @@ async fn handle_pending_uninstall_ws(
         }
         Ok(resp) => fail(&state, &resp.message),
         Err(e) => fail(&state, &e),
+    }
+    let _ = sender.send(Message::Close(None)).await;
+}
+
+const PENDING_TEARDOWN_MIN_INTERVAL_MS: i64 = 30_000;
+const PENDING_TEARDOWN_RESPONSE_TIMEOUT: Duration = Duration::from_secs(20);
+
+async fn handle_pending_teardown_ws(
+    socket: WebSocket,
+    state: crate::state::AppState,
+    node_id: i64,
+    secret: String,
+    kernel_types: Vec<String>,
+    last_attempt_time: i64,
+) {
+    let Ok(crypto) = AesCrypto::new_ws_v2(&secret) else {
+        return;
+    };
+    let (mut sender, mut receiver) = socket.split();
+    info!(node_id, "old agent reconnected with a pending teardown");
+
+    let wait_ms =
+        last_attempt_time + PENDING_TEARDOWN_MIN_INTERVAL_MS - Utc::now().timestamp_millis();
+    if wait_ms > 0 {
+        let deadline = Instant::now() + Duration::from_millis(wait_ms as u64);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match timeout(remaining, receiver.next()).await {
+                Err(_) => break,
+                Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => return,
+                Ok(Some(Ok(_))) => {}
+            }
+        }
+    }
+
+    let key_id = ws_auth_key_id(&secret);
+    let still_pending = state
+        .db
+        .get()
+        .map(|conn| crate::pending_teardown::should_dispatch(&conn, node_id, &key_id))
+        .unwrap_or(false);
+    if !still_pending {
+        info!(
+            node_id,
+            "pending teardown superseded or unverifiable; not dispatching cleanup"
+        );
+        return;
+    }
+    if let Ok(conn) = state.db.get() {
+        crate::pending_teardown::mark_attempt(&conn, node_id);
+    }
+
+    let mux_off = serde_json::json!({
+        "enabled": false,
+        "listen": "",
+        "port": 0,
+        "routes": [],
+        "fallbackTarget": "",
+        "fallbackProxy": false,
+        "hash": ""
+    });
+    let mut commands: Vec<(&str, serde_json::Value)> = vec![
+        ("NftForwardClear", serde_json::json!({})),
+        ("FirewallClear", serde_json::json!({})),
+        ("KernelMuxApply", mux_off),
+    ];
+    for ktype in &kernel_types {
+        commands.push((
+            "KernelControl",
+            serde_json::json!({ "type": ktype, "action": "stop" }),
+        ));
+    }
+
+    let mut replay_guard = ReplayGuard::new(128);
+    let mut errors: Vec<String> = Vec::new();
+    'cmds: for (cmd_type, data) in commands {
+        let req_id = Uuid::new_v4().to_string();
+        let cmd = WsCommand {
+            r#type: cmd_type.to_string(),
+            data,
+            request_id: Some(req_id.clone()),
+        };
+        let payload = (|| -> Result<String> {
+            let raw = serde_json::to_vec(&cmd)?;
+            let timestamp = Utc::now().timestamp_millis();
+            let enc = crypto.encrypt_with_aad(&raw, &ws_aad(WS_DIR_PANEL_TO_AGENT, timestamp))?;
+            Ok(serde_json::to_string(&EncryptedMessage {
+                encrypted: true,
+                data: enc,
+                timestamp,
+            })?)
+        })();
+        let payload = match payload {
+            Ok(p) => p,
+            Err(e) => {
+                errors.push(format!("{cmd_type}: 构造指令失败: {e}"));
+                continue;
+            }
+        };
+        if sender.send(Message::Text(payload.into())).await.is_err() {
+            errors.push(format!("{cmd_type}: 下发失败（连接已断开）"));
+            break;
+        }
+        let deadline = Instant::now() + PENDING_TEARDOWN_RESPONSE_TIMEOUT;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                errors.push(format!("{cmd_type}: 等待响应超时"));
+                break 'cmds;
+            }
+            let msg = match timeout(remaining, receiver.next()).await {
+                Err(_) => {
+                    errors.push(format!("{cmd_type}: 等待响应超时"));
+                    break 'cmds;
+                }
+                Ok(Some(Ok(m))) => m,
+                Ok(_) => {
+                    errors.push(format!("{cmd_type}: agent 在响应前断开连接"));
+                    break 'cmds;
+                }
+            };
+            let Message::Text(text) = msg else {
+                continue;
+            };
+            let Ok(enc) = serde_json::from_str::<EncryptedMessage>(&text) else {
+                continue;
+            };
+            if !enc.encrypted {
+                continue;
+            }
+            let aad = ws_aad(WS_DIR_AGENT_TO_PANEL, enc.timestamp);
+            let Ok((plain, nonce)) = crypto.decrypt_with_aad(&enc.data, &aad) else {
+                continue;
+            };
+            if replay_guard.check_and_record(enc.timestamp, nonce).is_err() {
+                continue;
+            }
+            if !state.ws.check_and_record_message_nonce(node_id, &nonce).await {
+                continue;
+            }
+            let Ok(resp) = serde_json::from_slice::<CommandResponse>(&plain) else {
+                continue;
+            };
+            if resp.request_id.as_deref() != Some(req_id.as_str()) {
+                continue;
+            }
+            if resp.success {
+                if cmd_type == "KernelControl"
+                    && resp
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.get("running"))
+                        .and_then(|v| v.as_bool())
+                        == Some(true)
+                {
+                    errors.push(format!("{cmd_type}: agent 回报内核仍在运行"));
+                }
+            } else if cmd_type == "KernelControl" && resp.message.contains("尚未配置") {
+                // Kernel already absent on the agent: nothing to stop.
+            } else {
+                errors.push(format!("{cmd_type}: {}", resp.message));
+            }
+            break;
+        }
+    }
+
+    if errors.is_empty() {
+        if let Ok(conn) = state.db.get() {
+            crate::pending_teardown::clear(&conn, node_id);
+            record_audit(
+                &conn,
+                0,
+                "system",
+                "node.pending_teardown_done",
+                "",
+                &format!("node_id={node_id}"),
+            );
+        }
+        info!(node_id, "pending agent teardown completed");
+    } else {
+        let joined = errors.join("；");
+        warn!(
+            node_id,
+            error = %joined,
+            "pending agent teardown incomplete; will retry on next reconnect"
+        );
+        if let Ok(conn) = state.db.get() {
+            crate::pending_teardown::note_failure(&conn, node_id, &joined);
+        }
     }
     let _ = sender.send(Message::Close(None)).await;
 }

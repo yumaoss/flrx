@@ -75,7 +75,7 @@ pub fn parse_kernel_version(raw: &str) -> Option<KernelVersion> {
             if id.is_empty()
                 || !id
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
             {
                 return None;
             }

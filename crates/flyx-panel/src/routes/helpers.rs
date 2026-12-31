@@ -526,7 +526,34 @@ pub async fn fetch_http_bytes(
 ) -> Result<(Vec<u8>, reqwest::header::HeaderMap), String> {
     tokio::time::timeout(
         std::time::Duration::from_secs(FETCH_OVERALL_TIMEOUT_SECS),
-        fetch_http_bytes_inner(raw_url, user_agent, max_bytes, allow_local),
+        fetch_http_bytes_inner(raw_url, user_agent, max_bytes, allow_local, false),
+    )
+    .await
+    .map_err(|_| {
+        format!("拉取超时（超过 {FETCH_OVERALL_TIMEOUT_SECS} 秒，含重定向与 DNS），已放弃")
+    })?
+}
+
+/// HTTPS-only variant (every redirect hop must stay https unless
+/// `allow_local_http` is set and the admin opted into local fetches).
+/// Used by template and icon-library downloaders whose inputs were
+/// validated as https URLs; a 302 to plain http must not downgrade.
+pub async fn fetch_https_bytes(
+    raw_url: &str,
+    user_agent: Option<&str>,
+    max_bytes: usize,
+    allow_local: bool,
+    allow_local_http: bool,
+) -> Result<(Vec<u8>, reqwest::header::HeaderMap), String> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(FETCH_OVERALL_TIMEOUT_SECS),
+        fetch_http_bytes_inner(
+            raw_url,
+            user_agent,
+            max_bytes,
+            allow_local,
+            !(allow_local && allow_local_http),
+        ),
     )
     .await
     .map_err(|_| {
@@ -539,10 +566,14 @@ async fn fetch_http_bytes_inner(
     user_agent: Option<&str>,
     max_bytes: usize,
     allow_local: bool,
+    require_https: bool,
 ) -> Result<(Vec<u8>, reqwest::header::HeaderMap), String> {
     let mut current_url = raw_url.trim().to_string();
     for _hop in 0..=5 {
         let (url, host, addr) = validate_fetch_http_target(&current_url, allow_local).await?;
+        if require_https && url.scheme() != "https" {
+            return Err("下载地址（含重定向）必须使用 https".to_string());
+        }
         let client = build_pinned_public_client(&host, addr, user_agent)?;
         let mut resp = client
             .get(url.clone())

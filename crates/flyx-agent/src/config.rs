@@ -74,6 +74,16 @@ pub struct Cli {
 static ALLOW_PRIVATE_TARGETS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Serializes tests that flip the process-global private-target policy
+/// with probe tests asserting the default-off behavior.
+#[cfg(test)]
+pub(crate) static POLICY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn reset_allow_private_targets_for_test() {
+    ALLOW_PRIVATE_TARGETS.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Agent-local proxy-kernel private egress policy, set once from config
 /// at startup. Kept separate from `ALLOW_PRIVATE_TARGETS` so enabling
 /// agent forwarding/probing over a private IX/VPC interconnect does not
@@ -660,6 +670,9 @@ mod tests {
 
     #[test]
     fn cli_security_flags_are_not_persisted() {
+        let _policy_guard = super::POLICY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("flyx-agent-flag-persist-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -700,6 +713,7 @@ mod tests {
                 && !saved.allow_kernel_private_egress
         );
         let _ = std::fs::remove_dir_all(&dir);
+        super::reset_allow_private_targets_for_test();
     }
 
     #[test]

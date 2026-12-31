@@ -7623,6 +7623,15 @@ fn parse_import_text_inner(raw: &str) -> (Vec<ShareNode>, Vec<String>) {
         return (Vec::new(), Vec::new());
     }
     let mut warnings: Vec<String> = Vec::new();
+    const MAX_IMPORT_LINES: usize = 20_000;
+    const MAX_IMPORT_ITEMS: usize = 20_000;
+    const MAX_RAW_WARNINGS: usize = 4_000;
+    fn cap_warnings(warnings: &mut Vec<String>) {
+        if warnings.len() > MAX_RAW_WARNINGS {
+            warnings.truncate(MAX_RAW_WARNINGS);
+            warnings.push("import warnings truncated (limit reached)".to_string());
+        }
+    }
 
     // 1. Try sing-box JSON (outbounds + WireGuard endpoints)
     if trimmed.starts_with('{') {
@@ -7641,7 +7650,13 @@ fn parse_import_text_inner(raw: &str) -> (Vec<ShareNode>, Vec<String>) {
                     })
                     .collect();
                 let mut nodes: Vec<ShareNode> = Vec::new();
-                for o in outbounds {
+                for (idx, o) in outbounds.iter().enumerate() {
+                    if idx >= MAX_IMPORT_ITEMS {
+                        warnings.push(format!(
+                            "import truncated: sing-box outbounds over the {MAX_IMPORT_ITEMS} cap skipped"
+                        ));
+                        break;
+                    }
                     let ty = value_str(o, &["type"]).unwrap_or("");
                     if matches!(
                         ty,
@@ -7657,8 +7672,15 @@ fn parse_import_text_inner(raw: &str) -> (Vec<ShareNode>, Vec<String>) {
                             warning_token(ty)
                         )),
                     }
+                    cap_warnings(&mut warnings);
                 }
-                for e in endpoints.unwrap_or(&empty) {
+                for (idx, e) in endpoints.unwrap_or(&empty).iter().enumerate() {
+                    if idx >= MAX_IMPORT_ITEMS {
+                        warnings.push(format!(
+                            "import truncated: sing-box endpoints over the {MAX_IMPORT_ITEMS} cap skipped"
+                        ));
+                        break;
+                    }
                     let ty = value_str(e, &["type"]).unwrap_or("");
                     let before = warnings.len();
                     let parsed = parse_singbox_endpoint_report(e, &mut warnings);
@@ -7677,6 +7699,7 @@ fn parse_import_text_inner(raw: &str) -> (Vec<ShareNode>, Vec<String>) {
                         ));
                     }
                     nodes.extend(parsed);
+                    cap_warnings(&mut warnings);
                 }
                 return (nodes, warnings);
             }
@@ -7688,7 +7711,13 @@ fn parse_import_text_inner(raw: &str) -> (Vec<ShareNode>, Vec<String>) {
         if let Ok(yaml) = serde_yaml::from_str::<Value>(trimmed) {
             if let Some(proxies) = yaml.get("proxies").and_then(|v| v.as_array()) {
                 let mut nodes = Vec::new();
-                for p in proxies {
+                for (idx, p) in proxies.iter().enumerate() {
+                    if idx >= MAX_IMPORT_ITEMS {
+                        warnings.push(format!(
+                            "import truncated: clash proxies over the {MAX_IMPORT_ITEMS} cap skipped"
+                        ));
+                        break;
+                    }
                     match parse_clash_proxy_report(p, &mut warnings) {
                         Some(node) => nodes.push(node),
                         None => warnings.push(format!(
@@ -7697,6 +7726,7 @@ fn parse_import_text_inner(raw: &str) -> (Vec<ShareNode>, Vec<String>) {
                             warning_token(value_str(p, &["type"]).unwrap_or("?"))
                         )),
                     }
+                    cap_warnings(&mut warnings);
                 }
                 return (nodes, warnings);
             }
@@ -7729,9 +7759,14 @@ fn parse_import_text_inner(raw: &str) -> (Vec<ShareNode>, Vec<String>) {
     let mut lines: Vec<String> = Vec::new();
     let mut section = String::new();
     let mut seen_section = false;
+    let mut skipped_lines = 0usize;
     for raw_line in decoded.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        if lines.len() >= MAX_IMPORT_LINES {
+            skipped_lines += 1;
             continue;
         }
         if line.starts_with('[') && line.contains(']') {
@@ -7757,6 +7792,11 @@ fn parse_import_text_inner(raw: &str) -> (Vec<ShareNode>, Vec<String>) {
         }
         lines.push(line.to_string());
     }
+    if skipped_lines > 0 {
+        warnings.push(format!(
+            "import truncated: {skipped_lines} lines over the {MAX_IMPORT_LINES} cap skipped"
+        ));
+    }
 
     let mut nodes = Vec::new();
     for line in &lines {
@@ -7778,6 +7818,7 @@ fn parse_import_text_inner(raw: &str) -> (Vec<ShareNode>, Vec<String>) {
         } else {
             warnings.push("line skipped (unrecognized)".to_string());
         }
+        cap_warnings(&mut warnings);
     }
     (nodes, warnings)
 }
@@ -8193,8 +8234,12 @@ fn parse_share_link_report(
     link: &str,
     warnings: &mut Vec<String>,
 ) -> Option<ShareNode> {
-    let vmess_rest = if link.len() >= 8 && link[..8].eq_ignore_ascii_case("vmess://") {
-        Some(&link[8..])
+    let vmess_rest = if link
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"vmess://"))
+    {
+        link.get(8..)
     } else {
         None
     };

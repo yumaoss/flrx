@@ -800,6 +800,37 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
                 if crate::pending_uninstall::clear_by_key_id_in_tx(&tx, &old_key_id).is_err() {
                     return err_code(-2, "切换外部入口失败：清除待卸载记录失败，未更新");
                 }
+                // The old agent will no longer authenticate as the
+                // node; record a teardown tombstone so an offline or
+                // failed synchronous cleanup is retried the moment it
+                // reconnects with the old secret.
+                let mut ktypes: Vec<String> = tx
+                    .prepare("SELECT kernel_type FROM node_kernel WHERE node_id = ?1 ORDER BY id ASC")
+                    .ok()
+                    .and_then(|mut stmt| {
+                        stmt.query_map(params![id], |r| r.get::<_, String>(0))
+                            .ok()
+                            .map(|it| it.flatten().collect())
+                    })
+                    .unwrap_or_default();
+                ktypes.retain(|k| !k.trim().is_empty());
+                ktypes.dedup();
+                match crate::pending_teardown::prepare(
+                    &state.master_key,
+                    id,
+                    &old_secret,
+                    &ktypes,
+                    "切换为外部入口，旧 agent 待清理",
+                ) {
+                    Ok(td) => {
+                        if let Err(e) = crate::pending_teardown::record_in_tx(&tx, id, &td) {
+                            return err_code(-2, format!("切换外部入口失败：记录旧 agent 清理任务失败: {e}"));
+                        }
+                    }
+                    Err(e) => {
+                        return err_code(-2, format!("切换外部入口失败：无法安排旧 agent 清理: {e}"));
+                    }
+                }
             }
         }
 
@@ -814,7 +845,25 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
         )
     };
 
+    let mut teardown_warnings: Vec<String> = Vec::new();
     if switched_to_external {
+        // The old agent is being detached; clear its forward table,
+        // host firewall, SNI mux and kernel processes before the
+        // session is evicted (after eviction the old secret can
+        // never authenticate again to receive cleanup commands).
+        let kernel_types = node_kernel_types(&state, id);
+        let was_online = state.ws.is_node_online(id).await;
+        let teardown_errors = teardown_agent_runtime(&state, id, &kernel_types, true).await;
+        if was_online && teardown_errors.is_empty() {
+            if let Ok(conn) = state.db.get() {
+                crate::pending_teardown::clear(&conn, id);
+            }
+        } else if !teardown_errors.is_empty() {
+            teardown_warnings.push(format!(
+                "已切换为外部入口，旧 agent 运行时清理未完全成功（旧 agent 上可能残留转发/防火墙/内核/mux 规则，旧 agent 重连时会自动重试清理）: {}",
+                teardown_errors.join("；")
+            ));
+        }
         state.ws.evict_node(id).await;
         // The agent identity ended with the switch: drop the
         // retained nft state (sync failure / build warnings /
@@ -851,7 +900,14 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
     }
     crate::routes::firewall::spawn_sync_firewalls_referencing_node(state.clone(), id);
     state.invalidate_public_status_cache().await;
-    ok_empty()
+    if teardown_warnings.is_empty() {
+        ok_empty()
+    } else {
+        ok_with_node_warning(
+            json!({ "teardownWarnings": teardown_warnings }),
+            Some(teardown_warnings.join("；")),
+        )
+    }
 }
 
 pub async fn node_billing(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
@@ -914,6 +970,141 @@ fn uninstall_tune_partial_warning(data: Option<&Value>, message: &str) -> Option
     Some(warning.chars().take(512).collect())
 }
 
+/// Kernel types currently recorded for a node (used to stop their
+/// processes on teardown even after the node row is gone).
+fn node_kernel_types(state: &AppState, node_id: i64) -> Vec<String> {
+    let Ok(conn) = state.db.get() else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = conn
+        .prepare("SELECT kernel_type FROM node_kernel WHERE node_id = ?1 ORDER BY id ASC")
+        .ok()
+        .and_then(|mut stmt| {
+            stmt.query_map(params![node_id], |r| r.get::<_, String>(0))
+                .ok()
+                .map(|it| it.flatten().collect())
+        })
+        .unwrap_or_default();
+    out.retain(|k| !k.trim().is_empty());
+    out.dedup();
+    out
+}
+
+/// Push teardown commands to an agent that is being detached from
+/// the panel (delete without uninstall, switch to external, secret
+/// rotation). The existing WS session is still usable even after
+/// the DB row changes; call this before `evict_node`. Returns
+/// human-readable errors for anything that could not be verified,
+/// so callers surface a warning instead of claiming a clean
+/// teardown. `include_forward` is false when the caller already ran
+/// `clear_node_nftables` (which sends NftForwardClear and bills the
+/// counter tail).
+async fn teardown_agent_runtime(
+    state: &AppState,
+    node_id: i64,
+    kernel_types: &[String],
+    include_forward: bool,
+) -> Vec<String> {
+    let mut errors: Vec<String> = Vec::new();
+    if !state.ws.is_node_online(node_id).await {
+        errors.push("agent 离线，未下发清理命令".to_string());
+        return errors;
+    }
+    if include_forward {
+        match state
+            .ws
+            .send_command(node_id, "NftForwardClear", json!({}), Duration::from_secs(15))
+            .await
+        {
+            Ok(r) if r.success => {}
+            Ok(r) => errors.push(format!("清理转发 nft 失败: {}", r.message)),
+            Err(e) => errors.push(format!("清理转发 nft 失败: {e}")),
+        }
+    }
+    match state
+        .ws
+        .send_command(node_id, "FirewallClear", json!({}), Duration::from_secs(15))
+        .await
+    {
+        Ok(r) if r.success => {}
+        Ok(r) => errors.push(format!("清理宿主防火墙失败: {}", r.message)),
+        Err(e) => errors.push(format!("清理宿主防火墙失败: {e}")),
+    }
+    // Stop the SNI mux listener/nft rules and drop its persisted
+    // config so the detached agent cannot resurrect it on restart.
+    let mux_off = json!({
+        "enabled": false,
+        "listen": "",
+        "port": 0,
+        "routes": [],
+        "fallbackTarget": "",
+        "fallbackProxy": false,
+        "hash": ""
+    });
+    match state
+        .ws
+        .send_command(node_id, "KernelMuxApply", mux_off, Duration::from_secs(15))
+        .await
+    {
+        Ok(r) if r.success => {
+            if r.data
+                .as_ref()
+                .and_then(|d| d.get("running"))
+                .and_then(|v| v.as_bool())
+                == Some(true)
+            {
+                errors.push("停止 SNI mux 失败: agent 回报仍在运行".to_string());
+            }
+        }
+        Ok(r) => errors.push(format!("停止 SNI mux 失败: {}", r.message)),
+        Err(e) => errors.push(format!("停止 SNI mux 失败: {e}")),
+    }
+    for ktype in kernel_types {
+        match state
+            .ws
+            .send_command(
+                node_id,
+                "KernelControl",
+                json!({ "type": ktype, "action": "stop" }),
+                Duration::from_secs(20),
+            )
+            .await
+        {
+            Ok(r) if r.success => {
+                if r.data
+                    .as_ref()
+                    .and_then(|d| d.get("running"))
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+                {
+                    errors.push(format!("停止内核 {ktype} 失败: agent 回报仍在运行"));
+                }
+            }
+            Ok(r) => errors.push(format!("停止内核 {ktype} 失败: {}", r.message)),
+            Err(e) => errors.push(format!("停止内核 {ktype} 失败: {e}")),
+        }
+    }
+    errors
+}
+
+fn ok_with_node_warning(data: Value, warning: Option<String>) -> ApiResult {
+    match warning {
+        None => ok(data),
+        Some(w) => Json(flyx_common::api::ApiResponse {
+            code: 0,
+            msg: w.clone(),
+            ts: Utc::now().timestamp_millis(),
+            data: Some({
+                let mut data = data;
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert("warning".into(), json!(w));
+                }
+                data
+            }),
+        }),
+    }
+}
+
 /// `(is_external, secret)` for a node about to be deleted, or
 /// `None` when the row does not exist. The secret is needed to
 /// record a pending-uninstall tombstone (see
@@ -938,6 +1129,7 @@ pub async fn node_delete(State(state): State<AppState>, Json(req): Json<Value>) 
     }
     let info = node_delete_info(&state, id);
     let is_external = info.as_ref().map(|(ext, _)| *ext).unwrap_or(false);
+    let kernel_types = node_kernel_types(&state, id);
     let uninstall = !is_external && bool_field(&req, &["uninstall"], false);
     if info.is_none() && !uninstall {
         // No row to delete: reporting success here used to clear
@@ -953,6 +1145,7 @@ pub async fn node_delete(State(state): State<AppState>, Json(req): Json<Value>) 
     let mut pending_reason: Option<String> = None;
     let mut nft_clear_error: Option<String> = None;
     let mut tune_partial = false;
+    let mut teardown_incomplete = false;
     let mut warnings: Vec<String> = Vec::new();
     if uninstall && state.ws.is_node_online(id).await {
         match state
@@ -1001,6 +1194,30 @@ pub async fn node_delete(State(state): State<AppState>, Json(req): Json<Value>) 
             ));
             nft_clear_error = Some(e.to_string());
         }
+        // clear_node_nftables only clears the forward table; also
+        // clear the host firewall, stop the SNI mux and stop every
+        // kernel process (withdrawing their nft guards) before the
+        // agent is forgotten and can no longer reconnect.
+        let teardown_errors = teardown_agent_runtime(&state, id, &kernel_types, false).await;
+        if !teardown_errors.is_empty() {
+            teardown_incomplete = true;
+            let msg = format!(
+                "清理节点防火墙/内核/mux 运行时失败，旧 agent 上可能仍有残留规则或进程：{}",
+                teardown_errors.join("；")
+            );
+            tracing::warn!(node_id = id, "{}", msg);
+            warnings.push(msg);
+            if nft_clear_error.is_none() {
+                nft_clear_error = Some(teardown_errors.join("；"));
+            }
+        }
+    } else if !is_external && info.is_some() {
+        teardown_incomplete = true;
+        let msg = "节点离线，未下发清理命令；旧 agent 上可能仍保留转发、防火墙、内核或 SNI mux 规则与进程".to_string();
+        warnings.push(msg.clone());
+        if nft_clear_error.is_none() {
+            nft_clear_error = Some(msg);
+        }
     }
 
     // A pending uninstall is only promised when its tombstone is
@@ -1034,6 +1251,38 @@ pub async fn node_delete(State(state): State<AppState>, Json(req): Json<Value>) 
         None => None,
     };
 
+    // If the old agent could not be cleaned synchronously, record a
+    // teardown tombstone in the delete transaction: when it connects
+    // again with the old secret it is authenticated only long enough
+    // to clear forwarding/firewall/mux/kernel state.
+    let pending_teardown = if teardown_incomplete && !uninstall && !is_external {
+        let prepared = info
+            .as_ref()
+            .ok_or_else(|| "服务器不存在".to_string())
+            .and_then(|(_, secret)| {
+                crate::pending_teardown::prepare(
+                    &state.master_key,
+                    id,
+                    secret,
+                    &kernel_types,
+                    "删除节点时旧 agent 运行时清理未完成",
+                )
+            });
+        match prepared {
+            Ok(td) => Some(td),
+            Err(e) => {
+                return err_code(
+                    -2,
+                    format!(
+                        "旧 agent 运行时清理未完成且无法安排下次连接时清理（{e}），已保留服务器记录；请重试或先恢复节点在线后删除"
+                    ),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
     let clear_key_id = if tombstone.is_none() {
         info.as_ref()
             .map(|(_, secret)| flyx_common::crypto::ws_auth_key_id(secret))
@@ -1044,7 +1293,13 @@ pub async fn node_delete(State(state): State<AppState>, Json(req): Json<Value>) 
         let Ok(mut conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
-        match delete_node_rows(&mut conn, id, tombstone.as_ref(), clear_key_id.as_deref()) {
+        match delete_node_rows(
+            &mut conn,
+            id,
+            tombstone.as_ref(),
+            pending_teardown.as_ref(),
+            clear_key_id.as_deref(),
+        ) {
             Ok(sibs) => sibs,
             Err(e) => return err_code(-2, format!("删除服务器数据失败: {e}")),
         }
@@ -1088,6 +1343,8 @@ pub async fn node_batch_delete(State(state): State<AppState>, Json(req): Json<Va
 
     for id in ids {
         let info = node_delete_info(&state, id);
+        let kernel_types = node_kernel_types(&state, id);
+        let mut need_pending_teardown = false;
         if info.is_none() && !uninstall {
             // Same rule as single delete: a missing row is a
             // failure, and its pending-uninstall tombstone (if
@@ -1138,14 +1395,28 @@ pub async fn node_batch_delete(State(state): State<AppState>, Json(req): Json<Va
         } else if uninstall_this {
             pending_reason = Some("服务器离线".to_string());
         } else if state.ws.is_node_online(id).await {
+            let mut node_clear_errors: Vec<String> = Vec::new();
             if let Err(e) = clear_node_nftables(&state, id).await {
                 tracing::warn!(node_id = id, %e, "clear node nftables on batch delete failed");
+                node_clear_errors.push(format!("清理转发 nft 失败: {e}"));
+            }
+            node_clear_errors
+                .extend(teardown_agent_runtime(&state, id, &kernel_types, false).await);
+            if !node_clear_errors.is_empty() {
+                need_pending_teardown = true;
+                let joined = node_clear_errors.join("；");
                 clear_failed += 1;
-                clear_errors.push(format!("节点 {id}: {e}"));
+                clear_errors.push(format!("节点 {id}: {joined}"));
                 warnings.push(format!(
-                    "节点 {id}: 清理 nft 规则失败，agent 上可能残留转发/防火墙/内核规则：{e}"
+                    "节点 {id}: 清理运行时规则未完全成功，agent 上可能残留转发/防火墙/内核/mux 规则：{joined}"
                 ));
             }
+        } else if info.is_some() && !info.as_ref().map(|(ext, _)| *ext).unwrap_or(false) {
+            need_pending_teardown = true;
+            let msg = "节点离线，未下发清理命令；旧 agent 上可能仍保留转发、防火墙、内核或 SNI mux 规则与进程".to_string();
+            clear_failed += 1;
+            clear_errors.push(format!("节点 {id}: {msg}"));
+            warnings.push(format!("节点 {id}: {msg}"));
         }
         // Same rule as single delete: "pending" is only counted
         // when the tombstone commits with the row deletion. If it
@@ -1174,6 +1445,34 @@ pub async fn node_batch_delete(State(state): State<AppState>, Json(req): Json<Va
             }
             None => None,
         };
+        let pending_teardown = if need_pending_teardown && tombstone.is_none() {
+            let prepared = info
+                .as_ref()
+                .ok_or_else(|| "服务器不存在".to_string())
+                .and_then(|(_, secret)| {
+                    crate::pending_teardown::prepare(
+                        &state.master_key,
+                        id,
+                        secret,
+                        &kernel_types,
+                        "批量删除节点时旧 agent 运行时清理未完成",
+                    )
+                });
+            match prepared {
+                Ok(td) => Some(td),
+                Err(e) => {
+                    failed += 1;
+                    clear_failed += 1;
+                    clear_errors.push(format!("节点 {id}: {e}"));
+                    warnings.push(format!(
+                        "节点 {id}: 旧 agent 清理未完成且无法安排下次连接时清理（{e}），已保留服务器记录"
+                    ));
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         let clear_key_id = if tombstone.is_none() {
             info.as_ref()
                 .map(|(_, secret)| flyx_common::crypto::ws_auth_key_id(secret))
@@ -1183,7 +1482,13 @@ pub async fn node_batch_delete(State(state): State<AppState>, Json(req): Json<Va
         let mut was_deleted = false;
         let sibling_nodes = {
             if let Ok(mut conn) = state.db.get() {
-                match delete_node_rows(&mut conn, id, tombstone.as_ref(), clear_key_id.as_deref()) {
+                match delete_node_rows(
+                    &mut conn,
+                    id,
+                    tombstone.as_ref(),
+                    pending_teardown.as_ref(),
+                    clear_key_id.as_deref(),
+                ) {
                     Ok(sibs) => {
                         deleted += 1;
                         was_deleted = true;
@@ -1236,6 +1541,7 @@ fn delete_node_rows(
     conn: &mut rusqlite::Connection,
     node_id: i64,
     tombstone: Option<&crate::pending_uninstall::PreparedTombstone>,
+    teardown: Option<&crate::pending_teardown::PreparedTeardown>,
     clear_key_id: Option<&str>,
 ) -> rusqlite::Result<Vec<i64>> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1246,6 +1552,20 @@ fn delete_node_rows(
     match tombstone {
         Some(t) => crate::pending_uninstall::record_in_tx(&tx, node_id, t)?,
         None => crate::pending_uninstall::clear_in_tx(&tx, node_id, clear_key_id)?,
+    }
+    // Same atomic promise for old-agent teardown (delete without
+    // uninstall when the agent could not be cleaned synchronously).
+    let teardown_clear_key = tombstone
+        .map(|t| t.key_id.as_str())
+        .or(clear_key_id);
+    match teardown {
+        Some(td) => crate::pending_teardown::record_in_tx(&tx, node_id, td)?,
+        None => {
+            crate::pending_teardown::clear_by_node_in_tx(&tx, node_id)?;
+            if let Some(k) = teardown_clear_key {
+                crate::pending_teardown::clear_by_key_in_tx(&tx, k)?;
+            }
+        }
     }
     let orphan_fids: Vec<i64> = tx
         .prepare("SELECT DISTINCT forward_id FROM forward_port WHERE node_id = ?1")?
@@ -1449,11 +1769,23 @@ pub async fn node_rotate_secret(
             {
                 return err_code(-2, format!("轮换节点 secret 失败，未轮换: {e}"));
             }
+            // Rotation's contract is that the old secret stops
+            // authenticating immediately, so no teardown tombstone
+            // may keep accepting it; drop any older teardown record
+            // bound to the old key instead.
+            if let Err(e) = crate::pending_teardown::clear_by_key_in_tx(&tx, &old_key_id) {
+                return err_code(-2, format!("轮换节点 secret 失败：清除旧清理记录失败: {e}"));
+            }
         }
         if let Err(e) = tx.commit() {
             return err_code(-2, format!("轮换节点 secret 失败，未轮换: {e}"));
         }
     }
+    // Clear the old agent's forward/host-firewall/mux/kernel state
+    // while its existing session is still live; after eviction the
+    // old secret can never authenticate again to receive cleanup.
+    let kernel_types = node_kernel_types(&state, id);
+    let teardown_errors = teardown_agent_runtime(&state, id, &kernel_types, true).await;
     state.ws.evict_node(id).await;
     // Rotation ends the old agent's nft identity like an
     // external switch or import overwrite: drop the retained
@@ -1484,7 +1816,17 @@ pub async fn node_rotate_secret(
             data: serde_json::json!(0),
         })
         .await;
-    ok(json!({ "id": id, "secret": secret }))
+    if teardown_errors.is_empty() {
+        ok(json!({ "id": id, "secret": secret }))
+    } else {
+        ok_with_node_warning(
+            json!({ "id": id, "secret": secret, "teardownErrors": teardown_errors }),
+            Some(format!(
+                "节点密钥已轮换，但旧 agent 运行时清理未完全成功（旧 agent 已无法连接面板，可能残留转发/防火墙/内核/mux 规则；请在该机手动清理或重新安装 agent）: {}",
+                teardown_errors.join("；")
+            )),
+        )
+    }
 }
 
 #[derive(Deserialize)]

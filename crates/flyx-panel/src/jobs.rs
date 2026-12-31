@@ -522,14 +522,26 @@ fn ingest_kernel_status_tx(
                 )
                 .optional()?;
             if let Some((max_ips, action, suspend_min)) = sub_policy {
-                if max_ips > 0 && ips.len() > max_ips as usize && action == "suspend" {
-                    let until = now
-                        .saturating_add((suspend_min.max(1) as i64).saturating_mul(60_000));
-                    tx.execute(
-                        "UPDATE subscription SET ip_suspended_until = MAX(ip_suspended_until, ?1), updated_time = ?2 WHERE id = ?3",
-                        params![until, now, sub_id],
-                    )?;
-                    access_may_change = true;
+                if max_ips > 0 && ips.len() > max_ips as usize {
+                    match action.as_str() {
+                        "suspend" => {
+                            let until = now
+                                .saturating_add((suspend_min.max(1) as i64).saturating_mul(60_000));
+                            tx.execute(
+                                "UPDATE subscription SET ip_suspended_until = MAX(ip_suspended_until, ?1), updated_time = ?2 WHERE id = ?3",
+                                params![until, now, sub_id],
+                            )?;
+                            access_may_change = true;
+                        }
+                        "disable" => {
+                            tx.execute(
+                                "UPDATE subscription SET enabled = 0, updated_time = ?1 WHERE id = ?2",
+                                params![now, sub_id],
+                            )?;
+                            access_may_change = true;
+                        }
+                        _ => {}
+                    }
                 }
             }
         }

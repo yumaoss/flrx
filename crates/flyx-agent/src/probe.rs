@@ -565,6 +565,10 @@ mod tests {
     async fn panel_intent_alone_cannot_authorize_private_or_metadata() {
         // allowPrivate=true from the panel, but the agent-local policy is
         // off by default: private and metadata targets stay blocked (M5).
+        let _policy_guard = crate::config::POLICY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::config::reset_allow_private_targets_for_test();
         let req: PingRequest = serde_json::from_value(json!({
             "ip": "192.168.1.1", "port": 80, "allowPrivate": true
         }))

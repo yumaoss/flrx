@@ -573,7 +573,12 @@ impl NftForwardManager {
         if port == 0 {
             bail!("invalid port");
         }
+        let _quota_guard = self.quota_mu.lock().await;
         if blocked {
+            // Check membership AFTER taking quota_mu: apply_resolved
+            // holds apply -> quota and replaces desired_plan while
+            // holding it, so a concurrent plan apply can no longer
+            // remove the port between this check and the quota write.
             // The quota table drops by port number alone (tcp+udp,
             // any local destination), so blocking a port that is not
             // a forward in_port would also kill whatever else listens
@@ -592,7 +597,6 @@ impl NftForwardManager {
                 );
             }
         }
-        let _quota_guard = self.quota_mu.lock().await;
         if blocked {
             self.ensure_quota_table_locked().await?;
             self.set_blocked_locked(port, true).await?;

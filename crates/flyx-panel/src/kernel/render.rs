@@ -630,16 +630,18 @@ fn vless_encryption_strings(
         match settings.get(key) {
             None | Some(Value::Null) => {}
             Some(Value::String(raw)) => {
-                let val = raw.trim();
-                if val.is_empty() || val.eq_ignore_ascii_case("none") {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
                     continue;
                 }
-                if !valid_mlkem_string(val) {
+                // Validate the raw value (valid_mlkem_string rejects
+                // surrounding whitespace so render/share agree).
+                if !valid_mlkem_string(raw) {
                     return Err(format!(
                         "VLESS Encryption 的 {key} 无效：请清空该字段，或填入 xray vlessenc 生成的 mlkem768x25519plus 密钥串"
                     ));
                 }
-                *slot = Some(val.to_string());
+                *slot = Some(raw.to_string());
             }
             Some(other) => {
                 return Err(format!("settings.{key} 必须是字符串"));
@@ -3538,6 +3540,33 @@ fn wg_b64_32_bytes(raw: &str) -> Option<Vec<u8>> {
         })
 }
 
+/// Resolve the WireGuard pre-shared key across every alias by
+/// decoded bytes (validation compares bytes, so alternative base64
+/// spellings of the same key must not be rejected as a conflict
+/// here). Returns the canonical standard base64 spelling.
+fn wg_shared_key(settings: &Value) -> Result<Option<String>, String> {
+    let mut seen: Option<Vec<u8>> = None;
+    for key in WG_PSK_KEYS {
+        let Some(raw) = setting_string(settings, &[key])? else {
+            continue;
+        };
+        let Some(bytes) = wg_b64_32_bytes(&raw) else {
+            return Err("WireGuard preSharedKey 无效（须为 base64 编码的 32 字节密钥）".into());
+        };
+        match &seen {
+            None => seen = Some(bytes),
+            Some(prev) if *prev != bytes => {
+                return Err(format!(
+                    "WireGuard preSharedKey 的别名字段取值冲突（{}），请只保留一处",
+                    WG_PSK_KEYS.join("/")
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(seen.map(|bytes| B64_STANDARD.encode(bytes)))
+}
+
 /// One WireGuard list field read through *every* alias: each
 /// present alias must parse (a garbage `localAddress` hiding
 /// behind a valid `address` used to pass validation and then
@@ -3904,7 +3933,7 @@ pub(crate) fn wg_fields(settings: &Value) -> Result<WgFields, String> {
     Ok(WgFields {
         address,
         mtu: setting_i64(settings, &["mtu"])?.filter(|v| *v > 0),
-        pre_shared_key: setting_string(settings, WG_PSK_KEYS)?,
+        pre_shared_key: wg_shared_key(settings)?,
         reserved: wg_reserved(settings)?,
         keepalive: setting_i64(settings, WG_KEEPALIVE_KEYS)?.filter(|v| *v > 0),
         peer_allowed_ips,
@@ -5832,6 +5861,22 @@ fn validate_chain_target<'a>(
             "入站 {src_id} 链式代理目标入站 {target_id} 为 ShadowTLS，仅 sing-box 源内核可链式连接"
         ));
     }
+    {
+        let target_ctx = format!(
+            "入站 {src_id} 链式代理目标入站 {target_id}（{}）",
+            t.name
+        );
+        validate_sni_fields(&t.security, &target_ctx).map_err(|e| anyhow!(e))?;
+        validate_alpn_fields(&t.security, &proto, &target_ctx).map_err(|e| anyhow!(e))?;
+        validate_tls_object_fields(&t.security, &target_ctx).map_err(|e| anyhow!(e))?;
+        if sec == "reality" {
+            validate_reality_fields(&t.security, &target_ctx).map_err(|e| anyhow!(e))?;
+        }
+        if sec == "shadowtls" {
+            validate_shadowtls_fields(&t.security, &sec, &target_ctx)
+                .map_err(|e| anyhow!(e))?;
+        }
+    }
     // sing-box shadowsocks/socks outbounds have no `tls` field:
     // a TLS/Reality-wrapped SS/socks target (imported shape)
     // cannot be expressed from a sing-box source. Writing the
@@ -5944,13 +5989,12 @@ fn validate_chain_target<'a>(
         proto.as_str(),
         "vless" | "vmess" | "trojan" | "shadowsocks" | "socks" | "http"
     ) {
-        let net = t
-            .transport
-            .get("type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("tcp")
-            .trim()
-            .to_ascii_lowercase();
+        let net = normalize_net(
+            t.transport
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tcp"),
+        );
         let ok = match net.as_str() {
             "tcp" | "ws" | "grpc" | "httpupgrade" | "" => true,
             "xhttp" => kernel_type == "xray",
@@ -6600,7 +6644,7 @@ fn xray_client_stream(src_id: i64, t: &ChainTarget, host: &str) -> Result<Value>
         .unwrap_or("tcp")
         .trim()
         .to_ascii_lowercase();
-    let net = if net.is_empty() { "tcp".to_string() } else { net };
+    let net = normalize_net(if net.is_empty() { "tcp" } else { net.as_str() });
     let sec = t
         .security
         .get("type")
@@ -6664,12 +6708,7 @@ fn xray_client_stream(src_id: i64, t: &ChainTarget, host: &str) -> Result<Value>
             stream["grpcSettings"] = grpc;
         }
         "xhttp" => {
-            let mode = t
-                .transport
-                .get("mode")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("auto");
+            let mode = tfields.mode.as_str();
             let mut xh = json!({ "path": path, "mode": mode });
             if !thost.is_empty() {
                 xh["host"] = json!(thost);
@@ -7886,6 +7925,20 @@ fn extra_path_protected(path: &str) -> bool {
     })
 }
 
+/// True when a protected path lives below `path`: replacing such a
+/// container with a scalar/null would wipe the managed subtree
+/// (e.g. `tls: null`, `streamSettings: null`, `sniffing: null`,
+/// `streamSettings.tlsSettings: null`) even though the leaf key
+/// itself is not listed as protected.
+fn extra_path_has_protected_descendant(path: &str) -> bool {
+    let path = go_json_fold(path);
+    let prefix = format!("{path}.");
+    EXTRA_PROTECTED_PATHS.iter().any(|p| {
+        let p = go_json_fold(p);
+        p.starts_with(&prefix)
+    })
+}
+
 /// Top-level advanced-extra keys allowed per kernel x protocol:
 /// the fields that protocol's rendered inbound object can
 /// actually carry (listen options shared by every sing-box
@@ -8432,6 +8485,12 @@ pub fn validate_advanced_extra_collect(extra: &Value) -> Vec<String> {
                     ));
                     continue;
                 }
+                if extra_path_has_protected_descendant(&child) && !v.is_object() {
+                    issues.push(format!(
+                        "高级配置 {child} 必须是 JSON 对象（不能清空或替换面板管理的关键子字段）"
+                    ));
+                    continue;
+                }
                 walk(v, &child, depth + 1, issues);
             }
         } else if let Value::Array(items) = value {
@@ -8610,6 +8669,11 @@ fn deep_merge_extra(
                     ))
                 }
             }
+        }
+        if extra_path_has_protected_descendant(&child) && !value.is_object() {
+            return Err(anyhow!(
+                "入站 {ib_id} 高级配置 {child} 必须是 JSON 对象（不能清空或替换面板管理的关键子字段）"
+            ));
         }
         match (target_obj.get_mut(key), value) {
             (Some(existing), Value::Object(_)) if existing.is_object() => {
@@ -9057,15 +9121,7 @@ pub fn validate_inbound_settings(
         if proto != "snell" {
             return Err("Snell 流量整形模式仅适用于 Snell 入站".into());
         }
-        let version = settings
-            .get("snellVersion")
-            .and_then(|v| {
-                v.as_i64().or_else(|| {
-                    v.as_str()
-                        .and_then(|t| t.trim().trim_start_matches('v').parse().ok())
-                })
-            })
-            .unwrap_or(5);
+        let version = snell_version_of(settings)?;
         if version != 6 {
             return Err("Snell 流量整形模式仅 v6 支持，请先把 Snell 版本改为 v6".into());
         }
@@ -10613,6 +10669,7 @@ fn validate_inbound_combo_parts(
             ));
         }
         validate_sni_fields(security, ctx)?;
+        validate_tls_object_fields(security, ctx)?;
         if matches!(
             proto.as_str(),
             "naive" | "hysteria2" | "tuic" | "anytls" | "trojan" | "vless" | "vmess"
@@ -15550,17 +15607,134 @@ fn validate_sni_fields(security: &Value, ctx: &str) -> Result<(), String> {
         }
     }
     for name in server_names_list(security).map_err(|e| format!("{ctx}{e}"))? {
-        let host = name.trim_end_matches('.');
+        let host = name.trim().trim_end_matches('.');
         if host.is_empty()
             || host.contains(|c: char| {
-                c.is_whitespace() || matches!(c, '/' | '@' | '#' | '?' | '_' | '*')
+                c.is_whitespace() || matches!(c, '/' | '@' | '#' | '?' | '_' | '*' | ':')
             })
             || host.starts_with('.')
             || host.contains("..")
         {
             return Err(format!(
-                "{ctx}security.serverNames 值无效（应为裸域名/IP 列表，不能含 scheme/路径/通配符）"
+                "{ctx}security.serverNames 值无效（应为裸域名/IP 列表，不能含 scheme/端口/路径/通配符）"
             ));
+        }
+        if host.parse::<std::net::IpAddr>().is_err() && !valid_host_shape(host) {
+            return Err(format!(
+                "{ctx}security.serverNames 值无效（应为裸域名/IP 列表）: {name}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate the nested `security.tls` object whose whitelisted keys
+/// are copied into the Xray TLS stream settings by render. Without
+/// this an arbitrary-shaped object (numeric alpn, non-string
+/// minVersion, TLS 1.0 floor) reaches the kernel config unchecked.
+fn validate_tls_object_fields(security: &Value, ctx: &str) -> Result<(), String> {
+    let Some(tls) = security.get("tls") else {
+        return Ok(());
+    };
+    if tls.is_null() {
+        return Ok(());
+    }
+    let Some(obj) = tls.as_object() else {
+        return Err(format!("{ctx}security.tls 必须是 JSON 对象"));
+    };
+    if let Some(v) = obj.get("serverName") {
+        if !v.is_string() && !v.is_null() {
+            return Err(format!("{ctx}security.tls.serverName 必须是字符串"));
+        }
+        if let Some(s) = v.as_str() {
+            let host = s.trim().trim_end_matches('.');
+            if !host.is_empty() && !valid_host_shape(host) {
+                return Err(format!(
+                    "{ctx}security.tls.serverName 无效（应为裸域名/IP）: {s}"
+                ));
+            }
+        }
+    }
+    if let Some(v) = obj.get("alpn") {
+        if !v.is_null() {
+            let items = parse_string_list(v, "security.tls.alpn")
+                .map_err(|e| format!("{ctx}{e}"))?;
+            for item in items {
+                let t = item.trim();
+                if t.is_empty()
+                    || !t.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'/')
+                    })
+                {
+                    return Err(format!("{ctx}security.tls.alpn 值无效"));
+                }
+            }
+        }
+    }
+    let version_rank = |v: &Value, label: &str| -> Result<Option<u8>, String> {
+        if v.is_null() {
+            return Ok(None);
+        }
+        let Some(s) = v.as_str() else {
+            return Err(format!("{ctx}security.tls.{label} 必须是字符串"));
+        };
+        match s.trim() {
+            "" => Ok(None),
+            "1.2" | "TLSv1.2" | "tls1.2" => Ok(Some(2)),
+            "1.3" | "TLSv1.3" | "tls1.3" => Ok(Some(3)),
+            "1.0" | "TLSv1.0" | "tls1.0" | "1.1" | "TLSv1.1" | "tls1.1" => {
+                Err(format!("{ctx}security.tls.{label} 不允许低于 TLS 1.2"))
+            }
+            other => Err(format!("{ctx}security.tls.{label} 无效: {other}")),
+        }
+    };
+    let min_rank = match obj.get("minVersion") {
+        Some(v) => version_rank(v, "minVersion")?,
+        None => None,
+    };
+    let max_rank = match obj.get("maxVersion") {
+        Some(v) => version_rank(v, "maxVersion")?,
+        None => None,
+    };
+    if let (Some(lo), Some(hi)) = (min_rank, max_rank) {
+        if lo > hi {
+            return Err(format!(
+                "{ctx}security.tls.minVersion 不能高于 maxVersion"
+            ));
+        }
+    }
+    if let Some(v) = obj.get("cipherSuites") {
+        if !v.is_null() {
+            let Some(arr) = v.as_array() else {
+                return Err(format!("{ctx}security.tls.cipherSuites 必须是字符串数组"));
+            };
+            if arr.len() > 64 {
+                return Err(format!("{ctx}security.tls.cipherSuites 条目过多"));
+            }
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return Err(format!("{ctx}security.tls.cipherSuites 必须是字符串数组"));
+                };
+                if s.is_empty()
+                    || s.len() > 128
+                    || !s
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                {
+                    return Err(format!("{ctx}security.tls.cipherSuites 含无效套件名"));
+                }
+            }
+        }
+    }
+    for key in [
+        "rejectUnknownSni",
+        "disableSystemRoot",
+        "enableSessionResumption",
+    ] {
+        if let Some(v) = obj.get(key) {
+            if !v.is_null() && !v.is_boolean() {
+                return Err(format!("{ctx}security.tls.{key} 必须是布尔值"));
+            }
         }
     }
     Ok(())
@@ -16042,17 +16216,17 @@ fn split_host_port(raw: &str, default_port: u16) -> (String, u16) {
     if let Some(rest) = t.strip_prefix('[') {
         if let Some((host, port_s)) = rest.split_once("]:") {
             let port = port_s.parse().unwrap_or(default_port);
-            return (host.to_string(), port);
+            return (host.trim().to_string(), port);
         }
     }
     if let Some((host, port_s)) = t.rsplit_once(':') {
         if !host.contains(':') {
             if let Ok(port) = port_s.parse::<u16>() {
-                return (host.to_string(), port);
+                return (host.trim().to_string(), port);
             }
         }
     }
-    (t.to_string(), default_port)
+    (t.trim().to_string(), default_port)
 }
 
 fn xray_domain_strategy(strategy: &str) -> Option<&'static str> {
@@ -16139,6 +16313,9 @@ fn render_xray(
             }
 
             let net_norm = normalize_net(net_type);
+            // Validation canonicalizes aliases (`websocket` -> `ws`,
+            // `raw` -> `tcp`); emit the canonical spelling too.
+            stream["network"] = json!(net_norm);
             let tfields = validate_transport_fields("xray", &net_norm, &ib.transport)
                 .map_err(|e| anyhow!("入站 {} {e}", ib.id))?;
             let path = tfields.path.as_str();
@@ -18889,6 +19066,90 @@ pub fn rotate_single_credential_inbound_ids_result(
     Ok(())
 }
 
+/// Rotate only those ids that are not still reachable by another
+/// active subscription. Single-credential protocols (Snell, shared
+/// Shadowsocks password, ShadowTLS) have one password per inbound:
+/// rotating a shared inbound when one subscription is reset/deleted/
+/// deactivated would invalidate every other subscriber until they
+/// re-pull. `exclude_subscription_id` is the subscription being
+/// changed (still present with its old selector in the table during
+/// reset/reconcile); pass `None` when the selector rows were already
+/// updated/deleted (group edits, selector narrowing) so the current
+/// active reach set already reflects the new state.
+pub fn rotate_single_credential_inbound_ids_if_unshared_result(
+    conn: &Connection,
+    ids: &HashSet<i64>,
+    exclude_subscription_id: Option<i64>,
+) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let now = Utc::now().timestamp_millis();
+    type SubRow = (
+        i64, String, i32, String, String, String, i32, i64, i64, i64, i64, i64, i64, i32,
+        i64, i32,
+    );
+    let rows: Vec<SubRow> = conn
+        .prepare(
+            "SELECT s.id, s.group_ids, s.source_all, s.inbound_ids, s.source_ids, s.options,
+                    s.enabled, s.expire_time, s.upload_bytes, s.download_bytes, s.traffic_limit,
+                    s.ip_suspended_until, s.user_id, COALESCE(u.status, 0),
+                    COALESCE(u.exp_time, 0), (u.id IS NOT NULL)
+             FROM subscription s LEFT JOIN \"user\" u ON u.id = s.user_id",
+        )
+        .map_err(|e| anyhow!("共享凭据轮换共享面查询失败: {e}"))?
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,
+                r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?,
+                r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?,
+            ))
+        })
+        .map_err(|e| anyhow!("共享凭据轮换共享面读取失败: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| anyhow!("共享凭据轮换共享面读取失败: {e}"))?;
+    let mut still_reachable: HashSet<i64> = HashSet::new();
+    for (
+        sid, group_ids, source_all, inbound_ids, source_ids, options, enabled, expire,
+        up, down, limit, ip_susp, user_id, owner_status, owner_exp, owner_exists,
+    ) in rows
+    {
+        if Some(sid) == exclude_subscription_id {
+            continue;
+        }
+        if !subscription_is_active(enabled, expire, up, down, limit, ip_susp, now)
+            || !subscription_owner_active(user_id, owner_exists != 0, owner_status, owner_exp, now)
+        {
+            continue;
+        }
+        still_reachable.extend(selector_inbound_ids(
+            conn,
+            &group_ids,
+            source_all != 0,
+            &inbound_ids,
+            &source_ids,
+            &options,
+        ));
+    }
+    let to_rotate: HashSet<i64> = ids
+        .iter()
+        .copied()
+        .filter(|id| !still_reachable.contains(id))
+        .collect();
+    if to_rotate.len() < ids.len() {
+        let skipped: Vec<String> = ids
+            .difference(&to_rotate)
+            .map(|id| id.to_string())
+            .collect();
+        tracing::warn!(
+            subscription_id = exclude_subscription_id,
+            inbound_ids = %skipped.join(","),
+            "skipped rotating single-credential inbounds still served by another active subscription"
+        );
+    }
+    rotate_single_credential_inbound_ids_result(conn, &to_rotate)
+}
+
 /// Rotate single-credential inbounds a subscription could reach.
 /// Those protocols cannot carry per-subscription credentials, so
 /// rotation is what makes deactivation / deletion / reset / selector
@@ -18917,7 +19178,7 @@ pub fn rotate_single_credential_inbounds_result(
         return Ok(());
     };
     let ids = selector_inbound_ids(conn, &group_ids, source_all != 0, &inbound_ids, &source_ids, &options);
-    rotate_single_credential_inbound_ids_result(conn, &ids)
+    rotate_single_credential_inbound_ids_if_unshared_result(conn, &ids, Some(subscription_id))
 }
 
 /// Rotate the admin/global client credential pair. Both halves
@@ -20545,6 +20806,54 @@ mod tests {
         // Per-user SS keeps its server PSK; ShadowTLS wrapper rotates.
         assert!(get(3, "settings").contains("old-ss"));
         assert!(!get(3, "security").contains("old-st"));
+    }
+
+    #[test]
+    fn shared_single_credential_rotation_skips_inbounds_used_by_other_active_sub() {
+        let (pool, _jwt) = crate::db::init_memory_pool("test-jwt-secret").unwrap();
+        let conn = pool.get().unwrap();
+        conn.execute_batch(
+            "INSERT INTO node (id, name, secret, server_ip, server_ip_v4, created_time)
+             VALUES (1, 'n1', 'secret-0123456789abcdef0123456789', '203.0.113.10', '203.0.113.10', 0);
+             INSERT INTO node_kernel (id, node_id, kernel_type, created_time, updated_time)
+             VALUES (1, 1, 'snell', 0, 0);
+             INSERT INTO node_inbound
+                (id, kernel_id, node_id, name, protocol, port, transport, security,
+                 settings, created_time, updated_time)
+             VALUES
+                (1, 1, 1, 'shared-snell', 'snell', 20001, '{}', '{}',
+                 '{\"password\":\"old-shared\"}', 0, 0),
+                (2, 1, 1, 'exclusive-snell', 'snell', 20002, '{}', '{}',
+                 '{\"password\":\"old-exclusive\"}', 0, 0);
+             INSERT INTO subscription
+                (id, name, token, inbound_ids, enabled, created_time, updated_time)
+             VALUES
+                (1, 'target', 'tok-target', '1,2', 1, 0, 0),
+                (2, 'other-active', 'tok-other', '1', 1, 0, 0);",
+        )
+        .unwrap();
+        let get = |id: i64| -> String {
+            conn.query_row(
+                "SELECT settings FROM node_inbound WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        // Shared inbound 1 is still served by another active
+        // subscription: do not rotate it (would break that user).
+        // Exclusive inbound 2 has no other active subscriber: rotate.
+        rotate_single_credential_inbounds_result(&conn, 1).unwrap();
+        assert!(get(1).contains("old-shared"), "{}", get(1));
+        assert!(!get(2).contains("old-exclusive"), "{}", get(2));
+
+        // Once no other active subscription serves inbound 1, resetting
+        // subscription 1 rotates it again.
+        conn.execute("UPDATE subscription SET enabled = 0 WHERE id = 2", [])
+            .unwrap();
+        rotate_single_credential_inbounds_result(&conn, 1).unwrap();
+        assert!(!get(1).contains("old-shared"), "{}", get(1));
     }
 
     #[test]

@@ -1,7 +1,8 @@
 use crate::kernel::share::parse_import_text_report_split;
 use crate::kernel::render::{
     ensure_client_credential_result, reconcile_subscription_access,
-    rotate_single_credential_inbound_ids_result, rotate_single_credential_inbounds_result,
+    rotate_single_credential_inbound_ids_if_unshared_result,
+    rotate_single_credential_inbounds_result,
     selector_inbound_ids, subscription_is_active, subscription_owner_active, sync_all_kernels,
 };
 use crate::kernel::subscription::{
@@ -130,6 +131,7 @@ fn rule_group_list() -> Vec<Value> {
 }
 use crate::routes::helpers::{
     bool_field, encode_tags_field, err_code, err_msg, extract_client_ip, fetch_http_bytes,
+    fetch_https_bytes,
     i64_field, i64_vec_field, ok, ok_empty, parse_tags_vec, str_field, traffic_range_since_sec,
     ApiResult,
 };
@@ -296,13 +298,29 @@ fn sanitize_import_nodes(
         // invalid or a duplicate is not an over-cap drop just
         // because it arrived after the cap filled, and valid
         // unique nodes behind junk still get their slots.
+        fn json_has_control(v: &serde_json::Value) -> bool {
+            match v {
+                serde_json::Value::String(s) => s.chars().any(|c| c.is_control()),
+                serde_json::Value::Array(items) => items.iter().any(json_has_control),
+                serde_json::Value::Object(map) => map
+                    .iter()
+                    .any(|(k, v)| k.chars().any(|c| c.is_control()) || json_has_control(v)),
+                _ => false,
+            }
+        }
         if n.server.trim().is_empty()
             || n.server.chars().count() > MAX_NODE_SERVER_CHARS
             || n.protocol.chars().count() > MAX_NODE_PROTOCOL_CHARS
             || n.port == 0
+            || n.server.chars().any(|c| c.is_control())
+            || n.protocol.chars().any(|c| c.is_control())
+            || n.name.chars().any(|c| c.is_control())
             || n.settings.to_string().len() > MAX_NODE_JSON_BYTES
             || n.transport.to_string().len() > MAX_NODE_JSON_BYTES
             || n.security.to_string().len() > MAX_NODE_JSON_BYTES
+            || json_has_control(&n.settings)
+            || json_has_control(&n.transport)
+            || json_has_control(&n.security)
         {
             counts.invalid += 1;
             continue;
@@ -928,18 +946,63 @@ pub async fn subscription_save(State(state): State<AppState>, Json(req): Json<Va
     if name.is_empty() {
         return err_msg("订阅名称不能为空");
     }
-    let Ok(conn) = state.db.get() else {
+    let Ok(mut conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
     let now = Utc::now().timestamp_millis();
     // Editing/toggling must not clear fields the caller omitted
     // (sourceAll/inboundIds/sourceIds/userId were wiped by the
     // editor payload): missing keys keep the stored value.
-    let old_fields: Option<(String, i32, String, String, String, i64)> = if id > 0 {
+    struct OldSubFields {
+        group_ids: String,
+        source_all: i32,
+        inbound_ids: String,
+        source_ids: String,
+        options: String,
+        user_id: i64,
+        expire_time: i64,
+        enabled: i32,
+        traffic_limit: i64,
+        reset_day: i64,
+        max_online_ips: i64,
+        ip_action: String,
+        ip_suspend_minutes: i64,
+        max_pull_ips: i64,
+        remark: String,
+        pinned: i32,
+        group_name: String,
+        tags: String,
+    }
+    let old_fields: Option<OldSubFields> = if id > 0 {
         conn.query_row(
-            "SELECT group_ids, source_all, inbound_ids, source_ids, options, user_id FROM subscription WHERE id = ?1",
+            "SELECT group_ids, source_all, inbound_ids, source_ids, options, user_id,
+                    expire_time, enabled, traffic_limit, reset_day, max_online_ips,
+                    ip_action, ip_suspend_minutes, max_pull_ips, remark, pinned,
+                    group_name, tags
+             FROM subscription WHERE id = ?1",
             params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            |r| {
+                Ok(OldSubFields {
+                    group_ids: r.get(0)?,
+                    source_all: r.get(1)?,
+                    inbound_ids: r.get(2)?,
+                    source_ids: r.get(3)?,
+                    options: r.get(4)?,
+                    user_id: r.get(5)?,
+                    expire_time: r.get(6)?,
+                    enabled: r.get(7)?,
+                    traffic_limit: r.get(8)?,
+                    reset_day: r.get(9)?,
+                    max_online_ips: r.get(10)?,
+                    ip_action: r.get(11)?,
+                    ip_suspend_minutes: r.get(12)?,
+                    max_pull_ips: r.get(13)?,
+                    remark: r.get(14)?,
+                    pinned: r.get(15)?,
+                    group_name: r.get(16)?,
+                    tags: r.get(17)?,
+                })
+            },
         )
         .optional()
         .ok()
@@ -950,27 +1013,27 @@ pub async fn subscription_save(State(state): State<AppState>, Json(req): Json<Va
     let group_ids = if req.get("groupIds").is_some() {
         join_id_vec(req.get("groupIds"))
     } else {
-        old_fields.as_ref().map(|f| f.0.clone()).unwrap_or_default()
+        old_fields.as_ref().map(|f| f.group_ids.clone()).unwrap_or_default()
     };
     let inbound_ids = if req.get("inboundIds").is_some() {
         join_id_vec(req.get("inboundIds"))
     } else {
-        old_fields.as_ref().map(|f| f.2.clone()).unwrap_or_default()
+        old_fields.as_ref().map(|f| f.inbound_ids.clone()).unwrap_or_default()
     };
     let source_ids = if req.get("sourceIds").is_some() {
         join_id_vec(req.get("sourceIds"))
     } else {
-        old_fields.as_ref().map(|f| f.3.clone()).unwrap_or_default()
+        old_fields.as_ref().map(|f| f.source_ids.clone()).unwrap_or_default()
     };
     let source_all = if req.get("sourceAll").is_some() {
         bool_field(&req, &["sourceAll"], false)
     } else {
-        old_fields.as_ref().is_some_and(|f| f.1 != 0)
+        old_fields.as_ref().is_some_and(|f| f.source_all != 0)
     };
     let user_id = if req.get("userId").is_some() {
         i64_field(&req, &["userId"], 0)
     } else {
-        old_fields.as_ref().map(|f| f.5).unwrap_or(0)
+        old_fields.as_ref().map(|f| f.user_id).unwrap_or(0)
     };
     let options = req
         .get("options")
@@ -978,9 +1041,79 @@ pub async fn subscription_save(State(state): State<AppState>, Json(req): Json<Va
         .unwrap_or_else(|| {
             old_fields
                 .as_ref()
-                .map(|f| f.4.clone())
+                .map(|f| f.options.clone())
                 .unwrap_or_else(|| "{}".into())
         });
+    // Absent fields keep their stored values on update: a partial
+    // save (rename/toggle) must not wipe quota/expiry or re-enable a
+    // disabled subscription.
+    let expire_time = if req.get("expireTime").is_some() {
+        i64_field(&req, &["expireTime"], 0)
+    } else {
+        old_fields.as_ref().map(|f| f.expire_time).unwrap_or(0)
+    };
+    let enabled = if req.get("enabled").is_some() {
+        bool_field(&req, &["enabled"], true)
+    } else {
+        old_fields.as_ref().map(|f| f.enabled != 0).unwrap_or(true)
+    };
+    let traffic_limit = if req.get("trafficLimit").is_some() {
+        i64_field(&req, &["trafficLimit"], 0)
+    } else {
+        old_fields.as_ref().map(|f| f.traffic_limit).unwrap_or(0)
+    };
+    let reset_day = if req.get("resetDay").is_some() {
+        i64_field(&req, &["resetDay"], 0)
+    } else {
+        old_fields.as_ref().map(|f| f.reset_day).unwrap_or(0)
+    };
+    let max_online_ips = if req.get("maxOnlineIps").is_some() {
+        i64_field(&req, &["maxOnlineIps"], 0)
+    } else {
+        old_fields.as_ref().map(|f| f.max_online_ips).unwrap_or(0)
+    };
+    let ip_action = if req.get("ipAction").is_some() {
+        str_field(&req, &["ipAction"])
+    } else {
+        old_fields.as_ref().map(|f| f.ip_action.clone()).unwrap_or_default()
+    };
+    if !ip_action.is_empty() && !matches!(ip_action.as_str(), "alert" | "suspend" | "disable") {
+        return err_msg("ipAction 无效（应为 alert / suspend / disable）");
+    }
+    let ip_suspend_minutes = if req.get("ipSuspendMinutes").is_some() {
+        let v = i64_field(&req, &["ipSuspendMinutes"], 0);
+        if v < 0 {
+            return err_msg("ipSuspendMinutes 不能为负数");
+        }
+        v
+    } else {
+        old_fields.as_ref().map(|f| f.ip_suspend_minutes).unwrap_or(0)
+    };
+    let max_pull_ips = if req.get("maxPullIps").is_some() {
+        i64_field(&req, &["maxPullIps"], 0)
+    } else {
+        old_fields.as_ref().map(|f| f.max_pull_ips).unwrap_or(0)
+    };
+    let remark = if req.get("remark").is_some() {
+        str_field(&req, &["remark"])
+    } else {
+        old_fields.as_ref().map(|f| f.remark.clone()).unwrap_or_default()
+    };
+    let pinned = if req.get("pinned").is_some() {
+        bool_field(&req, &["pinned"], false)
+    } else {
+        old_fields.as_ref().map(|f| f.pinned != 0).unwrap_or(false)
+    };
+    let group_name = if req.get("group").is_some() || req.get("groupName").is_some() {
+        str_field(&req, &["group", "groupName"])
+    } else {
+        old_fields.as_ref().map(|f| f.group_name.clone()).unwrap_or_default()
+    };
+    let tags = if req.get("tags").is_some() {
+        encode_tags_field(&req)
+    } else {
+        old_fields.as_ref().map(|f| f.tags.clone()).unwrap_or_default()
+    };
     if let Err(e) = validate_selector_ids(&conn, &group_ids, &inbound_ids, &source_ids) {
         return err_msg(e);
     }
@@ -1035,7 +1168,11 @@ pub async fn subscription_save(State(state): State<AppState>, Json(req): Json<Va
     };
 
     let saved_id = if id > 0 {
-        let update_result = conn.execute(
+        let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(t) => t,
+            Err(_) => return err_code(-2, "数据库事务开启失败"),
+        };
+        let update_result = tx.execute(
             "UPDATE subscription SET name = ?1, source_all = ?2, inbound_ids = ?3, source_ids = ?4, group_ids = ?5, options = ?6, expire_time = ?7, enabled = ?8, traffic_limit = ?9, reset_day = ?10, max_online_ips = ?11, ip_action = ?12, ip_suspend_minutes = ?13, max_pull_ips = ?14, remark = ?15, pinned = ?16, group_name = ?17, tags = ?18, user_id = ?19, updated_time = ?20 WHERE id = ?21",
             params![
                 name,
@@ -1044,18 +1181,18 @@ pub async fn subscription_save(State(state): State<AppState>, Json(req): Json<Va
                 source_ids,
                 group_ids,
                 options,
-                i64_field(&req, &["expireTime"], 0),
-                if bool_field(&req, &["enabled"], true) { 1 } else { 0 },
-                i64_field(&req, &["trafficLimit"], 0),
-                i64_field(&req, &["resetDay"], 0),
-                i64_field(&req, &["maxOnlineIps"], 0),
-                str_field(&req, &["ipAction"]),
-                i64_field(&req, &["ipSuspendMinutes"], 0),
-                i64_field(&req, &["maxPullIps"], 0),
-                str_field(&req, &["remark"]),
-                if bool_field(&req, &["pinned"], false) { 1 } else { 0 },
-                str_field(&req, &["group", "groupName"]),
-                encode_tags_field(&req),
+                expire_time,
+                if enabled { 1 } else { 0 },
+                traffic_limit,
+                reset_day,
+                max_online_ips,
+                ip_action,
+                ip_suspend_minutes,
+                max_pull_ips,
+                remark,
+                if pinned { 1 } else { 0 },
+                group_name,
+                tags,
                 user_id,
                 now,
                 id,
@@ -1067,7 +1204,7 @@ pub async fn subscription_save(State(state): State<AppState>, Json(req): Json<Va
         if let Some((was_active, old_ids)) = &old_reach {
             if *was_active {
                 let new_ids = selector_inbound_ids(
-                    &conn,
+                    &tx,
                     &group_ids,
                     source_all,
                     &inbound_ids,
@@ -1077,7 +1214,7 @@ pub async fn subscription_save(State(state): State<AppState>, Json(req): Json<Va
                 let removed: std::collections::HashSet<i64> =
                     old_ids.difference(&new_ids).copied().collect();
                 if let Err(e) =
-                    rotate_single_credential_inbound_ids_result(&conn, &removed)
+                    rotate_single_credential_inbound_ids_if_unshared_result(&tx, &removed, Some(id))
                 {
                     return err_code(
                         -2,
@@ -1085,6 +1222,9 @@ pub async fn subscription_save(State(state): State<AppState>, Json(req): Json<Va
                     );
                 }
             }
+        }
+        if tx.commit().is_err() {
+            return err_code(-2, "提交订阅保存失败");
         }
         id
     } else {
@@ -1104,19 +1244,19 @@ pub async fn subscription_save(State(state): State<AppState>, Json(req): Json<Va
                 source_ids,
                 group_ids,
                 options,
-                i64_field(&req, &["expireTime"], 0),
-                if bool_field(&req, &["enabled"], true) { 1 } else { 0 },
-                i64_field(&req, &["trafficLimit"], 0),
-                i64_field(&req, &["resetDay"], 0),
+                expire_time,
+                if enabled { 1 } else { 0 },
+                traffic_limit,
+                reset_day,
                 now,
-                i64_field(&req, &["maxOnlineIps"], 0),
-                str_field(&req, &["ipAction"]),
-                i64_field(&req, &["ipSuspendMinutes"], 0),
-                i64_field(&req, &["maxPullIps"], 0),
-                str_field(&req, &["remark"]),
-                if bool_field(&req, &["pinned"], false) { 1 } else { 0 },
-                str_field(&req, &["group", "groupName"]),
-                encode_tags_field(&req),
+                max_online_ips,
+                ip_action,
+                ip_suspend_minutes,
+                max_pull_ips,
+                remark,
+                if pinned { 1 } else { 0 },
+                group_name,
+                tags,
                 user_id,
             ],
         );
@@ -2070,7 +2210,10 @@ fn rotate_group_removed(
             None => removed.extend(old_ids.iter().copied()),
         }
     }
-    rotate_single_credential_inbound_ids_result(conn, &removed)
+    // The group/selector update is already visible in `conn`; rotate
+    // only ids no active subscription can still reach so one group
+    // edit does not invalidate credentials other subscribers share.
+    rotate_single_credential_inbound_ids_if_unshared_result(conn, &removed, None)
         .map_err(|e| e.to_string())
 }
 
@@ -2080,7 +2223,7 @@ pub async fn node_group_save(State(state): State<AppState>, Json(req): Json<Valu
     if name.is_empty() {
         return err_msg("节点组名称不能为空");
     }
-    let Ok(conn) = state.db.get() else {
+    let Ok(mut conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
     let now = Utc::now().timestamp_millis();
@@ -2096,46 +2239,60 @@ pub async fn node_group_save(State(state): State<AppState>, Json(req): Json<Valu
             return err_msg("节点选择数量过多");
         }
     }
-
     if let Err(e) = validate_selector_ids(&conn, "", &ibs, &srcs) {
         return err_msg(e);
     }
-    let dup: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM node_group WHERE name = ?1 AND id != ?2",
-            params![name, id],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    if dup > 0 {
-        return err_msg("节点组名称已存在");
-    }
-    let before = if id > 0 { group_reach_snapshot(&conn, id) } else { Vec::new() };
-    let saved_id = if id > 0 {
-        let update_result = conn.execute(
-            "UPDATE node_group SET name = ?1, source_all = ?2, inbound_ids = ?3, source_ids = ?4, options = ?5, updated_time = ?6 WHERE id = ?7",
-            params![name, src_all, ibs, srcs, opts, now, id],
-        );
-        if let Err(e) = ensure_one_affected(update_result, "节点组不存在，未保存") {
-            return err_code(-2, e);
+
+    // Selector update, duplicate-name check, reach snapshots and the
+    // removed-inbound credential rotation must commit or roll back
+    // together: a rotation failure must not leave the narrower group
+    // saved with the old shared credential still valid.
+    let saved_id = {
+        let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(t) => t,
+            Err(_) => return err_code(-2, "数据库事务开启失败"),
+        };
+        let dup: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM node_group WHERE name = ?1 AND id != ?2",
+                params![name, id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if dup > 0 {
+            return err_msg("节点组名称已存在");
         }
-        let after = group_reach_snapshot(&conn, id);
-        if let Err(e) = rotate_group_removed(&conn, &before, &after) {
-            return err_code(
-                -2,
-                format!("节点组已保存，但被移除入站的凭据轮换失败，旧凭据可能仍可用: {e}"),
+        let before = if id > 0 { group_reach_snapshot(&tx, id) } else { Vec::new() };
+        let saved_id = if id > 0 {
+            let update_result = tx.execute(
+                "UPDATE node_group SET name = ?1, source_all = ?2, inbound_ids = ?3, source_ids = ?4, options = ?5, updated_time = ?6 WHERE id = ?7",
+                params![name, src_all, ibs, srcs, opts, now, id],
             );
+            if let Err(e) = ensure_one_affected(update_result, "节点组不存在，未保存") {
+                return err_code(-2, e);
+            }
+            let after = group_reach_snapshot(&tx, id);
+            if let Err(e) = rotate_group_removed(&tx, &before, &after) {
+                return err_code(
+                    -2,
+                    format!("节点组保存失败：被移除入站的凭据轮换失败，已回滚，节点组未保存: {e}"),
+                );
+            }
+            id
+        } else {
+            let insert_result = tx.execute(
+                "INSERT INTO node_group (name, source_all, inbound_ids, source_ids, options, created_time, updated_time) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                params![name, src_all, ibs, srcs, opts, now],
+            );
+            if let Err(e) = ensure_one_affected(insert_result, "保存节点组失败") {
+                return err_code(-2, e);
+            }
+            tx.last_insert_rowid()
+        };
+        if tx.commit().is_err() {
+            return err_code(-2, "提交节点组保存失败");
         }
-        id
-    } else {
-        let insert_result = conn.execute(
-            "INSERT INTO node_group (name, source_all, inbound_ids, source_ids, options, created_time, updated_time) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-            params![name, src_all, ibs, srcs, opts, now],
-        );
-        if let Err(e) = ensure_one_affected(insert_result, "保存节点组失败") {
-            return err_code(-2, e);
-        }
-        conn.last_insert_rowid()
+        saved_id
     };
     drop(conn);
     let sync_error = access_sync_error(&state).await;
@@ -2147,23 +2304,35 @@ pub async fn node_group_delete(State(state): State<AppState>, Json(req): Json<Va
     if id <= 0 {
         return err_msg("节点组 ID 不能为空，未删除");
     }
-    let Ok(conn) = state.db.get() else {
+    let Ok(mut conn) = state.db.get() else {
         return err_code(-2, "数据库错误，节点组未删除");
     };
-    let before = group_reach_snapshot(&conn, id);
-    if let Err(e) = prune_id_refs(&conn, "subscription", "group_ids", id) {
-        return err_code(-2, format!("清理订阅的节点组引用失败，未删除: {e}"));
-    }
-    let delete_result = conn.execute("DELETE FROM node_group WHERE id = ?1", params![id]);
-    if let Err(e) = ensure_one_affected(delete_result, "节点组不存在，未删除") {
-        return err_code(-2, e);
-    }
-    let after = group_reach_snapshot(&conn, id);
-    if let Err(e) = rotate_group_removed(&conn, &before, &after) {
-        return err_code(
-            -2,
-            format!("节点组已删除，但被移除入站的凭据轮换失败，旧凭据可能仍可用: {e}"),
-        );
+    // Reference pruning, row deletion and revocation rotation commit
+    // atomically so a rotation failure restores the group and refs
+    // instead of losing the knowledge of which inbounds to revoke.
+    {
+        let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(t) => t,
+            Err(_) => return err_code(-2, "数据库事务开启失败，节点组未删除"),
+        };
+        let before = group_reach_snapshot(&tx, id);
+        if let Err(e) = prune_id_refs(&tx, "subscription", "group_ids", id) {
+            return err_code(-2, format!("清理订阅的节点组引用失败，未删除: {e}"));
+        }
+        let delete_result = tx.execute("DELETE FROM node_group WHERE id = ?1", params![id]);
+        if let Err(e) = ensure_one_affected(delete_result, "节点组不存在，未删除") {
+            return err_code(-2, e);
+        }
+        let after = group_reach_snapshot(&tx, id);
+        if let Err(e) = rotate_group_removed(&tx, &before, &after) {
+            return err_code(
+                -2,
+                format!("节点组删除失败：被移除入站的凭据轮换失败，已回滚，节点组未删除: {e}"),
+            );
+        }
+        if tx.commit().is_err() {
+            return err_code(-2, "提交节点组删除失败，节点组未删除");
+        }
     }
     drop(conn);
     let sync_error = access_sync_error(&state).await;
@@ -3546,11 +3715,12 @@ pub async fn template_check(State(state): State<AppState>, Json(req): Json<Value
             if !source_url.trim().starts_with("https://") {
                 return err_msg("模板远程地址必须是 https");
             }
-            match fetch_http_bytes(
+            match fetch_https_bytes(
                 source_url.trim(),
                 None,
                 2 * 1024 * 1024,
                 fetch_allow_local(&state),
+                false,
             )
             .await
             {
@@ -3633,11 +3803,12 @@ pub async fn template_save(State(state): State<AppState>, Json(req): Json<Value>
         if content.trim().is_empty() {
             // URL template created without a prior check: fetch
             // now so the stored template actually has content.
-            match fetch_http_bytes(
+            match fetch_https_bytes(
                 source_url.trim(),
                 None,
                 2 * 1024 * 1024,
                 fetch_allow_local(&state),
+                false,
             )
             .await
             {
@@ -3753,7 +3924,7 @@ pub async fn refresh_template_by_id(
         return Err("该模板未配置远程订阅源 URL".to_string());
     }
 
-    let fetched = fetch_http_bytes(&source_url, None, 2 * 1024 * 1024, fetch_allow_local(state)).await;
+    let fetched = fetch_https_bytes(&source_url, None, 2 * 1024 * 1024, fetch_allow_local(state), false).await;
     let now = Utc::now().timestamp_millis();
     let Ok(conn) = state.db.get() else {
         return Err("数据库错误".to_string());
@@ -3960,7 +4131,7 @@ pub async fn icon_library_icons(State(state): State<AppState>, Json(req): Json<V
         Ok(u) => u,
         Err(e) => return err_msg(e),
     };
-    match fetch_http_bytes(&url, None, 4 * 1024 * 1024, fetch_allow_local(&state)).await {
+    match fetch_https_bytes(&url, None, 4 * 1024 * 1024, fetch_allow_local(&state), true).await {
         Ok((bytes, _)) => {
             let body = String::from_utf8_lossy(&bytes);
             match parse_icon_library(&body) {
@@ -3978,7 +4149,7 @@ pub async fn icon_library_save(State(state): State<AppState>, Json(req): Json<Va
         Err(e) => return err_msg(e),
     };
     // Verify it really is an icon library before persisting.
-    let name = match fetch_http_bytes(&url, None, 4 * 1024 * 1024, fetch_allow_local(&state)).await {
+    let name = match fetch_https_bytes(&url, None, 4 * 1024 * 1024, fetch_allow_local(&state), true).await {
         Ok((bytes, _)) => match parse_icon_library(&String::from_utf8_lossy(&bytes)) {
             Ok((name, _)) => if name.is_empty() { "自定义图标库".to_string() } else { name },
             Err(e) => return err_msg(e),

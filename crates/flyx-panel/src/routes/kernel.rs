@@ -30,7 +30,7 @@ use axum::{extract::{Extension, State}, Json};
 
 type InboundUpdateRow = (
     i64, i64, String, String, String, i64, String, i32, String, i64, String, String, String,
-    String, i64, String, i64,
+    String, i64, String, i64, String, i64, String, i64, i64, i64, String, i64, i64,
 );
 type PortMuxDetailRow = (i32, String, i64, String, String, i32, String, String, String, String, i64);
 type PortMuxListRow = (i64, i32, String, i64, String, String, i32, String, String, String, String, i64);
@@ -811,7 +811,15 @@ fn pin_kernel_hashes(
             .map_err(|e| format!("现有 kernel_sha256_overrides 不是合法 JSON: {e}"))?
     };
     let hashes = merge_official_hashes_with_admin_pin(&root, kernel_type, resolved, &hashes)?;
-    root[kernel_type][resolved] = Value::Object(hashes);
+    let Some(root_obj) = root.as_object_mut() else {
+        return Err("现有 kernel_sha256_overrides 不是 JSON 对象".to_string());
+    };
+    let kt = kernel_type.trim().to_ascii_lowercase();
+    let entry = root_obj.entry(kt.clone()).or_insert_with(|| json!({}));
+    let Some(entry_obj) = entry.as_object_mut() else {
+        return Err(format!("现有 kernel_sha256_overrides 中 {kt} 不是 JSON 对象"));
+    };
+    entry_obj.insert(resolved.to_string(), Value::Object(hashes));
     crate::db::set_config_value(
         &conn,
         crate::kernel::KERNEL_SHA256_OVERRIDES_KEY,
@@ -1117,7 +1125,7 @@ pub async fn kernel_control(
                 "节点 {node_id} 离线，面板记录已删除但节点上的内核未移除（上线后仍可能运行）"
             ));
         }
-        let delete_result = (|| -> Result<(), String> {
+        let delete_result = (|| -> Result<(Vec<i64>, Vec<i64>), String> {
             let mut conn = state.db.get().map_err(|_| "数据库错误".to_string())?;
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -1133,13 +1141,51 @@ pub async fn kernel_control(
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| format!("删除内核失败，未删除: {e}"))?
             };
-            for ibid in ib_ids {
+            let mut relay_nodes: Vec<i64> = Vec::new();
+            for ibid in &ib_ids {
+                let relays: Vec<(i64, i64)> = {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT nir.forward_id, COALESCE(fp.node_id, 0)
+                             FROM node_inbound_relay nir
+                             LEFT JOIN forward_port fp ON fp.forward_id = nir.forward_id
+                             WHERE nir.inbound_id = ?1 AND nir.managed = 1",
+                        )
+                        .map_err(|e| format!("删除内核失败，未删除: {e}"))?;
+                    let mapped = stmt
+                        .query_map(params![ibid], |r| {
+                            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                        })
+                        .map_err(|e| format!("删除内核失败，未删除: {e}"))?;
+                    mapped
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| format!("删除内核失败，未删除: {e}"))?
+                };
+                for (fid, nid) in relays {
+                    if nid > 0 && !relay_nodes.contains(&nid) {
+                        relay_nodes.push(nid);
+                    }
+                    for sql in [
+                        "DELETE FROM forward_port WHERE forward_id = ?1",
+                        "DELETE FROM nft_rule_binding WHERE forward_id = ?1",
+                        "DELETE FROM nft_counter_state WHERE forward_id = ?1",
+                        "DELETE FROM forward WHERE id = ?1",
+                    ] {
+                        tx.execute(sql, params![fid])
+                            .map_err(|e| format!("删除内核失败，未删除: {e}"))?;
+                    }
+                }
                 for sql in [
                     "DELETE FROM node_inbound_counter WHERE inbound_id = ?1",
                     "DELETE FROM node_inbound_relay WHERE inbound_id = ?1",
+                    "DELETE FROM inbound_probe_result WHERE inbound_id = ?1",
                 ] {
                     tx.execute(sql, params![ibid])
                         .map_err(|e| format!("删除内核失败，未删除: {e}"))?;
+                }
+                for table in ["subscription", "node_group"] {
+                    crate::routes::subscription::prune_id_refs(&tx, table, "inbound_ids", *ibid)
+                        .map_err(|e| format!("清理{table}入站引用失败，未删除: {e}"))?;
                 }
             }
             tx.execute("DELETE FROM node_inbound WHERE kernel_id = ?1", params![id])
@@ -1150,10 +1196,31 @@ pub async fn kernel_control(
                 Err(e) => return Err(format!("删除内核失败，未删除: {e}")),
             }
             tx.commit()
-                .map_err(|e| format!("提交内核删除失败: {e}"))
+                .map_err(|e| format!("提交内核删除失败: {e}"))?;
+            Ok((ib_ids, relay_nodes))
         })();
-        if let Err(e) = delete_result {
-            return err_code(-2, e);
+        let (removed_inbound_ids, relay_nodes) = match delete_result {
+            Ok(v) => v,
+            Err(e) => return err_code(-2, e),
+        };
+        // Managed relay forwards were deleted with the kernel; make
+        // the entry nodes drop their nft DNAT rules and re-render any
+        // kernels chaining to the removed inbounds.
+        let mut extra_sync_errors: Vec<String> = Vec::new();
+        for nid in relay_nodes {
+            if is_external_node(&state, nid) {
+                continue;
+            }
+            if !state.ws.is_node_online(nid).await {
+                extra_sync_errors.push(format!(
+                    "节点 {nid} 离线，中继转发规则未下发删除（节点仍运行旧规则）"
+                ));
+            } else if let Err(e) = sync_node_nft_forwards(&state, nid).await {
+                extra_sync_errors.push(format!("中继转发规则下发删除失败: {e}"));
+            }
+        }
+        for ibid in removed_inbound_ids {
+            extra_sync_errors.extend(sync_chain_referencers(&state, ibid).await);
         }
         // Panel records are gone: managed ports of this kernel
         // must leave the firewall even if agent-side removal
@@ -1162,7 +1229,10 @@ pub async fn kernel_control(
             state.clone(),
             node_id,
         );
-        return ok_with_sync_error(json!({ "id": id, "removed": true }), sync_error);
+        return ok_with_sync_error(
+            json!({ "id": id, "removed": true }),
+            merge_sync_errors(sync_error, extra_sync_errors),
+        );
     }
 
     let resp = state
@@ -2273,21 +2343,28 @@ fn resolve_kernel_type(
     kernel_id: i64,
     payload_type: &str,
 ) -> String {
-    let t = payload_type.trim().to_ascii_lowercase();
-    if !t.is_empty() {
-        return t;
-    }
+    // The stored kernel row is authoritative: a payload-supplied
+    // kernelType must never select a different whitelist than the
+    // kernel the inbound will actually be rendered/synced for.
     if kernel_id > 0 {
-        return conn
+        let stored: Option<String> = conn
             .query_row(
                 "SELECT kernel_type FROM node_kernel WHERE id = ?1",
                 params![kernel_id],
                 |r| r.get::<_, String>(0),
             )
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+            .optional()
+            .ok()
+            .flatten();
+        if let Some(stored) = stored {
+            let stored = stored.trim().to_ascii_lowercase();
+            if !stored.is_empty() {
+                return stored;
+            }
+        }
+        return String::new();
     }
-    String::new()
+    payload_type.trim().to_ascii_lowercase()
 }
 
 /// Keys the inbound form models in settings/security/transport (plus
@@ -2818,6 +2895,8 @@ pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value
     if name.is_empty() || protocol.is_empty() || !(0..=65535).contains(&port) {
         return err_msg("入站名称、协议不能为空，且端口需在 1-65535 之间（留空自动分配）");
     }
+    let auto_port = port == 0;
+    let mut auto_port_spec = String::new();
 
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
@@ -2905,10 +2984,10 @@ pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value
         if node_id <= 0 {
             return err_msg("端口留空自动分配需要先选择服务器/内核");
         }
-        let port_spec: String = conn
+        auto_port_spec = conn
             .query_row("SELECT port FROM node WHERE id = ?1", params![node_id], |r| r.get(0))
             .unwrap_or_else(|_| "1-65535".into());
-        match allocate_port(&conn, node_id, &port_spec, 0, None) {
+        match allocate_port(&conn, node_id, &auto_port_spec, 0, None) {
             Ok(p) => port = p as i64,
             Err(e) => return err_msg(e),
         }
@@ -2989,9 +3068,6 @@ pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value
     } else {
         None
     };
-    let Ok(conn) = state.db.get() else {
-        return err_code(-2, "数据库错误");
-    };
     let outbound_id = i64_field(&req, &["outboundId"], 0);
     let split_rules = req
         .get("splitRules")
@@ -3006,44 +3082,93 @@ pub async fn inbound_create(State(state): State<AppState>, Json(req): Json<Value
         let l = str_field(&req, &["listen"]);
         if l.is_empty() { "::".into() } else { l }
     };
-
-    if let Err(e) = conn.execute(
-        "INSERT INTO node_inbound (kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, share_address_mode, share_host, share_port, remark, relay_only, accept_proxy_protocol, relay_whitelist, whitelist_extra, enabled, created_time, updated_time, rate_up_mbps, rate_down_mbps, tags, outbound_id, split_rules, default_block, outbound_ip_strategy)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
-        params![
-            kernel_id,
-            node_id,
-            name,
-            protocol,
-            listen,
-            port,
-            transport,
-            security,
-            settings.to_string(),
-            extra,
-            share_address_mode,
-            str_field(&req, &["shareHost"]),
-            i64_field(&req, &["sharePort"], 0),
-            str_field(&req, &["remark"]),
-            if bool_field(&req, &["relayOnly"], false) { 1 } else { 0 },
-            if bool_field(&req, &["acceptProxyProtocol"], false) { 1 } else { 0 },
-            if bool_field(&req, &["relayWhitelist"], false) { 1 } else { 0 },
-            str_field(&req, &["whitelistExtra"]),
-            if bool_field(&req, &["enabled"], true) { 1 } else { 0 },
-            now,
-            i64_field(&req, &["rateUpMbps"], 0),
-            i64_field(&req, &["rateDownMbps"], 0),
-            encode_tags_field(&req),
-            outbound_id,
-            split_rules,
-            default_block,
-            outbound_ip_strategy,
-        ],
-    ) {
-        return err_code(-2, format!("创建入站失败: {e}"));
-    }
-    let id = conn.last_insert_rowid();
-    drop(conn);
+    let inbound_enabled = bool_field(&req, &["enabled"], true);
+    let created_id: Result<i64, ApiResult> = (|| {
+        let Ok(mut conn) = state.db.get() else {
+            return Err(err_code(-2, "数据库错误"));
+        };
+        let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(t) => t,
+            Err(_) => return Err(err_code(-2, "数据库事务开启失败")),
+        };
+        // For an auto-allocated port, pick again inside the Immediate
+        // transaction: the pre-await allocation ran on another pooled
+        // connection, so two concurrent creates (including disabled
+        // inbounds, where overlap validation is permissive) could both
+        // receive the same free port. allocate_port here sees every
+        // committed row and the write lock serializes concurrent creates.
+        let final_port = if auto_port && !auto_port_spec.is_empty() {
+            match allocate_port(&tx, node_id, &auto_port_spec, 0, None) {
+                Ok(p) => p as i64,
+                Err(e) => return Err(err_msg(e)),
+            }
+        } else {
+            port
+        };
+        {
+            let transport_val: Value = serde_json::from_str(&transport).unwrap_or_else(|_| json!({}));
+            let extra_val: Value = serde_json::from_str(&extra).unwrap_or_else(|_| json!({}));
+            if let Err(e) = validate_port_overlap(
+                &tx,
+                node_id,
+                0,
+                &name,
+                &protocol,
+                final_port,
+                0,
+                &transport_val,
+                &settings,
+                &extra_val,
+                inbound_enabled,
+            ) {
+                return Err(err_msg(e));
+            }
+        }
+        if let Err(e) = tx.execute(
+            "INSERT INTO node_inbound (kernel_id, node_id, name, protocol, listen, port, transport, security, settings, extra, share_address_mode, share_host, share_port, remark, relay_only, accept_proxy_protocol, relay_whitelist, whitelist_extra, enabled, created_time, updated_time, rate_up_mbps, rate_down_mbps, tags, outbound_id, split_rules, default_block, outbound_ip_strategy)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
+            params![
+                kernel_id,
+                node_id,
+                name,
+                protocol,
+                listen,
+                final_port,
+                transport,
+                security,
+                settings.to_string(),
+                extra,
+                share_address_mode,
+                str_field(&req, &["shareHost"]),
+                i64_field(&req, &["sharePort"], 0),
+                str_field(&req, &["remark"]),
+                if bool_field(&req, &["relayOnly"], false) { 1 } else { 0 },
+                if bool_field(&req, &["acceptProxyProtocol"], false) { 1 } else { 0 },
+                if bool_field(&req, &["relayWhitelist"], false) { 1 } else { 0 },
+                str_field(&req, &["whitelistExtra"]),
+                if inbound_enabled { 1 } else { 0 },
+                now,
+                i64_field(&req, &["rateUpMbps"], 0),
+                i64_field(&req, &["rateDownMbps"], 0),
+                encode_tags_field(&req),
+                outbound_id,
+                split_rules,
+                default_block,
+                outbound_ip_strategy,
+            ],
+        ) {
+            return Err(err_code(-2, format!("创建入站失败: {e}")));
+        }
+        let id = tx.last_insert_rowid();
+        if tx.commit().is_err() {
+            return Err(err_code(-2, "提交入站创建失败"));
+        }
+        Ok(id)
+    })();
+    let id = match created_id {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
 
     let sync_error = sync_kernel_reporting(&state, kernel_id, node_id).await;
     let ref_errors = sync_chain_referencers(&state, id).await;
@@ -3302,14 +3427,22 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
     };
     let row: Option<InboundUpdateRow> = conn
         .query_row(
-            "SELECT kernel_id, node_id, protocol, settings, security, outbound_id, split_rules, default_block, outbound_ip_strategy, port, extra, share_address_mode, share_host, transport, mux_port, tags, enabled FROM node_inbound WHERE id = ?1",
+            "SELECT kernel_id, node_id, protocol, settings, security, outbound_id, split_rules, default_block, outbound_ip_strategy, port, extra, share_address_mode, share_host, transport, mux_port, tags, enabled, listen, share_port, remark, relay_only, accept_proxy_protocol, relay_whitelist, whitelist_extra, rate_up_mbps, rate_down_mbps FROM node_inbound WHERE id = ?1",
             params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?, r.get(16)?)),
+            |r| {
+                Ok((
+                    r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,
+                    r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?,
+                    r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?, r.get(16)?, r.get(17)?,
+                    r.get(18)?, r.get(19)?, r.get(20)?, r.get(21)?, r.get(22)?, r.get(23)?,
+                    r.get(24)?, r.get(25)?,
+                ))
+            },
         )
         .optional()
         .ok()
         .flatten();
-    let Some((kernel_id, node_id, protocol, cur_settings_s, cur_security_s, cur_outbound_id, cur_split_rules, cur_default_block, cur_ip_strategy, cur_port, cur_extra_s, cur_share_mode, cur_share_host, cur_transport_s, cur_mux_port, cur_tags, cur_enabled)) = row else {
+    let Some((kernel_id, node_id, protocol, cur_settings_s, cur_security_s, cur_outbound_id, cur_split_rules, cur_default_block, cur_ip_strategy, cur_port, cur_extra_s, cur_share_mode, cur_share_host, cur_transport_s, cur_mux_port, cur_tags, cur_enabled, cur_listen, cur_share_port, cur_remark, cur_relay_only, cur_accept_proxy_protocol, cur_relay_whitelist, cur_whitelist_extra, cur_rate_up, cur_rate_down)) = row else {
         return err_msg("入站不存在");
     };
     if let Err(e) = validate_update_protocol(&req, &protocol) {
@@ -3421,6 +3554,58 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
     } else {
         cur_enabled != 0
     };
+    // Absent optional fields keep their stored values: a partial edit
+    // must not relax listen/relay-only/whitelist/rate-limit settings
+    // or reset the custom share port.
+    let listen_eff = if req.get("listen").is_some() {
+        let l = str_field(&req, &["listen"]);
+        if l.is_empty() { "::".to_string() } else { l }
+    } else {
+        cur_listen.clone()
+    };
+    let share_port_eff = if req.get("sharePort").is_some() {
+        i64_field(&req, &["sharePort"], 0)
+    } else {
+        cur_share_port
+    };
+    if !(0..=65535).contains(&share_port_eff) {
+        return err_msg("sharePort 需在 1-65535 之间（0 表示使用入站端口）");
+    }
+    let remark_eff = if req.get("remark").is_some() {
+        str_field(&req, &["remark"])
+    } else {
+        cur_remark.clone()
+    };
+    let relay_only_eff = if req.get("relayOnly").is_some() {
+        bool_field(&req, &["relayOnly"], false)
+    } else {
+        cur_relay_only != 0
+    };
+    let accept_proxy_eff = if req.get("acceptProxyProtocol").is_some() {
+        bool_field(&req, &["acceptProxyProtocol"], false)
+    } else {
+        cur_accept_proxy_protocol != 0
+    };
+    let relay_whitelist_eff = if req.get("relayWhitelist").is_some() {
+        bool_field(&req, &["relayWhitelist"], false)
+    } else {
+        cur_relay_whitelist != 0
+    };
+    let whitelist_extra_eff = if req.get("whitelistExtra").is_some() {
+        str_field(&req, &["whitelistExtra"])
+    } else {
+        cur_whitelist_extra.clone()
+    };
+    let rate_up_eff = if req.get("rateUpMbps").is_some() {
+        i64_field(&req, &["rateUpMbps"], 0)
+    } else {
+        cur_rate_up
+    };
+    let rate_down_eff = if req.get("rateDownMbps").is_some() {
+        i64_field(&req, &["rateDownMbps"], 0)
+    } else {
+        cur_rate_down
+    };
     {
         let ktype = resolve_kernel_type(
             &conn,
@@ -3473,49 +3658,79 @@ pub async fn inbound_update(State(state): State<AppState>, Json(req): Json<Value
     } else {
         None
     };
-    let Ok(conn) = state.db.get() else {
-        return err_code(-2, "数据库错误");
-    };
-
-    let update_res = conn.execute(
-        "UPDATE node_inbound SET name = ?1, port = ?2, listen = ?3, transport = ?4, security = ?5, settings = ?6, share_host = ?7, share_port = ?8, remark = ?9, relay_only = ?10, accept_proxy_protocol = ?11, relay_whitelist = ?12, whitelist_extra = ?13, enabled = ?14, rate_up_mbps = ?15, rate_down_mbps = ?16, tags = ?17, outbound_id = ?18, split_rules = ?19, default_block = ?20, outbound_ip_strategy = ?21, updated_time = ?22, extra = ?23, share_address_mode = ?24 WHERE id = ?25",
-        params![
-            name,
-            port,
-            {
-                let l = str_field(&req, &["listen"]);
-                if l.is_empty() { "::".into() } else { l }
-            },
-            merged_transport(&req, &cur_transport_s).to_string(),
-            security_val.to_string(),
-            settings.to_string(),
-            share_host_eff,
-            i64_field(&req, &["sharePort"], 0),
-            str_field(&req, &["remark"]),
-            if bool_field(&req, &["relayOnly"], false) { 1 } else { 0 },
-            if bool_field(&req, &["acceptProxyProtocol"], false) { 1 } else { 0 },
-            if bool_field(&req, &["relayWhitelist"], false) { 1 } else { 0 },
-            str_field(&req, &["whitelistExtra"]),
-            if effective_enabled { 1 } else { 0 },
-            i64_field(&req, &["rateUpMbps"], 0),
-            i64_field(&req, &["rateDownMbps"], 0),
-            resolve_update_tags(&req, &cur_tags),
-            outbound_id,
-            split_rules,
-            default_block,
-            outbound_ip_strategy,
-            now,
-            extra,
-            share_address_mode,
-            id,
-        ],
-    );
-    match update_res {
-        Ok(1) => {}
-        Ok(_) => return err_msg("入站不存在，未保存"),
-        Err(e) => return err_code(-2, format!("更新入站失败，未保存: {e}")),
+    let transport_eff = merged_transport(&req, &cur_transport_s).to_string();
+    let tags_eff = resolve_update_tags(&req, &cur_tags);
+    let update_result: Result<(), ApiResult> = (|| {
+        let Ok(mut conn) = state.db.get() else {
+            return Err(err_code(-2, "数据库错误"));
+        };
+        let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(t) => t,
+            Err(_) => return Err(err_code(-2, "数据库事务开启失败")),
+        };
+        {
+            let transport_val: Value =
+                serde_json::from_str(&transport_eff).unwrap_or_else(|_| json!({}));
+            let extra_val: Value = serde_json::from_str(&extra).unwrap_or_else(|_| json!({}));
+            if let Err(e) = validate_port_overlap(
+                &tx,
+                node_id,
+                id,
+                &name,
+                &protocol,
+                port,
+                cur_mux_port,
+                &transport_val,
+                &settings,
+                &extra_val,
+                effective_enabled,
+            ) {
+                return Err(err_msg(e));
+            }
+        }
+        let update_res = tx.execute(
+            "UPDATE node_inbound SET name = ?1, port = ?2, listen = ?3, transport = ?4, security = ?5, settings = ?6, share_host = ?7, share_port = ?8, remark = ?9, relay_only = ?10, accept_proxy_protocol = ?11, relay_whitelist = ?12, whitelist_extra = ?13, enabled = ?14, rate_up_mbps = ?15, rate_down_mbps = ?16, tags = ?17, outbound_id = ?18, split_rules = ?19, default_block = ?20, outbound_ip_strategy = ?21, updated_time = ?22, extra = ?23, share_address_mode = ?24 WHERE id = ?25",
+            params![
+                name,
+                port,
+                listen_eff,
+                transport_eff,
+                security_val.to_string(),
+                settings.to_string(),
+                share_host_eff,
+                share_port_eff,
+                remark_eff,
+                if relay_only_eff { 1 } else { 0 },
+                if accept_proxy_eff { 1 } else { 0 },
+                if relay_whitelist_eff { 1 } else { 0 },
+                whitelist_extra_eff,
+                if effective_enabled { 1 } else { 0 },
+                rate_up_eff,
+                rate_down_eff,
+                tags_eff,
+                outbound_id,
+                split_rules,
+                default_block,
+                outbound_ip_strategy,
+                now,
+                extra,
+                share_address_mode,
+                id,
+            ],
+        );
+        match update_res {
+            Ok(1) => {}
+            Ok(_) => return Err(err_msg("入站不存在，未保存")),
+            Err(e) => return Err(err_code(-2, format!("更新入站失败，未保存: {e}"))),
+        }
+        if tx.commit().is_err() {
+            return Err(err_code(-2, "提交入站更新失败，未保存"));
+        }
+        Ok(())
+    })();
+    if let Err(resp) = update_result {
+        return resp;
     }
-    drop(conn);
 
     let sync_error = sync_kernel_reporting(&state, kernel_id, node_id).await;
     let ref_errors = sync_chain_referencers(&state, id).await;
@@ -3640,6 +3855,7 @@ pub async fn inbound_delete(State(state): State<AppState>, Json(req): Json<Value
         for sql in [
             "DELETE FROM node_inbound_relay WHERE inbound_id = ?1",
             "DELETE FROM node_inbound_counter WHERE inbound_id = ?1",
+            "DELETE FROM inbound_probe_result WHERE inbound_id = ?1",
         ] {
             if let Err(e) = tx.execute(sql, params![id]) {
                 return err_code(-2, format!("删除入站失败，未删除: {e}"));
@@ -3735,30 +3951,68 @@ pub async fn inbound_batch_delete(State(state): State<AppState>, Json(req): Json
 pub async fn inbound_toggle(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let id = i64_field(&req, &["id"], 0);
     let enabled = bool_field(&req, &["enabled"], true);
-    let Ok(conn) = state.db.get() else {
-        return err_code(-2, "数据库错误");
+    let toggle_row: Result<(i64, i64, String), ApiResult> = (|| {
+        let Ok(mut conn) = state.db.get() else {
+            return Err(err_code(-2, "数据库错误"));
+        };
+        let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(t) => t,
+            Err(_) => return Err(err_code(-2, "数据库事务开启失败")),
+        };
+        let row: Option<(i64, i64, String, String, String, i64, i64, String, String, String)> = tx
+            .query_row(
+                "SELECT kernel_id, node_id, security, name, protocol, port, mux_port,
+                        transport, settings, extra
+                 FROM node_inbound WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok((
+                        r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,
+                        r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?,
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let Some((kid, nid, security_s, name, protocol, port, mux_port, transport_s, settings_s, extra_s)) = row else {
+            return Err(err_msg("入站不存在"));
+        };
+        if enabled {
+            let parse = |s: &str| serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({}));
+            if let Err(e) = validate_port_overlap(
+                &tx,
+                nid,
+                id,
+                &name,
+                &protocol,
+                port,
+                mux_port,
+                &parse(&transport_s),
+                &parse(&settings_s),
+                &parse(&extra_s),
+                true,
+            ) {
+                return Err(err_msg(e));
+            }
+        }
+        match tx.execute(
+            "UPDATE node_inbound SET enabled = ?1 WHERE id = ?2",
+            params![if enabled { 1 } else { 0 }, id],
+        ) {
+            Ok(0) => return Err(err_msg("入站不存在")),
+            Ok(_) => {}
+            Err(e) => return Err(err_code(-2, format!("更新入站状态失败: {e}"))),
+        }
+        if tx.commit().is_err() {
+            return Err(err_code(-2, "提交入站状态失败"));
+        }
+        Ok((kid, nid, security_s))
+    })();
+    let (kid, nid, security_s) = match toggle_row {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
-    let row: Option<(i64, i64, String)> = conn
-        .query_row(
-            "SELECT kernel_id, node_id, security FROM node_inbound WHERE id = ?1",
-            params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()
-        .ok()
-        .flatten();
-    let Some((kid, nid, security_s)) = row else {
-        return err_msg("入站不存在");
-    };
-    match conn.execute(
-        "UPDATE node_inbound SET enabled = ?1 WHERE id = ?2",
-        params![if enabled { 1 } else { 0 }, id],
-    ) {
-        Ok(0) => return err_msg("入站不存在"),
-        Ok(_) => {}
-        Err(e) => return err_code(-2, format!("更新入站状态失败: {e}")),
-    }
-    drop(conn);
     // Enabling an ACME inbound re-runs the DNS precheck: the
     // domain may have been re-pointed while it was disabled.
     let dns_warning = if enabled {
@@ -4184,67 +4438,129 @@ fn rotate_inbound_credentials(
     rotated
 }
 
+fn inbound_rotation_effective(protocol: &str, settings: &Value, security: &Value) -> bool {
+    let proto = protocol.trim().to_ascii_lowercase();
+    if matches!(proto.as_str(), "shadowsocks" | "snell" | "wireguard") {
+        return true;
+    }
+    let sec = security
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(sec.as_str(), "reality" | "shadowtls") {
+        return true;
+    }
+    if proto == "hysteria2" {
+        const OBFS_KEYS: &[&str] = &[
+            "obfsPassword",
+            "obfs-password",
+            "obfs_password",
+            "geckoPassword",
+            "gecko-password",
+            "gecko_password",
+            "salamanderPassword",
+            "salamander-password",
+            "salamander_password",
+        ];
+        if settings
+            .get("obfsPassword")
+            .is_some_and(|v| !v.is_null())
+            || OBFS_KEYS.iter().any(|k| settings.get(*k).is_some_and(|v| !v.is_null()))
+            || settings
+                .get("obfs")
+                .and_then(|o| o.as_object())
+                .is_some_and(|o| {
+                    o.contains_key("password")
+                        || o.contains_key("obfsPassword")
+                        || OBFS_KEYS.iter().any(|k| o.contains_key(*k))
+                })
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub async fn inbound_regenerate(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let id = i64_field(&req, &["id"], 0);
-    let Ok(conn) = state.db.get() else {
-        return err_code(-2, "数据库错误");
-    };
-    let row: Option<(i64, i64, String, String, String, i64, i32)> = match conn
-        .query_row(
-            "SELECT kernel_id, node_id, protocol, settings, security, source_id, COALESCE(external, 0) FROM node_inbound WHERE id = ?1",
-            params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
-        )
-        .optional()
-    {
-        Ok(row) => row,
-        Err(e) => return err_code(-2, format!("数据库错误: {e}")),
-    };
-    let Some((kid, nid, protocol, settings_s, security_s, source_id, external)) = row else {
-        return err_msg("入站不存在，未重新生成凭据");
-    };
-    // Imported/remote nodes carry the *upstream* credential:
-    // rotating it locally only diverges from the source (the
-    // next refresh overwrites it, and meanwhile subscriptions
-    // hand out a credential the upstream server rejects).
-    if external != 0 || source_id > 0 || kid <= 0 {
-        return err_msg(
-            "外部导入/远程源节点不能在本地重新生成凭据（凭据由上游决定，刷新会覆盖）；如需吊销请在上游轮换后刷新订阅源",
-        );
-    }
-    {
+    let regen: Result<(i64, i64), ApiResult> = (|| {
+        let Ok(mut conn) = state.db.get() else {
+            return Err(err_code(-2, "数据库错误"));
+        };
+        let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(t) => t,
+            Err(_) => return Err(err_code(-2, "数据库事务开启失败")),
+        };
+        let row: Option<(i64, i64, String, String, String, i64, i32)> = match tx
+            .query_row(
+                "SELECT kernel_id, node_id, protocol, settings, security, source_id, COALESCE(external, 0) FROM node_inbound WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            )
+            .optional()
+        {
+            Ok(row) => row,
+            Err(e) => return Err(err_code(-2, format!("数据库错误: {e}"))),
+        };
+        let Some((kid, nid, protocol, settings_s, security_s, source_id, external)) = row else {
+            return Err(err_msg("入站不存在，未重新生成凭据"));
+        };
+        // Imported/remote nodes carry the *upstream* credential:
+        // rotating it locally only diverges from the source (the
+        // next refresh overwrites it, and meanwhile subscriptions
+        // hand out a credential the upstream server rejects).
+        if external != 0 || source_id > 0 || kid <= 0 {
+            return Err(err_msg(
+                "外部导入/远程源节点不能在本地重新生成凭据（凭据由上游决定，刷新会覆盖）；如需吊销请在上游轮换后刷新订阅源",
+            ));
+        }
         let mut settings: Value = serde_json::from_str(&settings_s).unwrap_or_else(|_| json!({}));
         let mut security: Value = serde_json::from_str(&security_s).unwrap_or_else(|_| json!({}));
         if !settings.is_object() || !security.is_object() {
-            return err_msg("入站 settings/security 不是对象，未重新生成凭据");
+            return Err(err_msg("入站 settings/security 不是对象，未重新生成凭据"));
+        }
+        if !inbound_rotation_effective(&protocol, &settings, &security) {
+            // Multi-user protocols authenticate with per-subscription
+            // (and admin/global) client credentials, not the inbound's
+            // settings uuid/password. Rotating those dead fields and
+            // reporting success would falsely claim a revocation.
+            return Err(err_msg(format!(
+                "协议 {protocol} 的客户端凭据由订阅/管理员凭据独立下发，入站本身没有可重新生成的共享凭据；未做任何轮换，如需吊销请重置对应订阅或轮换 admin/global 凭据"
+            )));
         }
         if !rotate_inbound_credentials(&protocol, &mut settings, &mut security) {
-            // Naive/Mieru authenticate per-subscription; there is
-            // no inbound credential to rotate. Reporting success
-            // here would claim a revocation that never happened.
-            return err_msg(format!(
+            return Err(err_msg(format!(
                 "协议 {protocol} 没有可重新生成的入站凭据（凭据由订阅下发），未做任何轮换；如需吊销请重置对应订阅"
-            ));
+            )));
         }
-        match conn.execute(
+        match tx.execute(
             "UPDATE node_inbound SET settings = ?1, security = ?2, updated_time = ?3 WHERE id = ?4",
             params![settings.to_string(), security.to_string(), Utc::now().timestamp_millis(), id],
         ) {
-            Ok(0) => return err_msg("入站不存在，未重新生成凭据"),
+            Ok(0) => return Err(err_msg("入站不存在，未重新生成凭据")),
             Ok(_) => {}
-            Err(e) => return err_code(-2, format!("重新生成凭据回写失败: {e}")),
+            Err(e) => return Err(err_code(-2, format!("重新生成凭据回写失败: {e}"))),
         }
-        drop(conn);
-        // New credentials saved but not delivered: the node (and
-        // chain referencers dialing this inbound) still use the
-        // old ones. Surface syncError, never plain success.
-        let mut sync_errors: Vec<String> = Vec::new();
-        if let Some(e) = sync_kernel_reporting(&state, kid, nid).await {
-            sync_errors.push(e);
+        if tx.commit().is_err() {
+            return Err(err_code(-2, "提交凭据轮换失败"));
         }
-        sync_errors.extend(sync_chain_referencers(&state, id).await);
-        ok_saved(id, merge_sync_errors(None, sync_errors))
+        Ok((kid, nid))
+    })();
+    let (kid, nid) = match regen {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    // New credentials saved but not delivered: the node (and
+    // chain referencers dialing this inbound) still use the
+    // old ones. Surface syncError, never plain success.
+    let mut sync_errors: Vec<String> = Vec::new();
+    if let Some(e) = sync_kernel_reporting(&state, kid, nid).await {
+        sync_errors.push(e);
     }
+    sync_errors.extend(sync_chain_referencers(&state, id).await);
+    ok_saved(id, merge_sync_errors(None, sync_errors))
 }
 
 pub async fn inbound_share(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
@@ -4739,8 +5055,34 @@ fn parse_external_link_replacement(
 
 fn validate_external_host(host: &str) -> Result<String, &'static str> {
     let trimmed = host.trim();
-    if trimmed.is_empty() || trimmed == "::" || trimmed == "0.0.0.0" {
-        return Err("外部入站服务器地址不能为空或通配地址（:: / 0.0.0.0）");
+    if trimmed.is_empty()
+        || trimmed.len() > 253
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("外部入站服务器地址不能为空或包含空白/控制字符");
+    }
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        if ip.is_unspecified() {
+            return Err("外部入站服务器地址不能为空或通配地址（:: / 0.0.0.0）");
+        }
+        return Ok(trimmed.to_string());
+    }
+    if trimmed.contains(':')
+        || !trimmed.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+    {
+        return Err("外部入站服务器地址必须是合法 IP 或主机名");
     }
     Ok(trimmed.to_string())
 }
@@ -4813,17 +5155,30 @@ pub async fn inbound_external_update(State(state): State<AppState>, Json(req): J
     // relay flag and tags are kept. Without one, only the
     // form fields change, as before.
     let (eff_name, eff_host, eff_port, degraded_notes) = match &replacement {
-        Some((node, degraded)) => (
-            if name.trim().is_empty() { node.name.clone() } else { name.clone() },
-            node.server.clone(),
-            node.port as i64,
-            degraded.clone(),
-        ),
+        Some((node, degraded)) => {
+            let valid_host = match validate_external_host(&node.server) {
+                Ok(h) => h,
+                Err(e) => return err_msg(e),
+            };
+            let p = node.port as i64;
+            if !(1..=65535).contains(&p) {
+                return err_msg("外部入站端口必须在 1-65535 之间");
+            }
+            (
+                if name.trim().is_empty() { node.name.clone() } else { name.clone() },
+                valid_host,
+                p,
+                degraded.clone(),
+            )
+        }
         None => {
             let valid_host = match validate_external_host(&host) {
                 Ok(h) => h,
                 Err(e) => return err_msg(e),
             };
+            if !(1..=65535).contains(&port) {
+                return err_msg("外部入站端口必须在 1-65535 之间");
+            }
             (name.clone(), valid_host, port, Vec::new())
         }
     };
@@ -6216,12 +6571,18 @@ pub async fn port_mux_save(State(state): State<AppState>, Json(req): Json<Value>
             }
         }
         for rule in arr.iter_mut() {
-            if let Some(target) = rule.get("target").and_then(|v| v.as_str()) {
-                if !target.trim().is_empty() {
-                    match validate_mux_loopback_target(target) {
-                        Ok(normalized) => rule["target"] = json!(normalized),
-                        Err(e) => return err_msg(e),
+            match rule.get("target") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(target)) => {
+                    if !target.trim().is_empty() {
+                        match validate_mux_loopback_target(target) {
+                            Ok(normalized) => rule["target"] = json!(normalized),
+                            Err(e) => return err_msg(e),
+                        }
                     }
+                }
+                Some(_) => {
+                    return err_msg("SNI mux rules 的 target 必须是字符串，未保存");
                 }
             }
         }

@@ -411,18 +411,21 @@ pub(crate) fn rebuild_forward_ports_opts(
         return Err("隧道缺少入口服务器配置".into());
     }
 
-    let mut old_ports: HashMap<i64, i64> = HashMap::new();
+    // Keyed by (node, hop_index): a port belonging to a different hop
+    // must not be reused as this tunnel's entry/middle port (that
+    // let a non-admin landing-hop port become an entry binding).
+    let mut old_ports: HashMap<(i64, i64), i64> = HashMap::new();
     let mut affected: HashSet<i64> = HashSet::new();
     if let Ok(mut stmt) =
-        tx.prepare("SELECT node_id, port FROM forward_port WHERE forward_id = ?1")
+        tx.prepare("SELECT node_id, port, COALESCE(hop_index, 0) FROM forward_port WHERE forward_id = ?1")
     {
         if let Ok(rows) = stmt.query_map(params![forward_id], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
         }) {
-            for (nid, p) in rows.flatten() {
+            for (nid, p, hop) in rows.flatten() {
                 if nid > 0 {
                     affected.insert(nid);
-                    old_ports.insert(nid, p);
+                    old_ports.insert((nid, hop), p);
                 }
             }
         }
@@ -444,7 +447,7 @@ pub(crate) fn rebuild_forward_ports_opts(
                     requested_entry_port,
                     Some(forward_id),
                 )?
-            } else if let Some(&prev_port) = old_ports.get(&hops[0].node_id) {
+            } else if let Some(&prev_port) = old_ports.get(&(hops[0].node_id, 0)) {
                 allocate_port(
                     tx,
                     hops[0].node_id,
@@ -516,7 +519,7 @@ pub(crate) fn rebuild_forward_ports_opts(
                 requested_next_hop_port,
                 Some(forward_id),
             )?
-        } else if let Some(&prev_port) = old_ports.get(&hop.node_id) {
+        } else if let Some(&prev_port) = old_ports.get(&(hop.node_id, idx as i64)) {
             allocate_port(tx, hop.node_id, &hop.port_spec, prev_port, Some(forward_id))
                 .or_else(|_| allocate_port(tx, hop.node_id, &hop.port_spec, 0, Some(forward_id)))?
         } else {
@@ -875,6 +878,14 @@ pub async fn forward_create(
         if !(0..=65535).contains(&requested_next_hop_port) {
             return err_msg("下一跳端口必须在 1-65535 之间（留空自动分配）");
         }
+        if auth.role_id != 0
+            && requested_next_hop_port > 0
+            && is_reserved_entry_port(requested_next_hop_port as u16)
+        {
+            return err_msg(format!(
+                "端口 {requested_next_hop_port} 为系统/服务保留端口，普通用户不可占用，请更换或留空自动分配"
+            ));
+        }
         let (_, nodes) = match rebuild_forward_ports_opts(
             &tx,
             fid,
@@ -990,44 +1001,48 @@ pub async fn forward_update(
         ) {
             return err_code(-2, format!("更新转发失败: {e}"));
         }
+        let new_entry_nid: Option<i64> = tx
+            .query_row(
+                "SELECT node_id FROM chain_tunnel WHERE tunnel_id = ?1 ORDER BY CASE chain_type WHEN '1' THEN 1 WHEN '2' THEN 2 ELSE 3 END, inx ASC, id ASC LIMIT 1",
+                params![target_tid],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let old_entry_row: Option<(i64, i64, String)> = tx
+            .query_row(
+                "SELECT node_id, port, COALESCE(in_ip, '') FROM forward_port WHERE forward_id = ?1 AND hop_index = 0 LIMIT 1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let same_entry_node = old_entry_row
+            .as_ref()
+            .is_some_and(|(old_nid, _, _)| new_entry_nid == Some(*old_nid));
         let effective_in_ip = if has_in_ip_field {
             explicit_in_ip.clone()
+        } else if same_entry_node {
+            old_entry_row
+                .as_ref()
+                .map(|(_, _, ip)| ip.clone())
+                .unwrap_or_default()
         } else {
-            let old_entry: Option<(i64, String)> = tx
-                .query_row(
-                    "SELECT node_id, COALESCE(in_ip, '') FROM forward_port WHERE forward_id = ?1 AND hop_index = 0",
-                    params![id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .ok()
-                .flatten();
-            let new_entry_nid: Option<i64> = tx
-                .query_row(
-                    "SELECT node_id FROM chain_tunnel WHERE tunnel_id = ?1 ORDER BY CASE chain_type WHEN '1' THEN 1 WHEN '2' THEN 2 ELSE 3 END, inx ASC, id ASC LIMIT 1",
-                    params![target_tid],
-                    |r| r.get(0),
-                )
-                .optional()
-                .ok()
-                .flatten();
-            match (old_entry, new_entry_nid) {
-                (Some((old_nid, prev_ip)), Some(new_nid)) if old_nid == new_nid => prev_ip,
-                (Some((_, prev_ip)), _) if target_tid == cur_tid => prev_ip,
-                _ => String::new(),
-            }
+            String::new()
         };
         if auth.role_id != 0 {
-            let (existing_port, existing_ip) = tx
-                .query_row(
-                    "SELECT port, COALESCE(in_ip, '') FROM forward_port WHERE forward_id = ?1 AND hop_index = 0 LIMIT 1",
-                    params![id],
-                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
-                )
-                .optional()
-                .ok()
-                .flatten()
-                .unwrap_or((0, String::new()));
+            let (existing_port, existing_ip) = if same_entry_node {
+                old_entry_row
+                    .as_ref()
+                    .map(|(_, p, ip)| (*p, ip.clone()))
+                    .unwrap_or((0, String::new()))
+            } else {
+                // Entry node changed: never grandfather the previous
+                // node's port/in_ip onto the new entry node.
+                (0, String::new())
+            };
             if let Err(e) = validate_entry_binding(
                 &tx,
                 target_tid,
@@ -1042,6 +1057,14 @@ pub async fn forward_update(
         let requested_next_hop_port = i64_field(&req, &["nextHopPort", "next_hop_port"], 0);
         if !(0..=65535).contains(&requested_next_hop_port) {
             return err_msg("下一跳端口必须在 1-65535 之间（留空自动分配）");
+        }
+        if auth.role_id != 0
+            && requested_next_hop_port > 0
+            && is_reserved_entry_port(requested_next_hop_port as u16)
+        {
+            return err_msg(format!(
+                "端口 {requested_next_hop_port} 为系统/服务保留端口，普通用户不可占用，请更换或留空自动分配"
+            ));
         }
         let (_, nodes) = match if requested_next_hop_port > 0 {
             rebuild_forward_ports_opts(
@@ -1430,7 +1453,7 @@ async fn prepare_forward_diagnose(
     };
 
     let hop_count = hops.len();
-    let hop_names: Vec<String> = hops.iter().map(|h| h.2.clone()).collect();
+    let _hop_names: Vec<String> = hops.iter().map(|h| h.2.clone()).collect();
     let mut steps = Vec::new();
     for (idx, (hop_idx, nid, nname, hop_target)) in hops.into_iter().enumerate() {
         let is_last_hop = idx + 1 == hop_count;
@@ -1464,13 +1487,7 @@ async fn prepare_forward_diagnose(
             (host.clone(), true)
         };
         let (display_target_ip, display_target_port) = if !is_last && auth.role_id != 0 {
-            let next_name = hop_names
-                .get(idx + 1)
-                .map(|s| s.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("-")
-                .to_string();
-            (next_name, 0)
+            ("中间跳".to_string(), 0)
         } else {
             (host.clone(), port)
         };
@@ -1538,12 +1555,21 @@ async fn run_forward_diagnose_step(state: &AppState, step: &ForwardDiagnoseStep)
             };
             let mut item = step.skeleton();
             item["diagnosing"] = json!(false);
-            item["success"] = json!(ping_ok);
-            item["averageTime"] =
-                json!(d.get("averageTime").and_then(|v| v.as_f64()).unwrap_or(0.0));
-            item["packetLoss"] =
-                json!(d.get("packetLoss").and_then(|v| v.as_f64()).unwrap_or(0.0));
-            item["message"] = json!(safe_msg);
+            if step.redact_msg {
+                // Non-admin intermediate hops: no reachability/timing
+                // oracle for internal next-hop endpoints.
+                item["success"] = json!(false);
+                item["averageTime"] = json!(0.0);
+                item["packetLoss"] = json!(0.0);
+                item["message"] = json!("中间跳探测结果仅管理员可见");
+            } else {
+                item["success"] = json!(ping_ok);
+                item["averageTime"] =
+                    json!(d.get("averageTime").and_then(|v| v.as_f64()).unwrap_or(0.0));
+                item["packetLoss"] =
+                    json!(d.get("packetLoss").and_then(|v| v.as_f64()).unwrap_or(0.0));
+                item["message"] = json!(safe_msg);
+            }
             item
         }
         Ok(r) => step.failure(r.message),

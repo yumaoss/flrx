@@ -3521,6 +3521,77 @@ async fn node_secret_rotation_invalidates_old_v2_handshake() {
 }
 
 #[tokio::test]
+async fn pending_teardown_cleans_old_agent_after_external_switch() {
+    let (host, client, shutdown_tx) = spawn_test_server().await;
+    let admin_tok = login_token(&client, &host, "admin_user", "admin_user").await;
+    let node = api_post(
+        &client,
+        &host,
+        "/api/v1/node/create",
+        Some(&admin_tok),
+        json!({"name": "teardown-node", "serverIp": "203.0.113.89", "port": "31000-31010"}),
+    )
+    .await;
+    let node_id = node["data"]["id"].as_i64().unwrap();
+    let old_secret = api_post(&client, &host, "/api/v1/node/list", Some(&admin_tok), json!({}))
+        .await["data"][0]["secret"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Switching to external while offline records a pending teardown
+    // tombstone (the online path clears rules synchronously).
+    let switched = api_post(
+        &client,
+        &host,
+        "/api/v1/node/update",
+        Some(&admin_tok),
+        json!({
+            "id": node_id,
+            "name": "teardown-node",
+            "serverIp": "203.0.113.89",
+            "external": true
+        }),
+    )
+    .await;
+    assert_eq!(switched["code"], 0, "{switched}");
+    let _ = api_post(
+        &client,
+        &host,
+        "/api/v1/config/update-single",
+        Some(&admin_tok),
+        json!({"name": "ip", "value": "https://panel.example.com"}),
+    )
+    .await;
+
+    // The old agent reconnects with its old secret and receives only
+    // the teardown sequence (no normal node session is granted).
+    let agent = connect_mock_agent(&host, &old_secret).await;
+    for _ in 0..50 {
+        if agent.has_command("KernelMuxApply", |_| true) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(agent.has_command("NftForwardClear", |_| true));
+    assert!(agent.has_command("FirewallClear", |_| true));
+    assert!(agent.has_command(
+        "KernelMuxApply",
+        |c| c.data.get("enabled").and_then(|v| v.as_bool()) == Some(false)
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    // Tombstone cleared: a second reconnect with the old secret is refused.
+    assert!(
+        connect_async(build_v2_agent_request(&host, &old_secret).await)
+            .await
+            .is_err(),
+        "old secret must be rejected after pending teardown completed"
+    );
+
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
 async fn cookie_session_csrf_and_logout_revocation() {
     let (host, client, shutdown_tx, pool) = spawn_test_server_with_pool().await;
     let base = format!("http://{host}");

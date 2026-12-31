@@ -889,6 +889,21 @@ CREATE TABLE IF NOT EXISTS pending_agent_uninstall (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_agent_uninstall_key_id
     ON pending_agent_uninstall(key_id);
 
+-- Pending old-agent teardown tombstones (delete without uninstall,
+-- switch to external, secret rotation): authenticate the old secret
+-- on reconnect just long enough to clear its managed rules/processes.
+CREATE TABLE IF NOT EXISTS pending_agent_teardown (
+    node_id INTEGER NOT NULL,
+    key_id TEXT NOT NULL,
+    secret_enc TEXT NOT NULL,
+    kernel_types TEXT NOT NULL DEFAULT '',
+    created_time INTEGER NOT NULL,
+    last_attempt_time INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_agent_teardown_key_id
+    ON pending_agent_teardown(key_id);
+
 -- Upgrade-all agent batches (see routes/upgrade_batch.rs): the
 -- batch row plus one item per node, persisted so a panel restart
 -- can honestly mark an unfinished batch interrupted instead of

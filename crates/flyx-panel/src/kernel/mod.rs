@@ -452,10 +452,19 @@ pub fn merge_kernel_prerelease_flag(
         serde_json::from_str(config_json)
             .map_err(|e| format!("现有 {KERNEL_PRERELEASE_FLAGS_KEY} 不是合法 JSON: {e}"))?
     };
-    if !root.is_object() {
+    let Some(root_obj) = root.as_object_mut() else {
         return Err(format!("现有 {KERNEL_PRERELEASE_FLAGS_KEY} 不是 JSON 对象"));
-    }
-    root[kernel_type.trim().to_ascii_lowercase().as_str()][ver] = json!(prerelease);
+    };
+    let kt = kernel_type.trim().to_ascii_lowercase();
+    let entry = root_obj
+        .entry(kt.clone())
+        .or_insert_with(|| json!({}));
+    let Some(entry_obj) = entry.as_object_mut() else {
+        return Err(format!(
+            "现有 {KERNEL_PRERELEASE_FLAGS_KEY} 中 {kt} 不是 JSON 对象"
+        ));
+    };
+    entry_obj.insert(ver.to_string(), json!(prerelease));
     Ok(root.to_string())
 }
 

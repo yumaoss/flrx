@@ -15,6 +15,7 @@ pub mod nft_sync;
 pub mod notify;
 pub mod notify_events;
 pub mod pending_uninstall;
+pub mod pending_teardown;
 pub mod probe_point;
 pub mod routes;
 pub mod self_upgrade;

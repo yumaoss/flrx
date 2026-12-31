@@ -1391,8 +1391,17 @@ impl KernelManager {
                     }
                     meta.bin_name.clone()
                 };
+                let mut persisted_extras: Vec<String> = meta
+                    .extra_versions
+                    .keys()
+                    .chain(meta.extra_sha256.keys())
+                    .chain(meta.extra_archive_sha256.keys())
+                    .cloned()
+                    .collect();
+                persisted_extras.sort();
+                persisted_extras.dedup();
                 if validate_kernel_args(&ktype, &meta.args).is_err()
-                    || validate_process_specs(&ktype, &meta.processes, &[]).is_err()
+                    || validate_process_specs(&ktype, &meta.processes, &persisted_extras).is_err()
                 {
                     warn!(kernel = %ktype, "skipping persisted kernel with invalid args/processes");
                     continue;
@@ -6569,10 +6578,28 @@ fn validate_apply_request(req: &KernelApplyRequest) -> Result<()> {
     if let Some(dl) = &req.download {
         validate_download_spec(dl)?;
     }
+    if main_bin == "meta.json"
+        || is_kernel_config_name(main_bin)
+        || is_kernel_config_name(main_bin_base)
+    {
+        bail!("主二进制名不能与元数据/配置文件名冲突: {main_bin}");
+    }
     for e in &req.extras {
         validate_version_str(&e.version)?;
         if !is_safe_rel_path(&e.name) {
             bail!("非法附加组件路径: {}", e.name);
+        }
+        let base = Path::new(&e.name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if e.name == "meta.json"
+            || base == "meta.json"
+            || e.name == main_bin
+            || is_kernel_config_name(&e.name)
+            || is_kernel_config_name(base)
+        {
+            bail!("附加组件名不允许与元数据/可执行文件/配置文件名冲突: {}", e.name);
         }
         if let Some(dl) = &e.download {
             validate_download_spec(dl)?;
