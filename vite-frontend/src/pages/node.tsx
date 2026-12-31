@@ -220,14 +220,41 @@ export default function NodePage({
   // fields the modal could not know (background sync racing
   // the modal session) converge to server truth (FW-34).
   const firewallListDirtyRef = useRef(false);
+  // Mirror of firewallNode for handleFirewallStatusChange:
+  // a mutation result can land after the modal already
+  // closed (the handler outlives the session), when the
+  // dirty flag would never be consumed — onClose already
+  // ran. Such a late mutated must reload immediately
+  // instead of only marking dirty. onClose clears the ref
+  // synchronously; the effect below covers opens/switches
+  // (modal handlers can only fire after it has run).
+  const firewallNodeRef = useRef<Node | null>(null);
+  useEffect(() => {
+    firewallNodeRef.current = firewallNode;
+  }, [firewallNode]);
+  // loadNodes is defined below; the status callback needs
+  // it for the late-mutated reload.
+  const loadNodesRef = useRef<
+    ((options?: { silent?: boolean }) => Promise<void>) | null
+  >(null);
   const handleFirewallStatusChange = useCallback(
     (nodeId: number, patch: FirewallStatusPatch) => {
       // R-11: a successful mutation marks the list dirty
       // unconditionally — the patch may omit badge/error
       // fields the server just changed, and closing the
       // modal cancels the trailing fetchStatus that would
-      // have synced them.
-      if (patch.mutated) firewallListDirtyRef.current = true;
+      // have synced them. If the modal is already closed
+      // the dirty flag has no consumer left, so reload
+      // right away (and clear any dirty left over from a
+      // field patch that raced the close).
+      if (patch.mutated) {
+        if (firewallNodeRef.current) {
+          firewallListDirtyRef.current = true;
+        } else {
+          firewallListDirtyRef.current = false;
+          void loadNodesRef.current?.({ silent: true });
+        }
+      }
       setNodeList((prev) => {
         const target = prev.find((n) => n.id === nodeId);
         if (!target) return prev;
@@ -267,7 +294,13 @@ export default function NodePage({
         ) {
           return prev;
         }
-        firewallListDirtyRef.current = true;
+        // Only dirty while the modal is open: after close
+        // there is no consumer, and a mutated patch has
+        // already triggered its immediate reload above
+        // (this updater runs after that decision).
+        if (firewallNodeRef.current) {
+          firewallListDirtyRef.current = true;
+        }
         return prev.map((n) => (n.id === nodeId ? next : n));
       });
     },
@@ -519,13 +552,17 @@ export default function NodePage({
 
   // 加载节点列表
   const nodesLoadingRef = useRef(false);
-  // A reload asked for during a silent poll (after an edit) runs after it.
+  // A reload asked for during an in-flight load runs once
+  // after it (coalesced): the in-flight response may
+  // predate the mutation that asked, so dropping a silent
+  // ask — e.g. a firewall mutated landing after modal
+  // close during a poll — would leave the list stale.
   const nodesReloadRef = useRef(false);
   const loadNodes = useCallback(async (options?: { silent?: boolean }) => {
     const silent = options?.silent ?? false;
 
     if (nodesLoadingRef.current) {
-      if (!silent) nodesReloadRef.current = true;
+      nodesReloadRef.current = true;
 
       return;
     }
@@ -601,6 +638,7 @@ export default function NodePage({
       }
     }
   }, []);
+  loadNodesRef.current = loadNodes;
 
   const handleWebSocketMessages = useCallback(
     (messages: NodeRealtimeMessage[]) => {
@@ -2664,6 +2702,10 @@ export default function NodePage({
       <NodeFirewallModal
         node={firewallNode}
         onClose={() => {
+          // Clear synchronously so a mutation landing
+          // before the mirror effect runs already sees
+          // the modal as closed and reloads immediately.
+          firewallNodeRef.current = null;
           setFirewallNode(null);
           if (firewallListDirtyRef.current) {
             firewallListDirtyRef.current = false;

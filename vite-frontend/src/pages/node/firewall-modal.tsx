@@ -348,8 +348,17 @@ export function NodeFirewallModal({
       }
       try {
         const res = await getNodeFirewall(nodeId);
-        if (stale()) return;
+        if (stale()) {
+          // The probe behind this GET may have written
+          // last_error / the warning snapshot server-side;
+          // the dropped result cannot sync the list, so
+          // mark it mutated (dirty on close, or an
+          // immediate reload if already closed).
+          syncStatus(nodeId, { mutated: true });
+          return;
+        }
         if (res.code !== 0 || !res.data) {
+          syncStatus(nodeId, { mutated: true });
           setLoadFailed(true);
           toast.error(res.msg || "读取防火墙配置失败");
           return;
@@ -389,6 +398,7 @@ export function NodeFirewallModal({
           setRollbackDeadlineMs(null);
         }
       } catch {
+        syncStatus(nodeId, { mutated: true });
         if (!stale()) {
           setLoadFailed(true);
           toast.error("读取防火墙状态失败");
@@ -839,7 +849,13 @@ export function NodeFirewallModal({
   // Every async action captures the session generation
   // (FW-14): a result arriving after a node switch / close
   // is dropped whole — no state writes, no toasts, no busy
-  // flag clearing for the new session.
+  // flag clearing for the new session. The one exception
+  // is syncStatus({mutated:true}) on every outcome
+  // (success / error / catch / stale) of every handler
+  // below, preview and fetchStatus included: the request
+  // may have written server-side, and the parent list
+  // converges via dirty-on-close or, if already closed,
+  // an immediate silent reload.
   const handlePreview = async () => {
     if (!node || !data) return;
     const gen = generation.current;
@@ -849,8 +865,15 @@ export function NodeFirewallModal({
     try {
       const payload = buildPayloadConfig();
       const res = await previewNodeFirewall(nodeId, payload, sshPorts);
-      if (stale()) return;
+      if (stale()) {
+        // Preview probes the node and may write
+        // last_error / SSH-auth state server-side; a
+        // dropped result must still converge the list.
+        syncStatus(nodeId, { mutated: true });
+        return;
+      }
       if (res.code !== 0 || !res.data) {
+        syncStatus(nodeId, { mutated: true });
         toast.error(res.msg || "生成预览失败");
         return;
       }
@@ -871,6 +894,7 @@ export function NodeFirewallModal({
       showFirewallWarnings(res.data.warnings);
       setPreviewOpen(true);
     } catch {
+      syncStatus(nodeId, { mutated: true });
       if (!stale()) toast.error("请求预览失败");
     } finally {
       if (!stale()) setPreviewLoading(false);
@@ -930,7 +954,13 @@ export function NodeFirewallModal({
         }
         return;
       }
-      if (stale()) return;
+      if (stale()) {
+        // Applied server-side but the session moved on:
+        // the field patch below is dropped, so the list
+        // must reload from server truth.
+        syncStatus(nodeId, { mutated: true });
+        return;
+      }
       setPreviewScript(res.data.script ?? "");
       if (res.data.sshAuthState) {
         setData((d) =>
@@ -1029,7 +1059,10 @@ export function NodeFirewallModal({
         if (!stale()) toast.error(res.msg || "确认失败");
         return;
       }
-      if (stale()) return;
+      if (stale()) {
+        syncStatus(nodeId, { mutated: true });
+        return;
+      }
       setPendingToken(null);
       setRollbackDeadlineMs(null);
       syncStatus(nodeId, {
@@ -1072,7 +1105,10 @@ export function NodeFirewallModal({
         if (!stale()) toast.error(res.msg || "回滚失败");
         return;
       }
-      if (stale()) return;
+      if (stale()) {
+        syncStatus(nodeId, { mutated: true });
+        return;
+      }
       // R-04: hold the warning summary while refetching
       // so the rolled-back candidate's warnings neither
       // flash the popup nor poison the prompted-key set.
@@ -1112,8 +1148,14 @@ export function NodeFirewallModal({
         confirmed,
         buildPayloadConfig(),
       );
-      if (stale()) return;
+      if (stale()) {
+        // The confirmation may have been written (or
+        // last_error) server-side; converge the list.
+        syncStatus(nodeId, { mutated: true });
+        return;
+      }
       if (res.code !== 0 || !res.data) {
+        syncStatus(nodeId, { mutated: true });
         toast.error(res.msg || "保存密钥登录确认失败");
         return;
       }
@@ -1192,6 +1234,7 @@ export function NodeFirewallModal({
           : "已撤销 SSH 密钥登录确认",
       );
     } catch {
+      syncStatus(nodeId, { mutated: true });
       if (!stale()) toast.error("保存密钥登录确认失败");
     } finally {
       if (!stale()) setSshKeyLoginBusy(false);
@@ -1232,7 +1275,12 @@ export function NodeFirewallModal({
     nodeId: number,
     warnings: FirewallWarning[],
   ) => {
-    if (!data) return;
+    if (!data) {
+      // Ack already landed server-side; without modal
+      // state only the mutated flag can converge the list.
+      syncStatus(nodeId, { mutated: true });
+      return;
+    }
     syncStatus(nodeId, {
       enabled: data.enabled,
       confirmed: data.confirmed,
@@ -1264,13 +1312,24 @@ export function NodeFirewallModal({
       nodeId,
       gen,
     );
-    if (stale()) return;
+    if (stale()) {
+      // The ack may have landed server-side (ok, error
+      // and thrown outcomes alike — ackOneWarning folds
+      // all three into its result).
+      syncStatus(nodeId, { mutated: true });
+      return;
+    }
     setWarningAckBusy(null);
     if (!ok) {
+      syncStatus(nodeId, { mutated: true });
       toast.error(msg || "保存已知悉确认失败");
       return;
     }
-    if (warnings) syncBadgeFromWarnings(nodeId, warnings);
+    if (warnings) {
+      syncBadgeFromWarnings(nodeId, warnings);
+    } else {
+      syncStatus(nodeId, { mutated: true });
+    }
     toast.success(
       acked
         ? "已确认已知悉，该警告降为弱提示（相关配置变化后会重新提示）"
@@ -1298,10 +1357,12 @@ export function NodeFirewallModal({
     }
     setAckAllBusy(true);
     let failed = 0;
+    let attempted = 0;
     let firstMsg: string | undefined;
     let lastWarnings: FirewallWarning[] | undefined;
     for (const w of targets) {
       if (stale()) break;
+      attempted++;
       const { ok, msg, warnings } = await ackOneWarning(w, true, nodeId, gen);
       if (warnings) lastWarnings = warnings;
       if (!ok) {
@@ -1309,9 +1370,21 @@ export function NodeFirewallModal({
         firstMsg ??= msg;
       }
     }
-    if (stale()) return;
+    if (stale()) {
+      // Partial success (or a failed attempt that landed
+      // anyway) before the session moved on: the badge
+      // sync below is dropped, so converge via mutated.
+      if (attempted > 0) syncStatus(nodeId, { mutated: true });
+      return;
+    }
     setAckAllBusy(false);
-    if (lastWarnings) syncBadgeFromWarnings(nodeId, lastWarnings);
+    if (lastWarnings) {
+      syncBadgeFromWarnings(nodeId, lastWarnings);
+    } else if (attempted > 0) {
+      // Every attempt failed; any of them may still have
+      // landed server-side.
+      syncStatus(nodeId, { mutated: true });
+    }
     if (failed > 0) {
       toast.error(
         firstMsg
@@ -1344,7 +1417,10 @@ export function NodeFirewallModal({
         if (!stale()) toast.error(res.msg || `停用 ${target} 失败`);
         return;
       }
-      if (stale()) return;
+      if (stale()) {
+        syncStatus(nodeId, { mutated: true });
+        return;
+      }
       setTakeoverArm(null);
       // R-11: same dirty marking as rollback — closing
       // before the refetch returns must not leave the
