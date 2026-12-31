@@ -26,18 +26,22 @@
 //! let alone copied several times over.
 //!
 //! Sandbox caveat: the shipped systemd unit runs the agent as the
-//! unprivileged `flyx-agent` user with `ProtectSystem=strict`, so
-//! `/usr/local/bin` is read-only inside the namespace and the atomic
-//! replace will fail there. The verified binary is then staged
-//! under `<data_dir>/upgrade/` and a root transient unit (via
-//! `systemd-run`, reached with the unit's ambient CAP_SETUID)
-//! atomically installs it over the fixed install path after
-//! re-verifying its SHA-256, keeping a `.bak` for rollback; the
-//! service restart then runs the new binary persistently. Only
-//! when that privileged install is unavailable (no systemd-run /
-//! no CAP_SETUID) does the agent fall back to exec'ing the staged
-//! binary, with a response message saying plainly that a service
-//! restart would revert until an operator installs it in place.
+//! unprivileged `flyx-agent` user with `ProtectSystem=strict` and
+//! without CAP_SETUID, so `/usr/local/bin` is read-only inside the
+//! namespace. The verified binary is staged under `<data_dir>/upgrade/`
+//! and handed to the setuid root helper (fixed `persist` opcode,
+//! fixed target path, binary streamed to the transient script over
+//! stdin so an agent-writable path cannot be symlink-raced); the
+//! script re-verifies SHA-256 and atomically installs it over the
+//! install path keeping a `.bak` for rollback; the service restart
+//! then runs the new binary persistently. Only when that privileged
+//! path is unavailable (no systemd-run / no setuid helper and no
+//! legacy CAP_SETUID) does the agent fall back to exec'ing the
+//! staged binary, with a response message saying plainly that a
+//! service restart would revert until an operator installs it in place.
+//! The helper copy itself is intentionally NOT overwritten by the
+//! unprivileged agent's self-upgrade: it is a setuid-root binary and
+//! is refreshed only by the root install script.
 
 use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
@@ -46,7 +50,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
-use crate::root_helper::{run_root_script_wait, spawn_root_script, systemd_unit, unique_suffix};
+use crate::root_helper::{run_root_op_wait, spawn_root_op, systemd_unit, unique_suffix};
 use tracing::{info, warn};
 
 const RELEASE_REPO: &str = "yumaoss/flrx";
@@ -142,7 +146,7 @@ const FW_EARLY_UNIT_PATH: &str = "/etc/systemd/system/flyx-fw-early.service";
 /// `.` / `..` component are refused outright rather than
 /// resolved, so the unit never points at a directory the
 /// operator did not literally configure.
-fn normalize_fw_early_data_dir(dir: &Path) -> Option<String> {
+pub(crate) fn normalize_fw_early_data_dir(dir: &Path) -> Option<String> {
     if !dir.is_absolute() {
         return None;
     }
@@ -170,7 +174,7 @@ fn normalize_fw_early_data_dir(dir: &Path) -> Option<String> {
 }
 
 /// Unit text with the normalized agent data dir substituted.
-fn fw_early_unit_content(dir: &Path) -> Option<String> {
+pub(crate) fn fw_early_unit_content(dir: &Path) -> Option<String> {
     let normalized = normalize_fw_early_data_dir(dir)?;
     Some(FW_EARLY_UNIT.replace("/var/lib/flyx-agent", &normalized))
 }
@@ -186,7 +190,7 @@ fn fw_early_unit_content(dir: &Path) -> Option<String> {
 /// too; a symlinked, directory, or otherwise non-regular
 /// unit path is refused, never followed and never `mv`'d
 /// into.
-const ENSURE_FW_EARLY_SCRIPT: &str = r#"
+pub(crate) const ENSURE_FW_EARLY_SCRIPT: &str = r#"
 data_dir="$1"; content="$2"
 case "$data_dir" in /*) ;; *) exit 2 ;; esac
 case "$data_dir" in *[!A-Za-z0-9/._+@,=:~-]*) exit 2 ;; esac
@@ -298,9 +302,9 @@ fn ensure_fw_early_unit_best_effort() {
         info!("flyx-fw-early.service installed/enabled");
         return;
     }
-    match run_root_script_wait(
+    match run_root_op_wait(
+        crate::root_helper::RootOp::EnsureFwEarly,
         "flyx-fw-early-install",
-        ENSURE_FW_EARLY_SCRIPT,
         [
             std::ffi::OsStr::new(&normalized_dir),
             std::ffi::OsStr::new(&content),
@@ -1040,7 +1044,10 @@ fn smoke_test_binary(path: &Path, expected: Option<&str>) -> Result<()> {
     // data dir, unreachable by nobody; copy it into a fresh 0711
     // world-traversable temp dir so nobody can exec it without ever
     // falling back to running untrusted code as the agent uid.
-    let smoke_dir = std::env::temp_dir().join(format!("flyx-smoke-{}", unique_suffix()));
+    // Fixed /tmp path: the setuid helper validates the staged smoke
+    // directory as /tmp/flyx-smoke-*/candidate-* (the shipped unit's
+    // PrivateTmp gives both processes the same private /tmp).
+    let smoke_dir = PathBuf::from("/tmp").join(format!("flyx-smoke-{}", unique_suffix()));
     std::fs::create_dir(&smoke_dir)
         .with_context(|| format!("创建冒烟测试目录失败: {}", smoke_dir.display()))?;
     let _smoke_dir_guard = TempDirGuard(smoke_dir.clone());
@@ -1063,8 +1070,21 @@ fn smoke_test_binary(path: &Path, expected: Option<&str>) -> Result<()> {
         crate::privs::harden_std(&mut cmd, mode);
         cmd.spawn()
     };
-    let mut child = spawn(crate::privs::ChildPrivs::Nobody)
-        .with_context(|| format!("新版 agent 冒烟测试无法启动: {}", path.display()))?;
+    let mut child = if unsafe { libc::geteuid() } != 0
+        && crate::root_helper::setuid_helper_available()
+    {
+        // New unit: the agent has no CAP_KILL. Run the candidate via
+        // the setuid helper's `run-nobody` op, which drops to nobody
+        // and can still kill its child on timeout. Parent can kill the
+        // helper itself because the helper preserves the caller's real
+        // uid (kill permission matches the target's real uid).
+        let mut cmd = crate::root_helper::run_nobody_command(&run_path)?;
+        cmd.spawn()
+            .with_context(|| format!("新版 agent 冒烟测试无法启动: {}", path.display()))?
+    } else {
+        spawn(crate::privs::ChildPrivs::Nobody)
+            .with_context(|| format!("新版 agent 冒烟测试无法启动: {}", path.display()))?
+    };
     // Drain both pipes concurrently with a cap so a chatty candidate
     // cannot deadlock on a full pipe buffer or exhaust memory.
     let drain = |pipe: Option<std::process::ChildStdout>| {
@@ -1148,13 +1168,14 @@ fn smoke_test_binary(path: &Path, expected: Option<&str>) -> Result<()> {
     }
     Ok(())
 }
-const WATCHDOG_SCRIPT: &str = r#"
+pub(crate) const WATCHDOG_SCRIPT: &str = r#"
 mode="$1"; unit="$2"; target="$3"; bak="$4"; pid="$5"; shift 5
 restore_file() {
-  [ -f "$bak" ] || return 1
+  [ -f "$bak" ] && [ ! -L "$bak" ] || return 1
   # Verify the hash sidecar recorded at backup time when present;
   # a corrupted/tampered .bak must not be restored and executed.
   if [ -f "$bak.sha256" ]; then
+    [ ! -L "$bak.sha256" ] || return 1
     expected=$(awk 'NR==1 {print $1}' "$bak.sha256")
     actual=$(sha256sum "$bak" 2>/dev/null | awk '{print $1}')
     [ -n "$expected" ] && [ "$expected" = "$actual" ] || return 1
@@ -1281,12 +1302,14 @@ fn persist_target(exe: &Path, staging: &Path) -> Option<PathBuf> {
 /// as argv and quoted; re-verifies the staged hash, refuses
 /// symlinks, backs the current target up to `<target>.bak` with a
 /// hash sidecar, then atomically installs 0755 and re-verifies.
-const PERSIST_SCRIPT: &str = r#"
+pub(crate) const PERSIST_SCRIPT: &str = r#"
 staged="$1"; target="$2"; expected="$3"
-[ -f "$staged" ] && [ ! -L "$staged" ] || exit 10
+if [ "$staged" != "stdin" ]; then
+  [ -f "$staged" ] && [ ! -L "$staged" ] || exit 10
+  actual=$(sha256sum "$staged" 2>/dev/null | awk '{print $1}')
+  [ -n "$actual" ] && [ "$actual" = "$expected" ] || exit 12
+fi
 [ ! -L "$target" ] || exit 11
-actual=$(sha256sum "$staged" 2>/dev/null | awk '{print $1}')
-[ -n "$actual" ] && [ "$actual" = "$expected" ] || exit 12
 dir=$(dirname "$target")
 # Every temp file is mktemp-created (O_EXCL, unpredictable name)
 # in the target's own directory: a pre-planted symlink at a
@@ -1294,10 +1317,22 @@ dir=$(dirname "$target")
 # this root cp / sidecar redirection onto another file, and each
 # final mv stays an atomic same-filesystem rename (which also
 # replaces, never follows, a symlink planted at the destination).
+tmp=$(mktemp "$dir/.flyx-agent.install.XXXXXX") || exit 14
+if [ "$staged" = "stdin" ]; then
+  # Setuid-helper path: the verified binary is streamed on stdin,
+  # never named by an agent-writable path, so a symlink/rename
+  # race cannot redirect this root script at a root-only file.
+  cat > "$tmp" || { rm -f "$tmp"; exit 14; }
+else
+  cp "$staged" "$tmp" || { rm -f "$tmp"; exit 14; }
+fi
+chmod 755 "$tmp" || { rm -f "$tmp"; exit 15; }
+installed=$(sha256sum "$tmp" 2>/dev/null | awk '{print $1}')
+[ "$installed" = "$expected" ] || { rm -f "$tmp"; exit 16; }
 if [ -f "$target" ]; then
-  bak_tmp=$(mktemp "$dir/.flyx-agent.bak.XXXXXX") || exit 13
+  bak_tmp=$(mktemp "$dir/.flyx-agent.bak.XXXXXX") || { rm -f "$tmp"; exit 13; }
   cp "$target" "$bak_tmp" && chmod 755 "$bak_tmp" && mv -f "$bak_tmp" "$target.bak" \
-    || { rm -f "$bak_tmp"; exit 13; }
+    || { rm -f "$bak_tmp" "$tmp"; exit 13; }
   bak_hash=$(sha256sum "$target.bak" 2>/dev/null | awk '{print $1}')
   if [ -n "$bak_hash" ]; then
     # Best-effort like before (a sidecar failure must not fail the
@@ -1313,11 +1348,6 @@ if [ -f "$target" ]; then
     fi
   fi
 fi
-tmp=$(mktemp "$dir/.flyx-agent.install.XXXXXX") || exit 14
-cp "$staged" "$tmp" || { rm -f "$tmp"; exit 14; }
-chmod 755 "$tmp" || { rm -f "$tmp"; exit 15; }
-installed=$(sha256sum "$tmp" 2>/dev/null | awk '{print $1}')
-[ "$installed" = "$expected" ] || { rm -f "$tmp"; exit 16; }
 mv -f "$tmp" "$target" || { rm -f "$tmp"; exit 17; }
 sync
 exit 0
@@ -1332,9 +1362,9 @@ fn persist_staged_install(staged: &Path, target: &Path) -> Result<PathBuf> {
     }
     let expected = sha256_file(staged)?;
     validate_sha256_hex(&expected)?;
-    run_root_script_wait(
+    run_root_op_wait(
+        crate::root_helper::RootOp::Persist,
         "flyx-upgrade-install",
-        PERSIST_SCRIPT,
         [staged.as_os_str(), target.as_os_str(), std::ffi::OsStr::new(&expected)],
         Duration::from_secs(60),
     )
@@ -1374,7 +1404,7 @@ fn spawn_watchdog(mode: &str, unit: &str, target: &Path, bak: &Path) {
         // binary path, so rollback would silently fail there.
         // script_args[0] is the $0 placeholder the setsid fallback
         // needs; the root helper supplies its own.
-        match spawn_root_script("flyx-upgrade-watchdog", WATCHDOG_SCRIPT, &script_args[1..]) {
+        match spawn_root_op(crate::root_helper::RootOp::Watchdog, "flyx-upgrade-watchdog", &script_args[1..]) {
             Ok(()) => {
                 info!("upgrade watchdog started via systemd-run ({mode})");
                 return;
@@ -1417,6 +1447,18 @@ fn spawn_watchdog(mode: &str, unit: &str, target: &Path, bak: &Path) {
     }
 }
 
+/// Fixed restart script run via the root helper. NoNewPrivileges=no
+/// on the transient unit is not needed here (no caps requested beyond
+/// the helper default set, and systemctl needs only uid 0).
+pub(crate) const RESTART_SCRIPT: &str = r#"set -eu
+u="$1"
+case "$u" in
+  flyx-agent.service) ;;
+  *) exit 2 ;;
+esac
+systemctl restart "$u"
+"#;
+
 /// Restart into `exec_path` after a short delay so the command
 /// response reaches the panel first. Under systemd with the binary
 /// replaced in place, ask systemd to restart the unit; otherwise
@@ -1441,17 +1483,9 @@ fn schedule_restart(exec_path: PathBuf, in_place: bool, bak: PathBuf) {
                 // authorizes uid 0 and executes the restart cleanly.
                 let is_root = unsafe { libc::geteuid() } == 0;
                 if !is_root {
-                    const RESTART_SCRIPT: &str = r#"set -eu
-u="$1"
-case "$u" in
-  *.service) ;;
-  *) exit 2 ;;
-esac
-systemctl restart "$u"
-"#;
-                    if crate::root_helper::spawn_root_script(
+                    if crate::root_helper::spawn_root_op(
+                        crate::root_helper::RootOp::Restart,
                         "flyx-agent-restart",
-                        RESTART_SCRIPT,
                         [unit.as_str()],
                     )
                     .is_ok()
@@ -2224,8 +2258,12 @@ mod tests {
         assert!(PERSIST_SCRIPT.contains("chmod 644 \"$sidecar_tmp\""));
         assert!(PERSIST_SCRIPT.contains("mv -f \"$sidecar_tmp\" \"$target.bak.sha256\""));
         // Failure exits keep their codes and clean up their temp.
-        assert!(PERSIST_SCRIPT.contains("rm -f \"$bak_tmp\"; exit 13"));
+        assert!(PERSIST_SCRIPT.contains("rm -f \"$bak_tmp\" \"$tmp\"; exit 13"));
         assert!(PERSIST_SCRIPT.contains("rm -f \"$tmp\"; exit 14"));
+        // Setuid-helper path streams the candidate on stdin instead
+        // of naming an agent-writable staged path to the root script.
+        assert!(PERSIST_SCRIPT.contains("[ \"$staged\" = \"stdin\" ]"));
+        assert!(PERSIST_SCRIPT.contains("cat > \"$tmp\""));
     }
 
     #[test]

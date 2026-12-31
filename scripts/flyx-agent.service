@@ -31,39 +31,49 @@ Restart=always
 RestartSec=3
 TimeoutStopSec=15
 
-# Capability minimal set (ambient so the non-root agent and its helper
-# children actually hold them; bounding set caps everything else):
+# Capability minimal set:
+# Ambient (effective on the agent process and inherited by normally
+# executed helpers such as nft/ping):
 #   CAP_NET_ADMIN        nftables rules, conntrack cleanup, /proc/sys/net
 #                        writes (ip_forward, tune sysctls)
 #   CAP_NET_RAW          ping/traceroute probes (ambient is inherited by
 #                        the external probe binaries)
 #   CAP_NET_BIND_SERVICE agent mux + kernels binding <1024 ports; also
 #                        raised as ambient in the kernel child after drop
-#   CAP_SETUID/CAP_SETGID drop each proxy kernel to its own unprivileged
-#                        uid/gid (M6). A non-root agent can only setuid()
-#                        to other uids because it holds CAP_SETUID; this
-#                        is the main residual privilege and the reason a
-#                        privileged helper split remains future work.
-#   CAP_CHOWN            chown kernel dirs/configs to the kernel identity
-#   CAP_KILL             stop kernel process groups owned by kernel uids
-# Deliberately NOT granted: CAP_DAC_OVERRIDE (kernel dirs must stay
-# agent-owned + kernel-group readable instead), CAP_SYS_ADMIN, CAP_SYS_PTRACE.
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_CHOWN CAP_KILL
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_CHOWN CAP_KILL
+# Bounding set (NOT ambient, so the agent itself cannot use them; only
+# the installed setuid-root helper copy at
+# /usr/local/lib/flyx/flyx-agent-helper gains them when it execs root):
+#   CAP_SETUID/CAP_SETGID drop each kernel to its own uid/gid inside the
+#                        helper's kernel-exec op (the agent itself has no
+#                        setuid/setgid capability and cannot become root)
+#   CAP_KILL             helper's kernel-signal op can terminate only
+#                        processes whose UIDs are dedicated kernel ids
+#   CAP_DAC_OVERRIDE     helper reads/validates agent-owned 0700 data
+#                        trees and staged files as root before dropping
+#                        identity (never ambient, so the agent itself
+#                        cannot bypass file permissions)
+# Deliberately NOT granted anywhere: CAP_CHOWN, CAP_SYS_ADMIN,
+# CAP_SYS_PTRACE, CAP_SETPCAP.
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_KILL CAP_DAC_OVERRIDE
 
-# NoNewPrivileges does not strip ambient capabilities (systemd raises them
-# explicitly and they survive execve, including into nft/ping children and
-# the dropped kernel child); it only blocks setuid/file-cap escalation.
-NoNewPrivileges=yes
+# NoNewPrivileges must stay off in the agent service itself: the
+# setuid-root helper at /usr/local/lib/flyx/flyx-agent-helper (mode
+# 4750 root:flyx-agent) would otherwise not gain euid 0. Ambient
+# capabilities survive execve independent of this setting, and every
+# child we spawn (kernel via helper or direct, nft, probes) sets
+# NO_NEW_PRIVS itself before exec, so third-party binaries still cannot
+# gain privileges through setuid/file-cap files.
+NoNewPrivileges=no
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
-# Cross-service isolation: even if agent code gains root/caps, the panel
+# Cross-service isolation: even if agent code is compromised, the panel
 # service's env/DB/master.key are outside this mount namespace. Together
 # with ProtectProc=invisible, /proc/<panel>/root cannot be used to bypass
-# the hidden paths. (Residual: CAP_SETUID still allows systemd-run root
-# transient units; the dedicated privileged-helper split is the next step.)
-InaccessiblePaths=/etc/flyx-panel /var/lib/flyx-panel
+# the hidden paths. Root transitions are confined to the fixed-opcode
+# setuid helper, which validates every argument against root-owned state.
+InaccessiblePaths=-/etc/flyx-panel -/var/lib/flyx-panel
 ProtectProc=invisible
 # /etc/sysctl.d is narrowed to the tune files (install creates the
 # current one); /proc/sys/net must stay writable for ip_forward +

@@ -62,12 +62,32 @@ const MAX_ARCHIVE_ENTRIES: usize = 4096;
 const MAX_ARCHIVE_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 const EXTRACT_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Whether the kernel type is one of the supported proxy kernels.
+pub(crate) fn kernel_type_supported(ktype: &str) -> bool {
+    SUPPORTED_KERNELS.contains(&ktype)
+}
+
+/// Resolve the dedicated kernel UID/GID inside the setuid helper.
+/// The helper derives this itself from `/etc/passwd`/`/etc/group`
+/// rather than trusting a uid/gid pair supplied on the command line.
+pub(crate) fn kernel_identity_for_helper(ktype: &str) -> Result<(u32, u32)> {
+    #[cfg(target_os = "linux")]
+    {
+        kernel_privs::identity_for(ktype)
+            .ok_or_else(|| anyhow::anyhow!("内核 {ktype} 的专用身份不可用或与系统用户冲突"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = ktype;
+        bail!("非 Linux 平台不支持内核身份降级")
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod kernel_privs {
     use super::*;
     use std::collections::HashSet;
     use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
-    use std::sync::OnceLock;
 
     const PR_SET_KEEPCAPS: libc::c_int = 8;
     const PR_SET_NO_NEW_PRIVS: libc::c_int = 38;
@@ -118,9 +138,16 @@ mod kernel_privs {
         allow_as_agent: bool,
     ) -> IdentityDecision {
         // M7 deployment: unprivileged agent user with ambient
-        // CAP_SETUID/SETGID can still drop each kernel to its own uid.
+        // CAP_SETUID/SETGID (legacy unit) or the setuid root helper
+        // can still drop each kernel to its own uid. Without either
+        // mechanism this is fail-closed: only an explicit operator
+        // opt-in may fall back to the shared agent identity.
         if euid != 0 && !(caps_ok && ids.is_some()) {
-            return IdentityDecision::AsAgent;
+            return if allow_as_agent {
+                IdentityDecision::AsAgent
+            } else {
+                IdentityDecision::Refuse
+            };
         }
         match (caps_ok, ids) {
             (true, Some((uid, gid))) => IdentityDecision::Drop(uid, gid),
@@ -130,17 +157,14 @@ mod kernel_privs {
     }
 
     pub fn allow_kernel_as_agent() -> bool {
-        static ALLOW: OnceLock<bool> = OnceLock::new();
-        *ALLOW.get_or_init(|| {
-            matches!(
-                std::env::var("FLYX_ALLOW_KERNEL_AS_AGENT")
-                    .unwrap_or_default()
-                    .trim()
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "1" | "true" | "yes"
-            )
-        })
+        matches!(
+            std::env::var("FLYX_ALLOW_KERNEL_AS_AGENT")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes"
+        )
     }
 
     #[repr(C)]
@@ -238,7 +262,13 @@ mod kernel_privs {
         let euid = unsafe { libc::geteuid() };
         let caps = effective_caps().unwrap_or(0);
         let needed = (1u64 << 6) | (1u64 << 7) | (1u64 << CAP_NET_BIND_SERVICE);
-        let caps_ok = caps & needed == needed;
+        let local_caps_ok = caps & needed == needed;
+        // The setuid root helper carries CAP_SETUID/CAP_SETGID on the
+        // agent's behalf. It is only usable for a non-root agent; a
+        // root agent with a restricted bounding set still needs its
+        // own local caps.
+        let helper_ok = euid != 0 && crate::root_helper::setuid_helper_available();
+        let caps_ok = local_caps_ok || helper_ok;
         let ids = identity_for(ktype);
         match decide_identity(euid, caps_ok, ids, allow_kernel_as_agent()) {
             IdentityDecision::Drop(uid, gid) => Ok(Some((uid, gid))),
@@ -252,7 +282,8 @@ mod kernel_privs {
                 Ok(None)
             }
             IdentityDecision::Refuse => bail!(
-                "内核 {ktype} 拒绝以 root 身份启动：权限降级不可用（需要 CAP_SETUID/CAP_SETGID/CAP_NET_BIND_SERVICE 且每内核 uid/gid 无冲突）。请为 agent service 补齐 capability、改用专用非 root 用户运行 agent，或显式设置 FLYX_ALLOW_KERNEL_AS_AGENT=1（不推荐）"
+                "内核 {ktype} 拒绝启动：无法降级到独立内核用户（需要 {} 与可用的每内核 uid/gid，或兼容的旧版 CAP_SETUID/CAP_SETGID 配置）。请重新运行安装脚本部署 setuid root helper，或显式设置 FLYX_ALLOW_KERNEL_AS_AGENT=1（不推荐）",
+                crate::root_helper::ROOT_HELPER_PATH
             ),
         }
     }
@@ -470,6 +501,94 @@ mod kernel_privs {
         Ok(())
     }
 
+    /// Whether a dedicated-uid drop must go through the setuid root
+    /// helper (new unit without ambient CAP_SETUID/SETGID, non-root).
+    fn helper_drop_mode() -> bool {
+        let euid = unsafe { libc::geteuid() };
+        if euid == 0 {
+            return false;
+        }
+        let caps = effective_caps().unwrap_or(0);
+        let needed = (1u64 << 6) | (1u64 << 7) | (1u64 << CAP_NET_BIND_SERVICE);
+        caps & needed != needed
+    }
+
+    /// Build the command used to launch/check/probe a kernel binary.
+    /// In helper mode the child process is the setuid root helper
+    /// invoked with the `kernel-exec` op: the helper validates the
+    /// request and replaces itself (execve) with the kernel after
+    /// dropping to the per-kernel UID with the same restrictions as
+    /// `configure_child`. Otherwise this is the legacy/direct path.
+    pub fn build_command(
+        ktype: &str,
+        exe: &Path,
+        cwd: &Path,
+        args: &[String],
+        env: &[(String, String)],
+        ids: Option<(u32, u32)>,
+    ) -> Result<Command> {
+        if let Some(_) = ids {
+            if helper_drop_mode() {
+                if !crate::root_helper::setuid_helper_available() {
+                    bail!(
+                        "setuid root helper 不可用（{} 缺失或权限不符），拒绝以错误身份启动内核",
+                        crate::root_helper::ROOT_HELPER_PATH
+                    );
+                }
+                let payload = serde_json::json!({
+                    "ktype": ktype,
+                    "cwd": cwd.to_str().ok_or_else(|| anyhow::anyhow!("内核工作目录不是 UTF-8: {}", cwd.display()))?,
+                    "exe": exe.to_str().ok_or_else(|| anyhow::anyhow!("内核二进制路径不是 UTF-8: {}", exe.display()))?,
+                    "args": args,
+                    "env": env.iter().map(|(k, v)| [k.clone(), v.clone()]).collect::<Vec<_>>(),
+                })
+                .to_string();
+                let mut cmd = Command::new(crate::root_helper::ROOT_HELPER_PATH);
+                cmd.arg(crate::root_helper::HELPER_FLAG)
+                    .arg("kernel-exec")
+                    .arg(payload)
+                    .env_clear()
+                    .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
+                // Deliberately NOT configure_child(): NoNewPrivileges
+                // would suppress the setuid-root helper transition.
+                return Ok(cmd);
+            }
+        }
+        let mut cmd = Command::new(exe);
+        cmd.args(args).env_clear();
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        cmd.current_dir(cwd);
+        configure_child(&mut cmd, ids);
+        Ok(cmd)
+    }
+
+    /// Signal a kernel process/process-group. A direct kill is tried
+    /// first (root, legacy CAP_KILL, or same-uid AsAgent); when that
+    /// returns EPERM under the new unprivileged unit, delegate to the
+    /// setuid helper's narrowly validated `kernel-signal` op.
+    pub fn signal_pid(pid: u32, sig: i32, group: bool) -> std::io::Result<()> {
+        if pid == 0 || pid > i32::MAX as u32 {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        let target = if group { -(pid as i32) } else { pid as i32 };
+        let rc = unsafe { libc::kill(target, sig) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EPERM)
+            && crate::root_helper::setuid_helper_available()
+        {
+            crate::root_helper::kernel_signal(pid, sig, group).map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
+            })?;
+            return Ok(());
+        }
+        Err(err)
+    }
+
     pub fn configure_child(cmd: &mut Command, ids: Option<(u32, u32)>) {
         // Decided in the parent: the child may keep at most
         // CAP_NET_BIND_SERVICE (low-port binds), and only when it is
@@ -672,10 +791,20 @@ mod kernel_privs_tests {
 
     #[test]
     fn identity_decision_matrix_fail_closed() {
-        // Unprivileged agent: kernel runs as agent identity.
+        // Fail closed: an unprivileged agent with no drop mechanism
+        // (no helper and no SETUID/SETGID caps) refuses by default;
+        // only the explicit operator opt-in runs as the agent uid.
         assert_eq!(
             decide_identity(1000, false, None, false),
+            IdentityDecision::Refuse
+        );
+        assert_eq!(
+            decide_identity(1000, false, None, true),
             IdentityDecision::AsAgent
+        );
+        assert_eq!(
+            decide_identity(1000, false, Some((61100, 61100)), false),
+            IdentityDecision::Refuse
         );
         // Root with caps + identity: drop.
         assert_eq!(
@@ -795,6 +924,33 @@ mod kernel_privs {
                 libc::setpgid(0, 0);
                 Ok(())
             });
+        }
+    }
+
+    pub fn build_command(
+        _ktype: &str,
+        exe: &Path,
+        cwd: &Path,
+        args: &[String],
+        env: &[(String, String)],
+        ids: Option<(u32, u32)>,
+    ) -> Result<Command> {
+        let mut cmd = Command::new(exe);
+        cmd.args(args).env_clear();
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        cmd.current_dir(cwd);
+        configure_child(&mut cmd, ids);
+        Ok(cmd)
+    }
+
+    pub fn signal_pid(pid: u32, sig: i32, group: bool) -> std::io::Result<()> {
+        let target = if group { -(pid as i32) } else { pid as i32 };
+        if unsafe { libc::kill(target, sig) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
         }
     }
 }
@@ -1279,15 +1435,19 @@ impl KernelManager {
         let meta = read_meta(&kdir).unwrap_or_default();
         verify_recorded_hash(&bin, &meta.installed_sha256, "内核 xray")?;
         let kernel_ids = kernel_privs::process_ids("xray")?;
-        let mut cmd = tokio::process::Command::new(&bin);
-        cmd.arg("vlessenc")
-            .current_dir(&kdir)
-            .stdin(Stdio::null())
+        let env = vec![("PATH".to_string(), "/usr/sbin:/usr/bin:/sbin:/bin".to_string())];
+        let mut cmd = kernel_privs::build_command(
+            "xray",
+            &bin,
+            &kdir,
+            &["vlessenc".to_string()],
+            &env,
+            kernel_ids,
+        )?;
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        crate::privs::clean_env_tokio(&mut cmd);
-        kernel_privs::configure_child(&mut cmd, kernel_ids);
         let mut child = cmd.spawn().context("启动 xray vlessenc 失败")?;
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -1327,13 +1487,24 @@ impl KernelManager {
             }
             buf
         };
-        let (status, out, err) = tokio::time::timeout(Duration::from_secs(15), async {
+        let pid = child.id().unwrap_or(0);
+        let timed = tokio::time::timeout(Duration::from_secs(15), async {
             let (o, e) = tokio::join!(read_capped(stdout), read_capped_err(stderr));
             let st = child.wait().await;
             (st, o, e)
         })
-        .await
-        .map_err(|_| anyhow::anyhow!("xray vlessenc 超时"))?;
+        .await;
+        let (status, out, err) = match timed {
+            Ok(v) => v,
+            Err(_) => {
+                if pid > 0 {
+                    let _ = kernel_privs::signal_pid(pid, libc::SIGKILL, true);
+                    let _ = kernel_privs::signal_pid(pid, libc::SIGKILL, false);
+                }
+                let _ = timeout(Duration::from_secs(2), child.wait()).await;
+                anyhow::bail!("xray vlessenc 超时");
+            }
+        };
         let status = status.context("xray vlessenc 等待失败")?;
         if !status.success() {
             anyhow::bail!(
@@ -2676,6 +2847,7 @@ impl KernelManager {
                         staging.to_string_lossy().into_owned(),
                     );
                     CheckJob {
+                        ktype: ktype.to_string(),
                         label: format!("xray run -test ({})", spec.name),
                         bin,
                         args: vec![
@@ -2694,6 +2866,7 @@ impl KernelManager {
                         bail!("内核 {ktype} 配置 {cfg} 未随 apply 下发，无法校验，拒绝切换");
                     }
                     CheckJob {
+                        ktype: ktype.to_string(),
                         label: format!("sing-box check ({})", spec.name),
                         bin,
                         args: vec![
@@ -2720,6 +2893,7 @@ impl KernelManager {
                         rewritten.as_bytes(),
                     )?;
                     CheckJob {
+                        ktype: ktype.to_string(),
                         label: format!("snell 试启动探活 ({})", spec.name),
                         bin,
                         args: vec!["-c".into(), probe_name.clone()],
@@ -2755,6 +2929,7 @@ impl KernelManager {
                         format!("/run/mita/flyx-probe-{}-{idx}.sock", std::process::id()),
                     );
                     CheckJob {
+                        ktype: ktype.to_string(),
                         label: format!("mita 试启动探活 ({})", spec.name),
                         bin,
                         args: vec!["run".into()],
@@ -3688,15 +3863,25 @@ async fn singbox_has_v2ray_api(
     dir: &Path,
     kernel_ids: Option<(u32, u32)>,
 ) -> bool {
-    let mut cmd = Command::new(bin);
-    cmd.arg("version")
-        .current_dir(dir)
-        .stdin(Stdio::null())
+    let env = vec![("PATH".to_string(), "/usr/sbin:/usr/bin:/sbin:/bin".to_string())];
+    let mut cmd = match kernel_privs::build_command(
+        "singbox",
+        bin,
+        dir,
+        &["version".to_string()],
+        &env,
+        kernel_ids,
+    ) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            warn!(%err, "failed to prepare sing-box version probe command");
+            return false;
+        }
+    };
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    crate::privs::clean_env_tokio(&mut cmd);
-    kernel_privs::configure_child(&mut cmd, kernel_ids);
     let output = timeout(Duration::from_secs(5), cmd.output()).await;
     match output {
         Ok(Ok(out)) => parse_singbox_version_tags(&String::from_utf8_lossy(&out.stdout)),
@@ -3868,7 +4053,7 @@ fn validate_kernel_dir_for_repair(dir: &Path, kernel_type: &str) -> Result<()> {
 /// (kernel-owned 0755; tmpfs, so missing is normal after reboot),
 /// ownership/modes, makes the two ancestors traverse-only (0711,
 /// same as prepare_permissions), then verifies the result.
-const KERNEL_REPAIR_SCRIPT: &str = r#"
+pub(crate) const KERNEL_REPAIR_SCRIPT: &str = r#"
 dir="$1"; owner="$2"; group="$3"; kuser="$4"; kgroup="$5"
 dmode="$6"; fmode="$7"; emode="$8"; agroup="$9"
 for n in "$owner" "$group" "$kuser" "$kgroup" "$agroup"; do
@@ -4071,9 +4256,9 @@ fn repair_kernel_dir_permissions(
         format!("{:o}", plan.exec_mode),
         plan.agent_gid.to_string(),
     ];
-    crate::root_helper::run_root_script_wait(
+    crate::root_helper::run_root_op_wait(
+        crate::root_helper::RootOp::KernelRepair,
         &format!("flyx-kernel-perm-{kernel_type}"),
-        KERNEL_REPAIR_SCRIPT,
         &args,
         Duration::from_secs(60),
     )
@@ -5006,6 +5191,7 @@ fn strip_v2ray_api_content(content: &str) -> Option<String> {
 }
 
 struct CheckJob {
+    ktype: String,
     label: String,
     bin: PathBuf,
     args: Vec<String>,
@@ -5069,19 +5255,20 @@ fn spawn_check(
     cwd: &Path,
     kernel_ids: Option<(u32, u32)>,
 ) -> Result<SpawnedCheck> {
-    let mut cmd = Command::new(&job.bin);
-    cmd.env_clear()
-        .envs(check_child_env(&job.env))
-        .args(&job.args)
-        .current_dir(cwd)
-        .kill_on_drop(true)
+    let env_map = check_child_env(&job.env);
+    let env: Vec<(String, String)> = env_map.into_iter().collect();
+    let mut cmd = kernel_privs::build_command(
+        &job.ktype,
+        &job.bin,
+        cwd,
+        &job.args,
+        &env,
+        kernel_ids,
+    )?;
+    cmd.kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // The check runs the (possibly brand-new) kernel binary: it
-    // gets exactly the kernel's privilege shaping, never the
-    // agent's identity.
-    kernel_privs::configure_child(&mut cmd, kernel_ids);
     let mut child = cmd
         .spawn()
         .with_context(|| format!("启动内核校验进程 {} 失败", job.label))?;
@@ -5097,9 +5284,7 @@ fn spawn_check(
 
 fn kill_check_group(child: &Child) {
     if let Some(pid) = child.id().filter(|&p| p > 0 && p <= i32::MAX as u32) {
-        unsafe {
-            libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
-        }
+        let _ = kernel_privs::signal_pid(pid, libc::SIGTERM, true);
     }
 }
 
@@ -5107,9 +5292,8 @@ async fn finish_check(mut spawned: SpawnedCheck) -> String {
     let _ = timeout(Duration::from_secs(2), spawned.child.wait()).await;
     if matches!(spawned.child.try_wait(), Ok(None)) {
         if let Some(pid) = spawned.child.id().filter(|&p| p > 0 && p <= i32::MAX as u32) {
-            unsafe {
-                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-            }
+            let _ = kernel_privs::signal_pid(pid, libc::SIGKILL, true);
+            let _ = kernel_privs::signal_pid(pid, libc::SIGKILL, false);
         }
         let _ = spawned.child.start_kill();
         let _ = timeout(Duration::from_secs(2), spawned.child.wait()).await;
@@ -5499,10 +5683,9 @@ async fn start_kernel_processes(k: &mut SupervisedKernel) -> Result<()> {
         } else {
             k.dir.join(&spec.bin)
         };
-        let mut cmd = Command::new(&exe);
-        cmd.env_clear();
         // Do not leak agent credentials (for example FLYX_SECRET) into
         // third-party kernel processes; preserve only generic runtime vars.
+        let mut env: Vec<(String, String)> = Vec::new();
         for key in [
             "PATH",
             "HOME",
@@ -5513,22 +5696,27 @@ async fn start_kernel_processes(k: &mut SupervisedKernel) -> Result<()> {
             "SSL_CERT_FILE",
             "SSL_CERT_DIR",
         ] {
-            if let Some(value) = std::env::var_os(key) {
-                cmd.env(key, value);
+            if let Some(value) = std::env::var_os(key).and_then(|v| v.to_str().map(str::to_string)) {
+                env.push((key.to_string(), value));
             }
         }
-        cmd.args(&spec.args)
-            .current_dir(&k.dir)
-            .kill_on_drop(true)
+        for (ek, ev) in &spec.env {
+            if ALLOWED_ENV_KEYS.contains(&ek.as_str()) {
+                env.push((ek.clone(), ev.clone()));
+            }
+        }
+        let mut cmd = kernel_privs::build_command(
+            &k.kernel_type,
+            &exe,
+            &k.dir,
+            &spec.args,
+            &env,
+            kernel_ids,
+        )?;
+        cmd.kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        kernel_privs::configure_child(&mut cmd, kernel_ids);
-        for (ek, ev) in &spec.env {
-            if ALLOWED_ENV_KEYS.contains(&ek.as_str()) {
-                cmd.env(ek, ev);
-            }
-        }
         let mut child = match cmd
             .spawn()
             .with_context(|| format!("启动进程 {} ({}) 失败", spec.name, exe.display()))
@@ -5822,21 +6010,30 @@ async fn probe_binary_version(
     let Some(args) = binary_version_args(kernel_type) else {
         return "unknown".to_string();
     };
-    let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .current_dir(dir)
-        .stdin(Stdio::null())
+    let env = vec![("PATH".to_string(), "/usr/sbin:/usr/bin:/sbin:/bin".to_string())];
+    let args_vec: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let mut cmd = match kernel_privs::build_command(kernel_type, bin, dir, &args_vec, &env, kernel_ids) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            warn!(%err, kernel = %kernel_type, "failed to prepare kernel version probe command");
+            return "unknown".to_string();
+        }
+    };
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         // Version banners go to stdout; an unread stderr pipe
         // could block a chatty binary until the timeout.
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    crate::privs::clean_env_tokio(&mut cmd);
-    kernel_privs::configure_child(&mut cmd, kernel_ids);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return "unknown".to_string(),
+    };
+    let pid = child.id().unwrap_or(0);
+    let stdout = child.stdout.take();
     let run = async {
-        let mut child = cmd.spawn().ok()?;
         let mut out = Vec::new();
-        if let Some(mut stdout) = child.stdout.take() {
+        if let Some(mut stdout) = stdout {
             let mut buf = [0u8; 4096];
             loop {
                 match stdout.read(&mut buf).await {
@@ -5851,12 +6048,21 @@ async fn probe_binary_version(
             }
         }
         let _ = child.wait().await;
-        Some(out)
+        out
     };
     match timeout(Duration::from_secs(2), run).await {
-        Ok(Some(bytes)) => parse_binary_version_output(&String::from_utf8_lossy(&bytes))
+        Ok(bytes) => parse_binary_version_output(&String::from_utf8_lossy(&bytes))
             .unwrap_or_else(|| "unknown".to_string()),
-        _ => "unknown".to_string(),
+        Err(_) => {
+            if pid > 0 {
+                let _ = kernel_privs::signal_pid(pid, libc::SIGKILL, true);
+                let _ = kernel_privs::signal_pid(pid, libc::SIGKILL, false);
+            }
+            // The timeout future was dropped, releasing its mutable
+            // borrow of `child`; reap it briefly so no zombie remains.
+            let _ = timeout(Duration::from_secs(2), child.wait()).await;
+            "unknown".to_string()
+        }
     }
 }
 
@@ -5910,9 +6116,7 @@ async fn stop_children(children: &mut Vec<Child>) {
     }
     for child in &drained {
         if let Some(pid) = child.id().filter(|&p| p > 0 && p <= i32::MAX as u32) {
-            unsafe {
-                libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
-            }
+            let _ = kernel_privs::signal_pid(pid, libc::SIGTERM, true);
         }
     }
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -5927,9 +6131,8 @@ async fn stop_children(children: &mut Vec<Child>) {
                 continue;
             }
             if let Some(pid) = pid_opt {
-                unsafe {
-                    libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-                }
+                let _ = kernel_privs::signal_pid(pid, libc::SIGKILL, true);
+                let _ = kernel_privs::signal_pid(pid, libc::SIGKILL, false);
             }
             let _ = child.start_kill();
             let _ = timeout(Duration::from_secs(5), child.wait()).await;
@@ -7321,6 +7524,7 @@ mod tests {
             std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let job = |bin: &Path| CheckJob {
+            ktype: "xray".into(),
             label: "probe".into(),
             bin: bin.to_path_buf(),
             args: vec![],
@@ -7347,6 +7551,10 @@ mod tests {
             // the AsAgent path is what this exercises.
             return;
         }
+        // Unprivileged test runners have neither the setuid helper
+        // nor ambient CAP_SETUID, so explicitly opt in to the
+        // AsAgent path that this test exercises.
+        std::env::set_var("FLYX_ALLOW_KERNEL_AS_AGENT", "1");
         let data = staged_test_dir("apply");
         let kdir = data.join("kernels").join("xray");
         std::fs::create_dir_all(&kdir).unwrap();

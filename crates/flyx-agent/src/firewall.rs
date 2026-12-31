@@ -29,6 +29,28 @@ use tracing::{info, warn};
 
 const FLYX_FW_DELETE_SCRIPT: &str = "table inet flyx_fw {}\ndelete table inet flyx_fw\n";
 
+pub(crate) const FIREWALL_TAKEOVER_SCRIPT: &str = r#"set -eu
+target="$1"
+case "$target" in
+  ufw)
+    if command -v ufw >/dev/null 2>&1; then
+      ufw --force disable
+    fi
+    if systemctl list-unit-files ufw.service >/dev/null 2>&1; then
+      systemctl disable --now ufw
+    fi
+    ;;
+  firewalld)
+    if systemctl list-unit-files firewalld.service >/dev/null 2>&1; then
+      systemctl disable --now firewalld
+    fi
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+"#;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PersistedFirewallState {
     #[serde(default)]
@@ -344,7 +366,7 @@ impl FirewallManager {
                 (firewalld_installed && systemd_unit_active("firewalld")) || has_firewalld_table;
 
             let is_root = unsafe { libc::geteuid() } == 0;
-            let can_takeover = is_root || crate::root_helper::systemd_unit().is_some();
+            let can_takeover = is_root || crate::root_helper::root_helper_available();
             // A failed early-restore unit means the boot window
             // before the agent started was fail-open; surface it
             // until the operator resets the unit state.
@@ -1627,34 +1649,12 @@ impl FirewallManager {
             }
         }
 
-        const TAKEOVER_SCRIPT: &str = r#"set -eu
-target="$1"
-case "$target" in
-  ufw)
-    if command -v ufw >/dev/null 2>&1; then
-      ufw --force disable
-    fi
-    if systemctl list-unit-files ufw.service >/dev/null 2>&1; then
-      systemctl disable --now ufw
-    fi
-    ;;
-  firewalld)
-    if systemctl list-unit-files firewalld.service >/dev/null 2>&1; then
-      systemctl disable --now firewalld
-    fi
-    ;;
-  *)
-    exit 2
-    ;;
-esac
-"#;
-
         let target_arg = target_norm.clone();
         let script_result = tokio::task::spawn_blocking(move || -> Result<()> {
             let is_root = unsafe { libc::geteuid() } == 0;
             if is_root {
                 let mut cmd = std::process::Command::new("/bin/sh");
-                cmd.args(["-c", TAKEOVER_SCRIPT, "sh", &target_arg])
+                cmd.args(["-c", FIREWALL_TAKEOVER_SCRIPT, "sh", &target_arg])
                     .env_clear()
                     .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
                 let out = output_with_timeout(&mut cmd, Duration::from_secs(30))
@@ -1664,11 +1664,10 @@ esac
                 }
                 Ok(())
             } else {
-                crate::root_helper::run_root_script_wait_with_caps(
+                crate::root_helper::run_root_op_wait(
+                    crate::root_helper::RootOp::FirewallTakeover,
                     "flyx-fw-takeover",
-                    TAKEOVER_SCRIPT,
                     [target_arg.as_str()],
-                    "CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_OVERRIDE CAP_KILL",
                     Duration::from_secs(30),
                 )
             }

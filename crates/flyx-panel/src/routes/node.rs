@@ -1960,8 +1960,9 @@ const FW_EARLY_UNIT: &str = include_str!("../../../../scripts/flyx-fw-early.serv
 /// Build the panel one-click agent install script.
 ///
 /// Fresh installs get the canonical non-root unit (User=flyx-agent,
-/// AmbientCapabilities, full bounding set incl. CAP_CHOWN, sysctl
-/// tune file, full sandbox). Re-running it on a legacy root-form
+/// network-only AmbientCapabilities, bounding set for the setuid root
+/// helper, sysctl tune file, full sandbox) plus the root-owned 4750
+/// helper binary installed from the verified agent binary. Re-running it on a legacy root-form
 /// node is the migration path: users are created first (aborting
 /// untouched if that fails), the current unit/config/binary/tune
 /// files (99-zz-flyx-tune.conf and legacy 99-flyx-tune.conf) are
@@ -2020,6 +2021,8 @@ verify_signed_release() {{
 }}
 
 BIN_PATH="/usr/local/bin/flyx-agent"
+HELPER_DIR="/usr/local/lib/flyx"
+HELPER_PATH="$HELPER_DIR/flyx-agent-helper"
 CFG_DIR="/etc/flyx-agent"
 DATA_DIR="/var/lib/flyx-agent"
 UNIT_PATH="/etc/systemd/system/flyx-agent.service"
@@ -2399,6 +2402,7 @@ chmod 700 "$BACKUP_DIR"
 HAD_UNIT=0
 HAD_CONFIG=0
 HAD_BINARY=0
+HAD_HELPER=0
 HAD_TUNE=0
 HAD_LEGACY_TUNE=0
 WAS_ACTIVE=0
@@ -2406,6 +2410,7 @@ MIGRATION_STARTED=0
 if [ -f "$UNIT_PATH" ]; then cp -a "$UNIT_PATH" "$BACKUP_DIR/flyx-agent.service"; HAD_UNIT=1; fi
 if [ -f "$CFG_DIR/config.json" ]; then cp -a "$CFG_DIR/config.json" "$BACKUP_DIR/config.json"; HAD_CONFIG=1; fi
 if [ -f "$BIN_PATH" ]; then cp -a "$BIN_PATH" "$BACKUP_DIR/flyx-agent"; HAD_BINARY=1; fi
+if [ -f "$HELPER_PATH" ]; then cp -a "$HELPER_PATH" "$BACKUP_DIR/flyx-agent-helper"; HAD_HELPER=1; fi
 if [ -f "$TUNE_PATH" ]; then cp -a "$TUNE_PATH" "$BACKUP_DIR/99-zz-flyx-tune.conf"; HAD_TUNE=1; fi
 if [ -f "$LEGACY_TUNE_PATH" ]; then cp -a "$LEGACY_TUNE_PATH" "$BACKUP_DIR/99-flyx-tune.conf"; HAD_LEGACY_TUNE=1; fi
 if systemctl is-active --quiet flyx-agent 2>/dev/null; then WAS_ACTIVE=1; fi
@@ -2421,6 +2426,14 @@ rollback_install() {{
   echo "安装/迁移失败，正在回滚到安装前状态…" >&2
   systemctl stop flyx-agent >/dev/null 2>&1
   if [ "$HAD_BINARY" = 1 ]; then cp -a "$BACKUP_DIR/flyx-agent" "$BIN_PATH"; else rm -f "$BIN_PATH"; fi
+  if [ "$HAD_HELPER" = 1 ]; then
+    mkdir -p "$HELPER_DIR"
+    cp -a "$BACKUP_DIR/flyx-agent-helper" "$HELPER_PATH"
+    chown root:flyx-agent "$HELPER_PATH" 2>/dev/null || true
+    chmod 4750 "$HELPER_PATH" 2>/dev/null || true
+  else
+    rm -f "$HELPER_PATH"
+  fi
   if [ "$HAD_UNIT" = 1 ]; then cp -a "$BACKUP_DIR/flyx-agent.service" "$UNIT_PATH"; else rm -f "$UNIT_PATH"; fi
   mkdir -p "$CFG_DIR" "$DATA_DIR" /etc/sysctl.d
   if [ "$HAD_CONFIG" = 1 ]; then cp -a "$BACKUP_DIR/config.json" "$CFG_DIR/config.json"; else rm -f "$CFG_DIR/config.json"; fi
@@ -2538,6 +2551,18 @@ fi
 chown_tree_excluding_acme flyx-agent:flyx-agent "$CFG_DIR" "$DATA_DIR"
 chmod 600 "$CFG_DIR/config.json"
 
+# Install the fixed-opcode setuid root helper from the verified agent
+# binary. The agent itself holds no ambient CAP_SETUID/CAP_SETGID/
+# CAP_CHOWN/CAP_KILL; root operations go through this root-owned
+# 4750 binary (validators and fixed scripts compiled in).
+install -d -m 0755 -o root -g root "$HELPER_DIR"
+_helper_tmp="$(mktemp "$HELPER_DIR/.flyx-agent-helper.XXXXXX")" || exit 1
+if ! ( cp "$BIN_PATH" "$_helper_tmp" && chown root:flyx-agent "$_helper_tmp" && chmod 4750 "$_helper_tmp" && mv -f "$_helper_tmp" "$HELPER_PATH" ); then
+  rm -f "$_helper_tmp"
+  echo "安装 setuid root helper 失败: $HELPER_PATH" >&2
+  exit 1
+fi
+
 cat > "$UNIT_PATH" <<'FLYX_AGENT_UNIT_EOF'
 {agent_unit}FLYX_AGENT_UNIT_EOF
 chmod 644 "$UNIT_PATH"
@@ -2565,18 +2590,33 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
     MAIN_PID="$(systemctl show -p MainPID --value flyx-agent 2>/dev/null || echo 0)"
     if [ -n "$MAIN_PID" ] && [ "$MAIN_PID" != 0 ] && [ -r "/proc/$MAIN_PID/status" ]; then
       RUN_UID="$(awk '/^Uid:/ {{print $2}}' "/proc/$MAIN_PID/status")"
-      # Ambient caps must actually be held (CHOWN KILL SETGID SETUID
-      # NET_BIND_SERVICE NET_ADMIN NET_RAW): a drop-in overriding
-      # AmbientCapabilities= would pass the uid check alone.
+      # Ambient caps must be exactly NET_BIND_SERVICE NET_ADMIN
+      # NET_RAW (no SETUID/SETGID/CHOWN/KILL; a permissive drop-in
+      # must not pass), and the setuid helper must be present
+      # root:flyx-agent mode 4750.
       CAP_AMB="$(awk '/^CapAmb:/ {{print $2}}' "/proc/$MAIN_PID/status")"
-      REQUIRED_CAPS=$(( (1<<0) | (1<<5) | (1<<6) | (1<<7) | (1<<10) | (1<<12) | (1<<13) ))
-      if [ "$RUN_UID" = "$AGENT_UID" ] && [ -n "$CAP_AMB" ] && [ $((16#$CAP_AMB & REQUIRED_CAPS)) -eq $REQUIRED_CAPS ]; then VERIFY_OK=1; break; fi
+      CAP_PRM="$(awk '/^CapPrm:/ {{print $2}}' "/proc/$MAIN_PID/status")"
+      CAP_EFF="$(awk '/^CapEff:/ {{print $2}}' "/proc/$MAIN_PID/status")"
+      REQUIRED_CAPS=$(( (1<<10) | (1<<12) | (1<<13) ))
+      HELPER_OK=0
+      if [ -f "$HELPER_PATH" ] && [ ! -L "$HELPER_PATH" ] \
+        && [ "$(stat -c %u "$HELPER_PATH" 2>/dev/null)" = "0" ] \
+        && [ "$(stat -c %g "$HELPER_PATH" 2>/dev/null)" = "$(id -g flyx-agent)" ] \
+        && [ "$(stat -c %a "$HELPER_PATH" 2>/dev/null)" = "4750" ]; then
+        HELPER_OK=1
+      fi
+      if [ "$RUN_UID" = "$AGENT_UID" ] && [ -n "$CAP_AMB" ] && [ -n "$CAP_PRM" ] && [ -n "$CAP_EFF" ] \
+        && [ $((16#$CAP_AMB)) -eq $REQUIRED_CAPS ] \
+        && [ $((16#$CAP_PRM)) -eq $REQUIRED_CAPS ] \
+        && [ $((16#$CAP_EFF)) -eq $REQUIRED_CAPS ] && [ "$HELPER_OK" = 1 ]; then VERIFY_OK=1; break; fi
     fi
   fi
   sleep 1
 done
 if [ "$VERIFY_OK" != 1 ]; then
   echo "flyx-agent 未以 flyx-agent 用户正常启动，请查看: journalctl -u flyx-agent -n 50" >&2
+  echo "检查: 进程应以 flyx-agent 运行且仅有 NET_BIND_SERVICE NET_ADMIN NET_RAW ambient capabilities；" >&2
+  echo "      $HELPER_PATH 必须存在且为 root:flyx-agent 4750 的 setuid helper。" >&2
   exit 1
 fi
 echo "flyx-agent 已安装并启动（以 flyx-agent 用户运行）！"
@@ -4403,12 +4443,16 @@ mod upgrade_tests {
             "User=flyx-agent",
             "Group=flyx-agent",
             "SupplementaryGroups=flyx-kernel",
-            "AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_CHOWN CAP_KILL",
-            "CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_CHOWN CAP_KILL",
+            "AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE",
+            "CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_KILL CAP_DAC_OVERRIDE",
+            "NoNewPrivileges=no",
             "ProtectKernelLogs=yes",
             "ProtectControlGroups=yes",
             "RestrictNamespaces=yes",
             "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK",
+            // Missing cross-service dirs must not fail namespace setup on
+            // node-only / panel-only hosts (`-` prefix makes them ignored).
+            "InaccessiblePaths=-/etc/flyx-panel -/var/lib/flyx-panel",
             "SystemCallFilter=@system-service setuid setgid setgroups capset prctl",
             // Tune file renamed to 99-zz- (sorts after
             // 99-sysctl.conf); legacy path stays listed, both
@@ -4456,8 +4500,15 @@ mod upgrade_tests {
             "检测到 systemd drop-in",
             // Config rewrite warns about local-policy loss.
             "本地策略字段会丢失",
-            // Verify checks ambient caps, not just uid.
+            // Verify checks ambient/permitted/effective caps and the
+            // root-owned setuid helper, not just uid.
             "CapAmb:",
+            "CapPrm:",
+            "CapEff:",
+            "HELPER_PATH=\"$HELPER_DIR/flyx-agent-helper\"",
+            "install -d -m 0755 -o root -g root \"$HELPER_DIR\"",
+            "chmod 4750 \"$_helper_tmp\"",
+            "HELPER_OK=1",
             "trap on_exit EXIT",
             "MIGRATION_STARTED=1",
             // Tune rename: new 99-zz- path is canonical, legacy

@@ -18,7 +18,7 @@ PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
 # Panel compromise must not reach agent node secrets/config/state.
-InaccessiblePaths=/etc/flyx-agent /var/lib/flyx-agent
+InaccessiblePaths=-/etc/flyx-agent -/var/lib/flyx-agent
 ProtectProc=invisible
 PrivateDevices=yes
 ProtectKernelTunables=yes

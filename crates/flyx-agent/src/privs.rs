@@ -1,21 +1,25 @@
 //! Child-process privilege hardening shared by kernel, helper and
 //! smoke-test execution paths.
 //!
-//! The systemd unit grants the agent ambient capabilities
-//! (CAP_SETUID/SETGID/CHOWN/KILL/NET_ADMIN/...). Ambient capabilities
-//! survive execve, so any binary the agent executes directly would
-//! inherit the whole set and could `setuid(0)`. Every child must
-//! therefore have its ambient/permitted/effective/inheritable sets
-//! converged in pre_exec, before exec, to the minimum its work
+//! The shipped systemd unit grants the agent only network-related
+//! ambient capabilities (CAP_NET_ADMIN/CAP_NET_RAW/
+//! CAP_NET_BIND_SERVICE). Ambient capabilities survive execve, so any
+//! binary the agent executes directly would inherit them; every child
+//! must therefore have its ambient/permitted/effective/inheritable
+//! sets converged in pre_exec, before exec, to the minimum its work
 //! needs: trusted system helpers keep only the mask their call site
-//! declares (see [`ChildPrivs::Helper`]), third-party binaries keep
-//! at most CAP_NET_BIND_SERVICE or nothing, and smoke tests drop to
+//! declares (see [`ChildPrivs::Helper`]), third-party binaries keep at
+//! most CAP_NET_BIND_SERVICE or nothing, and smoke tests drop to
 //! nobody. NO_NEW_PRIVS is always set, so neither setuid/file-cap
 //! files nor the root-uid execve special case can grant back
 //! capabilities that were converged away (the bounding set is left
 //! alone: dropping from it needs CAP_SETPCAP, which the unit
 //! deliberately does not grant, and NO_NEW_PRIVS already blocks
-//! execve from re-raising permitted from it).
+//! execve from re-raising permitted from it). The legacy
+//! `HelperAsRoot`/`become_root` path remains only for root-run agents
+//! and old units that still carry ambient CAP_SETUID/CAP_SETGID; the
+//! shipped unit uses the fixed-opcode setuid helper in
+//! `root_helper.rs` instead.
 
 use std::path::PathBuf;
 
@@ -211,19 +215,40 @@ mod linux {
         Ok(())
     }
 
-    /// Become root using the ambient CAP_SETGID/CAP_SETUID the unit
-    /// grants. Must run *before* any capability convergence:
-    /// clearing ambient/permitted first would drop exactly the
-    /// capabilities setgid(0)/setuid(0) need. setgid first, while
-    /// CAP_SETGID is still held; the gid change does not alter the
-    /// permitted set, so CAP_SETUID remains for setuid(0). No-op
-    /// when already root; EPERM when the capabilities are absent,
-    /// which callers treat as "privileged helper unavailable".
+    /// Become root using CAP_SETGID/CAP_SETUID (the helper's bounding
+    /// set or the legacy unit's ambient caps). Must run *before* any
+    /// capability convergence: clearing ambient/permitted first would
+    /// drop exactly the capabilities setresgid/setresuid(0,0,0) need.
+    /// Normalizes real/effective/saved IDs and clears supplementary
+    /// groups (the caller's supplementary groups must not survive into
+    /// the root transient-unit client). EPERM when the capabilities
+    /// are absent, which callers treat as "privileged helper
+    /// unavailable".
     pub fn become_root() -> std::io::Result<()> {
         unsafe {
-            if libc::geteuid() != 0
-                && (libc::setgid(0) != 0 || libc::setuid(0) != 0 || libc::geteuid() != 0)
+            // Skip id transitions that are already no-ops so a
+            // capability-restricted root agent (euid/uid 0, empty
+            // supplementary groups) does not need SETUID/SETGID in
+            // its bounding set just to run a root transient unit.
+            let ngroups = libc::getgroups(0, std::ptr::null_mut());
+            if ngroups > 0 && libc::setgroups(0, std::ptr::null::<libc::gid_t>()) != 0 {
+                return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+            }
+            let (mut rg, mut eg, mut sg) = (0, 0, 0);
+            if libc::getresgid(&mut rg, &mut eg, &mut sg) != 0
+                || (rg != 0 || eg != 0 || sg != 0)
+                    && libc::setresgid(0, 0, 0) != 0
             {
+                return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+            }
+            let (mut ru, mut eu, mut su) = (0, 0, 0);
+            if libc::getresuid(&mut ru, &mut eu, &mut su) != 0
+                || (ru != 0 || eu != 0 || su != 0)
+                    && libc::setresuid(0, 0, 0) != 0
+            {
+                return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+            }
+            if libc::geteuid() != 0 || libc::getuid() != 0 {
                 return Err(std::io::Error::from_raw_os_error(libc::EPERM));
             }
         }
@@ -249,6 +274,96 @@ mod linux {
         }
         Ok(())
     }
+}
+
+/// Execute `exe` in the current process after dropping to the
+/// dedicated per-kernel uid/gid exactly like `configure_child`,
+/// used by the privileged setuid root helper (`kernel-exec` op).
+/// Runs in the helper process itself so the parent agent still
+/// supervises a single child pid (the helper image is replaced by
+/// the kernel via execve). Must be called with euid 0 and the
+/// helper's bounding set containing CAP_SETUID/CAP_SETGID; never
+/// returns on success.
+#[cfg(target_os = "linux")]
+pub fn exec_kernel_process(
+    uid: u32,
+    gid: u32,
+    exe: &std::path::Path,
+    args: &[String],
+    env: &[(String, String)],
+    cwd: &std::path::Path,
+) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::os::unix::fs::PermissionsExt;
+    if uid == 0 || gid == 0 {
+        return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+    }
+    if unsafe { libc::geteuid() } != 0 {
+        return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+    }
+    let meta = std::fs::symlink_metadata(exe)?;
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.permissions().mode() & 0o111 == 0
+    {
+        return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+    }
+    unsafe {
+        libc::umask(0o077);
+        if libc::setpgid(0, 0) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    linux::set_rlimit(libc::RLIMIT_NOFILE, 65_536)?;
+    linux::set_rlimit(libc::RLIMIT_NPROC, 4_096)?;
+    linux::set_rlimit(libc::RLIMIT_FSIZE, 512 * 1024 * 1024)?;
+    linux::set_rlimit(libc::RLIMIT_CORE, 0)?;
+    std::env::set_current_dir(cwd)?;
+    let parent_pid = unsafe { libc::getppid() };
+    let keep_mask = if permitted_caps() & (1u64 << CAP_NET_BIND_SERVICE) != 0 {
+        1u64 << CAP_NET_BIND_SERVICE
+    } else {
+        0
+    };
+    linux::clear_ambient()?;
+    linux::set_keepcaps()?;
+    linux::drop_to(uid, gid)?;
+    linux::capset_mask(keep_mask)?;
+    if keep_mask != 0 {
+        linux::raise_ambient(CAP_NET_BIND_SERVICE)?;
+    }
+    // Set after the credential change: a credential transition can
+    // clear PR_SET_PDEATHSIG, and the kernel must still be signalled
+    // if the agent dies.
+    unsafe {
+        if libc::prctl(
+            libc::PR_SET_PDEATHSIG,
+            libc::SIGTERM as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        ) != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        if parent_pid != 0 && libc::getppid() != parent_pid {
+            return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+        }
+    }
+    linux::set_no_new_privs()?;
+    // Rust ignores SIGPIPE process-wide at startup; restore the
+    // default for the exec'd third-party kernel (std's spawn path
+    // resets it, direct execve does not).
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(args).env_clear();
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let err = cmd.exec();
+    Err(err)
 }
 
 /// What a child process may keep across exec.
@@ -372,7 +487,23 @@ fn apply_child_privs(mode: ChildPrivs, plan: ChildPlan) -> std::io::Result<()> {
             linux::set_rlimit(libc::RLIMIT_FSIZE, 16 * 1024 * 1024)?;
             linux::set_rlimit(libc::RLIMIT_CORE, 0)?;
             linux::set_rlimit(libc::RLIMIT_CPU, 30)?;
-            linux::set_no_new_privs()
+            linux::set_no_new_privs()?;
+            // Untrusted candidate: die with the parent (helper or
+            // agent) even if the helper is SIGKILLed on timeout.
+            // Set after the credential change, which would clear it.
+            if unsafe {
+                libc::prctl(
+                    libc::PR_SET_PDEATHSIG,
+                    libc::SIGKILL as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                )
+            } != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
         }
     }
 }
@@ -478,7 +609,11 @@ mod tests {
         assert_ne!(gid, 0);
     }
 
-    /// The unit's ambient set (scripts/flyx-agent.service).
+    /// Synthetic capability set used to exercise masking. The shipped
+    /// unit's ambient set is only the network caps; the legacy unit
+    /// and the setuid root helper's bounding set also carry identity
+    /// and cleanup caps, which this covers so helper plans prove they
+    /// are stripped.
     const UNIT_CAPS: u64 = MASK_NET_ADMIN
         | MASK_NET_RAW
         | (1u64 << CAP_NET_BIND_SERVICE)

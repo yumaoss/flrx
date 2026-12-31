@@ -40,7 +40,7 @@ use tracing::{debug, error, info, warn};
 /// still-enabled flyx-fw-early.service would resurrect any
 /// fragment a later install writes before the operator
 /// re-enables the firewall (FW-01).
-const UNINSTALL_ROOT_SCRIPT: &str = r#"set -eu
+pub(crate) const UNINSTALL_ROOT_SCRIPT: &str = r#"set -eu
 u="$1"
 case "$u" in
   *.service) ;;
@@ -1393,9 +1393,9 @@ async fn dispatch_command(
                     .unwrap_or_else(|| "flyx-agent.service".to_string());
                 let is_root = unsafe { libc::geteuid() } == 0;
                 if !is_root {
-                    if crate::root_helper::spawn_root_script(
+                    if crate::root_helper::spawn_root_op(
+                        crate::root_helper::RootOp::Uninstall,
                         "flyx-agent-uninstall",
-                        UNINSTALL_ROOT_SCRIPT,
                         [unit.as_str()],
                     )
                     .is_ok()
