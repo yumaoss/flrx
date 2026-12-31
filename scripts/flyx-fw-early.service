@@ -1,10 +1,19 @@
 [Unit]
 Description=FLYX host firewall early restore (confirmed plan, before network)
 DefaultDependencies=no
-Before=network-pre.target
+# DefaultDependencies=no also drops the implicit local-fs
+# ordering: without After/RequiresMountsFor, a separate /var
+# partition may not be mounted yet when this runs and
+# ConditionPathExists then silently skips the unit (no
+# protection, no failed state). Installers rewrite
+# /var/lib/flyx-agent to the agent data dir when it differs
+# from the default (both the path condition and the mount
+# requirement follow).
+After=local-fs.target
+RequiresMountsFor=/var/lib/flyx-agent
+Before=network-pre.target shutdown.target
 Wants=network-pre.target
-# Installers rewrite /var/lib/flyx-agent to the agent data dir
-# when it differs from the default.
+Conflicts=shutdown.target
 ConditionPathExists=/var/lib/flyx-agent/firewall-early.nft
 
 [Service]

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **防火墙审计修复 Batch 1（锁死与核心规则安全，行为变化）**：清除/卸载宿主防火墙时同时删除开机早期片段 `firewall-early.nft` 并在卸载时禁用 `flyx-fw-early.service`，已删除的 drop 策略不再于重启后复活。per-source 限流与 ICMP echo 的动态 set 加 `timeout` 并改 `update @set`（second/ICMP 1m、minute 5m、hour 2h），伪造源填满 65535 条后不再永久 fail-open。来源 CIDR 拒绝 `/0`（任意来源请留空；全部协议 any 规则必须限制具体网段）——**存量配置若写了 `0.0.0.0/0`/`::/0`，升级后同步会报错并保留旧规则，需改为空来源或具体网段后重新应用**；警告与 SSH 防锁死检查同时把存量 `/0` 按任意来源计。用户自定义规则（drop 黑名单、SSH 限流）改在 DNAT mark 放行之前判定，本机转发/同机 DNAT 不再绕过；重定向放行加 `ct state new`，来源解析为空的转发不再生成空 prerouting 链与 mark 放行。转发 `allowed_sources` 重叠 CIDR（如 `10.0.0.0/24` + `10.0.0.5`）渲染前合并，不再因 nft `conflicting intervals` 整表应用失败。`flyx-fw-early.service` 补 `After=local-fs.target`/`RequiresMountsFor=`/`Conflicts=shutdown.target`，独立 `/var` 分区未挂载时不再静默跳过；agent 自升级成功后自动补装/启用该 unit（存量节点无需再重跑安装脚本），已确认开启防火墙但 unit 未启用时探针明示告警。规则名花括号不再进入 nft comment 且 listing 解析剥离引号串，含 `{`/`}` 的规则名不再致盲自愈/篡改检查
+- **SSH 认证判定收紧（行为变化）**：`sshd -T` 解析认 OpenSSH <8.7 的 `challengeresponseauthentication` 拼写；回退解析中 `ChallengeResponseAuthentication` 与 `KbdInteractiveAuthentication` 取值冲突时按密码开启判，不再凭 `no` 一侧误判 key-only。`Match all` 按覆盖全局的 Match 块处理（其内开启密码/Include 覆盖全局 `no`、非 Match 指令非法），不再当作回到全局作用域静默丢弃——仅靠 `Match all` 内 `no` 关密码的配置回退判定不再确判 key-only（`sshd -T` 正常时不受影响）
+
 ## v4.3.38 (2026-12-31)
 
 - **升级动作清单**：纯界面版，先升面板、浏览器硬刷新一次即可；agent 同版升级可随一键升级一起做（不升不影响本版界面）。打开防火墙面板时未确认风险警告弹汇总窗，点「全部已知悉」一次确认本机全部，之后收起为一行弱提示
