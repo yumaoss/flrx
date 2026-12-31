@@ -47,6 +47,10 @@ case "$u" in
   *) exit 2 ;;
 esac
 systemctl disable flyx-fw-early.service 2>/dev/null || true
+systemctl disable flyx-agent-rootd.service 2>/dev/null || true
+# Give the daemon time to return its response before stopping the
+# agent (and, via PartOf, itself).
+sleep 1
 systemctl disable --now "$u"
 "#;
 
@@ -1498,6 +1502,11 @@ mod tests {
         assert!(
             UNINSTALL_ROOT_SCRIPT
                 .contains("systemctl disable flyx-fw-early.service"),
+            "{UNINSTALL_ROOT_SCRIPT}"
+        );
+        assert!(
+            UNINSTALL_ROOT_SCRIPT
+                .contains("systemctl disable flyx-agent-rootd.service"),
             "{UNINSTALL_ROOT_SCRIPT}"
         );
     }

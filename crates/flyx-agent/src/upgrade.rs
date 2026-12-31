@@ -26,26 +26,30 @@
 //! let alone copied several times over.
 //!
 //! Sandbox caveat: the shipped systemd unit runs the agent as the
-//! unprivileged `flyx-agent` user with `ProtectSystem=strict` and
-//! without CAP_SETUID, so `/usr/local/bin` is read-only inside the
-//! namespace. The verified binary is staged under `<data_dir>/upgrade/`
-//! and handed to the setuid root helper (fixed `persist` opcode,
-//! fixed target path, binary streamed to the transient script over
-//! stdin so an agent-writable path cannot be symlink-raced); the
+//! unprivileged `flyx-agent` user with `ProtectSystem=strict`,
+//! `NoNewPrivileges=yes` and no identity capabilities, so
+//! `/usr/local/bin` is read-only inside the namespace. The verified
+//! binary is staged under `<data_dir>/upgrade/` and handed to the root
+//! daemon (or legacy setuid helper) through the fixed `persist`
+//! opcode and path, with the binary streamed to the transient root
+//! script over stdin so an agent-writable path cannot be symlink-raced; the
 //! script re-verifies SHA-256 and atomically installs it over the
 //! install path keeping a `.bak` for rollback; the service restart
 //! then runs the new binary persistently. Only when that privileged
-//! path is unavailable (no systemd-run / no setuid helper and no
-//! legacy CAP_SETUID) does the agent fall back to exec'ing the
+//! path is unavailable (no systemd-run / no root daemon and no helper)
+//! does the agent fall back to exec'ing the
 //! staged binary, with a response message saying plainly that a
 //! service restart would revert until an operator installs it in place.
-//! The setuid helper copy is refreshed by the helper's
-//! `persist-release` opcode: the helper independently verifies the
-//! signed checksums, archive hash and archive-inner binary hash
-//! before installing the same verified bytes to both the main binary
-//! and `/usr/local/lib/flyx/flyx-agent-helper`. Older helpers without
-//! that opcode fall back to main-binary-only persist (with a warning),
-//! so a one-time installer rerun is needed when migrating from them.
+//! The privileged counterpart is refreshed by the `persist-release`
+//! opcode: the root daemon (or legacy setuid helper) independently
+//! verifies the signed checksums, archive hash and archive-inner
+//! binary hash before installing the same verified bytes to both the
+//! main binary and `/usr/local/lib/flyx/flyx-agent-rootd` (0700, or
+//! the legacy helper 4750). Older helpers without that opcode fall
+//! back to main-binary-only persist (with a warning), so a one-time
+//! installer rerun is needed when migrating from them. The rootd
+//! service has `PartOf=flyx-agent.service`, so the agent restart also
+//! reloads the refreshed daemon.
 
 use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
@@ -693,7 +697,7 @@ fn copy_capped(reader: &mut impl Read, writer: &mut impl Write, cap: u64) -> Res
 
 /// Files proving an upgrade candidate came from a signed release
 /// archive. They live in the agent-owned data dir and are passed to
-/// the setuid helper's persist-release op, which independently
+/// the root daemon/helper's persist-release op, which independently
 /// verifies the signature, archive hash and inner binary hash.
 struct ReleaseProof {
     asset: String,
@@ -1051,6 +1055,24 @@ impl Drop for TempDirGuard {
 }
 
 fn smoke_test_binary(path: &Path, expected: Option<&str>) -> Result<()> {
+    // Root daemon mode (shipped unit): the agent has no CAP_KILL and
+    // its /tmp is private, so the daemon copies the candidate into its
+    // own nobody-executable temp dir, runs `--version` with a timeout
+    // and returns the capped output.
+    if unsafe { libc::geteuid() } != 0 && crate::root_daemon::socket_available() {
+        let smoke_copy = stage_copy(path, &staging_dir(), ".smoke-", MAX_BACKUP_BYTES)
+            .context("暂存冒烟测试候选二进制失败")?;
+        let text = crate::root_daemon::smoke_run(smoke_copy.path())?;
+        if let Some(version) = expected {
+            if !text.contains(version) {
+                bail!(
+                    "新版 agent 版本不符：期望 v{version}，--version 输出为「{}」，拒绝安装",
+                    text.trim().chars().take(200).collect::<String>()
+                );
+            }
+        }
+        return Ok(());
+    }
     // The candidate is untrusted until installed: run it dropped to
     // nobody with all capabilities cleared, NO_NEW_PRIVS, cleared
     // environment and rlimits, so a malicious/poisoned binary cannot
@@ -1318,7 +1340,7 @@ fn persist_target(exe: &Path, staging: &Path) -> Option<PathBuf> {
 /// symlinks, backs the current target up to `<target>.bak` with a
 /// hash sidecar, then atomically installs 0755 and re-verifies.
 pub(crate) const PERSIST_SCRIPT: &str = r#"
-staged="$1"; target="$2"; expected="$3"; update_helper="${4:-no}"
+staged="$1"; target="$2"; expected="$3"; update_kind="${4:-no}"
 helper_tmp=""
 cleanup_helper_tmp() { if [ -n "$helper_tmp" ]; then rm -f "$helper_tmp"; fi; }
 trap cleanup_helper_tmp 0
@@ -1347,17 +1369,22 @@ fi
 chmod 755 "$tmp" || { rm -f "$tmp"; exit 15; }
 installed=$(sha256sum "$tmp" 2>/dev/null | awk '{print $1}')
 [ "$installed" = "$expected" ] || { rm -f "$tmp"; exit 16; }
-# Signed-release self-update also refreshes the setuid root helper
-# from the same verified bytes (root-owned 4750 root:flyx-agent).
-if [ "$update_helper" = "yes" ]; then
-  helper=/usr/local/lib/flyx/flyx-agent-helper
-  helper_dir=/usr/local/lib/flyx
-  [ -d "$helper_dir" ] && [ ! -L "$helper_dir" ] || { rm -f "$tmp"; exit 18; }
-  [ ! -L "$helper" ] || { rm -f "$tmp"; exit 18; }
-  helper_tmp=$(mktemp "$helper_dir/.flyx-agent-helper.XXXXXX") || { rm -f "$tmp"; exit 18; }
+# Signed-release self-update also refreshes the privileged counterpart
+# from the same verified bytes: legacy setuid helper (root:flyx-agent
+# 4750) or root daemon copy (root:root 0755).
+if [ "$update_kind" != "no" ] && [ -n "$update_kind" ]; then
+  case "$update_kind" in
+    helper|yes) update_dest=/usr/local/lib/flyx/flyx-agent-helper; update_owner=root:flyx-agent; update_mode=4750 ;;
+    daemon) update_dest=/usr/local/lib/flyx/flyx-agent-rootd; update_owner=root:root; update_mode=0700 ;;
+    *) rm -f "$tmp"; exit 18 ;;
+  esac
+  update_dir=$(dirname "$update_dest")
+  [ -d "$update_dir" ] && [ ! -L "$update_dir" ] || { rm -f "$tmp"; exit 18; }
+  [ ! -L "$update_dest" ] || { rm -f "$tmp"; exit 18; }
+  helper_tmp=$(mktemp "$update_dir/.flyx-update.XXXXXX") || { rm -f "$tmp"; exit 18; }
   cp "$tmp" "$helper_tmp" || { rm -f "$tmp"; exit 18; }
-  chown root:flyx-agent "$helper_tmp" || { rm -f "$tmp"; exit 18; }
-  chmod 4750 "$helper_tmp" || { rm -f "$tmp"; exit 18; }
+  chown "$update_owner" "$helper_tmp" || { rm -f "$tmp"; exit 18; }
+  chmod "$update_mode" "$helper_tmp" || { rm -f "$tmp"; exit 18; }
   helper_hash=$(sha256sum "$helper_tmp" 2>/dev/null | awk '{print $1}')
   [ "$helper_hash" = "$expected" ] || { rm -f "$tmp"; exit 18; }
 fi
@@ -1382,7 +1409,7 @@ if [ -f "$target" ]; then
 fi
 mv -f "$tmp" "$target" || { rm -f "$tmp"; exit 17; }
 if [ -n "$helper_tmp" ]; then
-  mv -f "$helper_tmp" /usr/local/lib/flyx/flyx-agent-helper || exit 18
+  mv -f "$helper_tmp" "$update_dest" || exit 18
   helper_tmp=""
 fi
 sync
@@ -1415,8 +1442,9 @@ fn persist_staged_install(staged: &Path, target: &Path) -> Result<PathBuf> {
     Ok(bak_path(target))
 }
 
-/// Persist a signed-release candidate AND refresh the setuid helper
-/// from the same verified bytes. The helper re-verifies the release
+/// Persist a signed-release candidate AND refresh the privileged
+/// counterpart (root daemon copy, or legacy setuid helper) from the
+/// same verified bytes. The daemon/helper re-verifies the release
 /// signature/checksums/archive independently before touching either
 /// privileged file.
 fn persist_release_install(
@@ -1427,8 +1455,11 @@ fn persist_release_install(
     if systemd_unit().is_none() {
         bail!("不在 systemd 下运行，无法通过 setuid helper 持久化安装");
     }
-    if unsafe { libc::geteuid() } == 0 || !crate::root_helper::setuid_helper_available() {
-        bail!("setuid helper 不可用，无法执行签名 helper 自更新");
+    if unsafe { libc::geteuid() } == 0
+        || !(crate::root_daemon::socket_available()
+            || crate::root_helper::setuid_helper_available())
+    {
+        bail!("root daemon / setuid helper 不可用，无法执行签名特权组件自更新");
     }
     let expected = sha256_file(staged)?;
     validate_sha256_hex(&expected)?;
@@ -1452,10 +1483,18 @@ fn persist_release_install(
     if installed != expected {
         bail!("持久化后目标哈希不符，拒绝确认升级");
     }
-    let helper_hash = sha256_file(Path::new(crate::root_helper::ROOT_HELPER_PATH))
-        .context("读取更新后的 setuid helper 失败")?;
-    if helper_hash != expected {
-        bail!("setuid helper 未更新到已验证的新版本");
+    // The root daemon path updates the daemon copy; the legacy helper
+    // path updates the old setuid helper instead.
+    let privileged_copy =
+        if unsafe { libc::geteuid() } != 0 && crate::root_daemon::socket_available() {
+            crate::root_daemon::ROOT_DAEMON_PATH
+        } else {
+            crate::root_helper::ROOT_HELPER_PATH
+        };
+    let copy_hash = sha256_file(Path::new(privileged_copy))
+        .with_context(|| format!("读取更新后的特权组件失败: {privileged_copy}"))?;
+    if copy_hash != expected {
+        bail!("特权组件未更新到已验证的新版本: {privileged_copy}");
     }
     Ok(bak_path(target))
 }
@@ -1537,6 +1576,9 @@ case "$u" in
   flyx-agent.service) ;;
   *) exit 2 ;;
 esac
+# Delay so the daemon can reply before PartOf restarts it along with
+# flyx-agent.service (and the watchdog/upgrade state is armed).
+sleep 1
 systemctl restart "$u"
 "#;
 
@@ -2385,10 +2427,11 @@ mod tests {
         assert!(PERSIST_SCRIPT.contains("cat > \"$tmp\""));
         // Signed-release path refreshes the helper copy from the same
         // verified bytes with exact root:flyx-agent 4750 ownership.
-        assert!(PERSIST_SCRIPT.contains("update_helper=\"${4:-no}\""));
-        assert!(PERSIST_SCRIPT.contains("chown root:flyx-agent \"$helper_tmp\""));
-        assert!(PERSIST_SCRIPT.contains("chmod 4750 \"$helper_tmp\""));
-        assert!(PERSIST_SCRIPT.contains("mv -f \"$helper_tmp\" /usr/local/lib/flyx/flyx-agent-helper"));
+        assert!(PERSIST_SCRIPT.contains("update_kind=\"${4:-no}\""));
+        assert!(PERSIST_SCRIPT.contains("update_dest=/usr/local/lib/flyx/flyx-agent-rootd"));
+        assert!(PERSIST_SCRIPT.contains("chown \"$update_owner\" \"$helper_tmp\""));
+        assert!(PERSIST_SCRIPT.contains("chmod \"$update_mode\" \"$helper_tmp\""));
+        assert!(PERSIST_SCRIPT.contains("mv -f \"$helper_tmp\" \"$update_dest\""));
     }
 
     #[test]

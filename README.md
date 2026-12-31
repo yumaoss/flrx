@@ -91,7 +91,7 @@ panel.example.com {
 
 - 海外节点默认直连 GitHub 下载 agent 包、内核与 geodata，agent 经面板域名 `wss://` 连接。
 - 国内等无法直连 GitHub/443 的节点：先在系统设置填写「面板直连地址」，再在该节点开启「下载走面板通道」，**然后**再生成安装命令——脚本会改经面板缓存拉取 agent 包（面板先从 GitHub 下载、校验并缓存），后续内核/geodata 下载与 agent 升级同样走面板通道、不回退 GitHub。直连面板需明文 `ws://` 时命令会带 `allow_insecure_ws`（应用层 AES-256-GCM 加密仍在，明文仅为外壳；建议在面板机防火墙把直连端口只放行该节点 IP）。
-- agent 以专用系统用户 `flyx-agent` 运行（非 root，仅保留 `CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE` ambient 能力）。按内核类型降权、root 级持久化/修复等操作交由安装脚本部署的固定操作码 setuid helper `/usr/local/lib/flyx/flyx-agent-helper`（root:flyx-agent，4750）完成；agent 主进程不具备 `CAP_SETUID/CAP_SETGID/CAP_CHOWN/CAP_KILL`，不能直接 `setuid(0)` 或启动任意 root 临时单元。面板一键脚本与手动 `install-agent.sh` 安装同一 unit 与 helper。存量以 root 运行或无 helper 的旧节点**不会**被面板内 agent 升级强制改单元（旧 unit 的 ambient 能力继续兼容）；重跑一键/手动安装脚本即迁移：先备份旧 unit/config/二进制/helper、停服迁移目录属主、保留同节点现有 config（含本地策略字段）、验证以 `flyx-agent` 用户启动且能力集/helper 权限正确，失败自动回滚到安装前形态。
+- agent 以专用系统用户 `flyx-agent` 运行（非 root，仅保留 `CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE` ambient 能力，`NoNewPrivileges=yes`，unit 配有完整沙箱）。按内核类型降权、内核信号、root 级持久化/修复等操作由独立的 root daemon 服务 `flyx-agent-rootd.service`（`/usr/local/lib/flyx/flyx-agent-rootd`，root:root 0700，`NoNewPrivileges=yes` + 仅需能力集）通过 `/run/flyx-agent-rootd/helper.sock`（root:flyx-agent 0660）代理；daemon 校验对端 uid、固定操作码参数与派生内核身份，并自行 fork/降权内核子进程（stdout/stderr/退出事件/控制信号经 Unix socket fd 交给 agent，agent 断开时自动清理进程组）。agent 主进程不具备任何身份/所有权/DAC/kill 能力，不能 `setuid(0)` 或执行其它 setuid 程序。面板一键脚本与手动 `install-agent.sh` 安装同一 agent unit、root daemon unit 与二进制；成功验证后自动移除旧版 setuid helper。存量以 root 运行或仍使用旧 helper 的节点**不会**被面板内 agent 升级强制改单元（旧 unit/helper 兼容路径继续工作）；重跑一键/手动安装脚本即迁移并收敛权限模型，失败自动回滚到安装前形态。
 - 手动安装亦可：`FLYX_SECRET=<节点密钥> bash scripts/install-agent.sh <面板地址> [ws|wss]`，远程明文 ws 需显式 `FLYX_ALLOW_INSECURE_WS=1`，脚本不会静默放行。
 
 ### 升级
@@ -105,11 +105,11 @@ panel.example.com {
    bash install-panel.sh                  # 升最新正式版
    FLYX_VERSION=v4.2.0-rc bash install-panel.sh  # 升/切到指定版本（含 rc）
    ```
-3. **节点 agent 升级**：面板节点列表 → 操作菜单 → 升级，选择目标版本，agent 自行下载校验、原子安装到 `/usr/local/bin` 并重启确认，失败自动回滚，无需手动 `install`；开启面板通道的节点经面板缓存拉取。面板与 agent 建议同批升级到同一版本。**helper 更新说明**：支持 `persist-release` 的 setuid helper 会独立复核发布包签名、签名清单与包内 `flyx-agent` 哈希，确认无误后在同一次持久化安装中原子刷新 `/usr/local/lib/flyx/flyx-agent-helper`（源字节必须等于签名发布包内二进制）；从更旧版本（旧 helper 尚无该操作）首次升级时仅更新主二进制并告警，需重跑一次一键/手动安装脚本刷新 helper。
+3. **节点 agent 升级**：面板节点列表 → 操作菜单 → 升级，选择目标版本，agent 自行下载校验、原子安装到 `/usr/local/bin` 并重启确认，失败自动回滚，无需手动 `install`；开启面板通道的节点经面板缓存拉取。面板与 agent 建议同批升级到同一版本。**特权组件更新说明**：`persist-release` 会独立复核发布包签名、签名清单与包内 `flyx-agent` 哈希，确认无误后在同一次持久化安装中分别原子刷新主二进制与 root daemon 副本 `/usr/local/lib/flyx/flyx-agent-rootd`（旧 helper 节点则刷新旧 helper）；root daemon 服务声明 `PartOf=flyx-agent.service`，agent 重启时同步加载新 daemon。从更旧版本（旧 helper 尚无该操作）首次升级时仅更新主二进制并告警，需重跑一次一键/手动安装脚本完成迁移。
 
 **降级注意**：面板内升级选择旧版本需二次确认；面板与 Agent 均禁止未经节点本地 root 授权的降级：面板需在面板机创建 root 拥有的 `/etc/flyx-panel/allow-downgrade`，Agent 需在节点创建 root 拥有的 `/etc/flyx-agent/allow-downgrade`（均须为非符号链接普通文件）。降级只能到支持 `--version` 冒烟校验的版本（自升级功能首版起），更旧版本会被拒绝，请改用脚本指定 `FLYX_VERSION` 降级。降级前务必备份数据库与 `master.key`，新版数据库结构未必与旧版兼容，必要时连同备份一起恢复。
 
-**安全部署基线**：公网部署必须在 HTTPS 反向代理/Cloudflare 后使用（面板默认仅监听 `127.0.0.1`）；安装/升级节点需系统存在 `openssl`（用于发布清单签名校验）；`/etc/flyx-panel` 与 `/var/lib/flyx-panel` 仅面板用户可读，节点机 `/etc/flyx-agent` 仅 agent 用户可读，`master.key` 与数据库必须一起离线备份。Agent 主进程仅保留网络相关 ambient 能力（`CAP_NET_ADMIN/CAP_NET_RAW/CAP_NET_BIND_SERVICE`），root 级操作由固定操作码、参数强校验的 setuid helper 代理，且内核子进程始终以每内核独立 UID/GID + NO_NEW_PRIVS 运行；请勿手工改写 unit 或把 helper 设为其他用户可写/放宽权限，迁移/更新权限模型后请重跑安装脚本。
+**安全部署基线**：公网部署必须在 HTTPS 反向代理/Cloudflare 后使用（面板默认仅监听 `127.0.0.1`）；安装/升级节点需系统存在 `openssl`（用于发布清单签名校验）；`/etc/flyx-panel` 与 `/var/lib/flyx-panel` 仅面板用户可读，节点机 `/etc/flyx-agent` 仅 agent 用户可读，`master.key` 与数据库必须一起离线备份。Agent 主进程仅保留网络相关 ambient 能力（`CAP_NET_ADMIN/CAP_NET_RAW/CAP_NET_BIND_SERVICE`）且 `NoNewPrivileges=yes`；root 级操作由独立沙箱化的 root daemon（仅 `CAP_SETUID/CAP_SETGID/CAP_KILL/CAP_DAC_OVERRIDE/CAP_CHOWN/CAP_NET_BIND_SERVICE` + `NoNewPrivileges=yes`）通过 0660 Unix socket 代理，daemon 校验对端 uid/固定操作码/参数并自行降权内核子进程（每内核独立 UID/GID + NO_NEW_PRIVS）。请勿手工放宽 unit 权限、把 daemon 二进制设为非 root 可写或暴露 socket 给其它用户；迁移/更新权限模型后请重跑安装脚本。
 
 ### 环境变量
 

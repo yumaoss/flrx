@@ -5,6 +5,7 @@ mod kernel;
 mod metrics;
 mod nft_forward;
 mod privs;
+mod root_daemon;
 mod root_helper;
 mod probe;
 mod tune;
@@ -28,6 +29,29 @@ fn main() {
     // the binary is installed setuid-root at the fixed helper path.
     if root_helper::is_helper_invocation() {
         std::process::exit(root_helper::helper_main());
+    }
+    if root_daemon::is_daemon_invocation() {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            )
+            .init();
+        let rt = match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("failed to start root daemon runtime: {e}");
+                std::process::exit(1);
+            }
+        };
+        if let Err(e) = rt.block_on(root_daemon::run_daemon()) {
+            eprintln!("flyx-agent-rootd: {e:#}");
+            std::process::exit(1);
+        }
+        return;
     }
     // The setuid helper copy is the same binary; its normal-agent
     // entrypoint must never run with euid 0. Refuse both the helper

@@ -19,11 +19,16 @@ use sni_mux::SniMuxManager;
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream as StdUnixStream;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::{Child, Command};
+use std::task::{Context as TaskContext, Poll};
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+use tokio::process::Command;
 use tokio::sync::{Mutex, RwLock};
 use tokio::time::{sleep, timeout, Duration, Instant};
 use tracing::{info, warn};
@@ -62,6 +67,20 @@ const MAX_ARCHIVE_ENTRIES: usize = 4096;
 const MAX_ARCHIVE_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 const EXTRACT_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Configure a tokio Command for a kernel child spawned by the root
+/// daemon: same per-kernel uid/gid drop, rlimits, bind-only ambient
+/// capability and NO_NEW_PRIVS as the agent-local path.
+pub(crate) fn configure_daemon_child(cmd: &mut tokio::process::Command, ids: (u32, u32)) {
+    #[cfg(target_os = "linux")]
+    {
+        kernel_privs::configure_child(cmd, Some(ids));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (cmd, ids);
+    }
+}
+
 /// Whether the kernel type is one of the supported proxy kernels.
 pub(crate) fn kernel_type_supported(ktype: &str) -> bool {
     SUPPORTED_KERNELS.contains(&ktype)
@@ -80,6 +99,248 @@ pub(crate) fn kernel_identity_for_helper(ktype: &str) -> Result<(u32, u32)> {
     {
         let _ = ktype;
         bail!("非 Linux 平台不支持内核身份降级")
+    }
+}
+
+/// One output stream of a kernel/check child, either a local pipe or
+/// a socket fd received from the root daemon.
+pub(crate) enum ChildPipe {
+    Stdout(tokio::process::ChildStdout),
+    Stderr(tokio::process::ChildStderr),
+    Remote(tokio::net::UnixStream),
+}
+
+impl AsyncRead for ChildPipe {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            ChildPipe::Stdout(s) => Pin::new(s).poll_read(cx, buf),
+            ChildPipe::Stderr(s) => Pin::new(s).poll_read(cx, buf),
+            ChildPipe::Remote(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum RemoteWait {
+    Pending,
+    Done(std::process::ExitStatus),
+    Error(String),
+}
+
+struct RemoteChild {
+    control: Option<StdUnixStream>,
+    rx: tokio::sync::watch::Receiver<RemoteWait>,
+    event_task: Option<tokio::task::JoinHandle<()>>,
+    exited: bool,
+}
+
+impl RemoteChild {
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let state = self.rx.borrow().clone();
+        match state {
+            RemoteWait::Pending => Ok(None),
+            RemoteWait::Done(st) => {
+                self.exited = true;
+                Ok(Some(st))
+            }
+            RemoteWait::Error(e) => {
+                self.exited = true;
+                Err(std::io::Error::new(std::io::ErrorKind::Other, e))
+            }
+        }
+    }
+
+    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        loop {
+            let state = self.rx.borrow_and_update().clone();
+            match state {
+                RemoteWait::Pending => {
+                    if self.rx.changed().await.is_err() {
+                        self.exited = true;
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "root daemon 退出事件流已关闭",
+                        ));
+                    }
+                }
+                RemoteWait::Done(st) => {
+                    self.exited = true;
+                    return Ok(st);
+                }
+                RemoteWait::Error(e) => {
+                    self.exited = true;
+                    return Err(std::io::Error::new(std::io::ErrorKind::Other, e));
+                }
+            }
+        }
+    }
+
+    fn send_byte(&self, b: u8) -> std::io::Result<()> {
+        let s = self
+            .control
+            .as_ref()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "control closed"))?;
+        loop {
+            let rc = unsafe {
+                libc::send(
+                    s.as_raw_fd(),
+                    &b as *const u8 as *const libc::c_void,
+                    1,
+                    libc::MSG_NOSIGNAL,
+                )
+            };
+            if rc == 1 {
+                return Ok(());
+            }
+            if rc < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "short control send",
+            ));
+        }
+    }
+
+    fn signal(&self, sig: i32, group: bool) -> std::io::Result<()> {
+        let b = match (sig, group) {
+            (libc::SIGTERM, false) => b't',
+            (libc::SIGTERM, true) => b'T',
+            (libc::SIGKILL, false) => b'k',
+            (libc::SIGKILL, true) => b'K',
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "不支持的信号",
+                ))
+            }
+        };
+        self.send_byte(b)
+    }
+}
+
+impl Drop for RemoteChild {
+    fn drop(&mut self) {
+        if let Some(h) = self.event_task.take() {
+            h.abort();
+        }
+        // Dropping control closes the socket; the daemon kills the
+        // child process group on control EOF (unless the child already
+        // exited and its supervisor task has ended).
+        self.control.take();
+    }
+}
+
+enum ChildKind {
+    Local(tokio::process::Child),
+    Remote(RemoteChild),
+}
+
+/// Process handle for a kernel/check child: either a local child or a
+/// child spawned and supervised by the root daemon.
+pub(crate) struct KernelChild {
+    pid: Option<u32>,
+    pub(crate) stdout: Option<ChildPipe>,
+    pub(crate) stderr: Option<ChildPipe>,
+    kind: ChildKind,
+}
+
+impl KernelChild {
+    fn from_local(mut child: tokio::process::Child) -> Self {
+        let pid = child.id();
+        let stdout = child.stdout.take().map(ChildPipe::Stdout);
+        let stderr = child.stderr.take().map(ChildPipe::Stderr);
+        Self {
+            pid,
+            stdout,
+            stderr,
+            kind: ChildKind::Local(child),
+        }
+    }
+
+    fn from_remote(raw: crate::root_daemon::RawSpawned) -> anyhow::Result<Self> {
+        let make_pipe = |s: StdUnixStream| -> anyhow::Result<ChildPipe> {
+            s.set_nonblocking(true)?;
+            Ok(ChildPipe::Remote(tokio::net::UnixStream::from_std(s)?))
+        };
+        let stdout = raw.stdout.map(make_pipe).transpose()?;
+        let stderr = raw.stderr.map(make_pipe).transpose()?;
+        let mut event_stream = raw.event;
+        event_stream.set_nonblocking(true)?;
+        let mut event_stream = tokio::net::UnixStream::from_std(event_stream)?;
+        let (tx, rx) = tokio::sync::watch::channel(RemoteWait::Pending);
+        let event_task = tokio::spawn(async move {
+            let mut buf = [0u8; 5];
+            let state = match event_stream.read_exact(&mut buf).await {
+                Ok(_) if buf[0] == 0 => {
+                    let raw = i32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]);
+                    RemoteWait::Done(std::process::ExitStatus::from_raw(raw))
+                }
+                Ok(_) if buf[0] == 1 => {
+                    let code = i32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]);
+                    RemoteWait::Error(format!("root daemon 等待子进程失败 (errno {code})"))
+                }
+                _ => RemoteWait::Error("root daemon 退出事件流提前关闭".to_string()),
+            };
+            let _ = tx.send(state);
+        });
+        Ok(Self {
+            pid: Some(raw.pid),
+            stdout,
+            stderr,
+            kind: ChildKind::Remote(RemoteChild {
+                control: Some(raw.control),
+                rx,
+                event_task: Some(event_task),
+                exited: false,
+            }),
+        })
+    }
+
+    pub(crate) fn id(&self) -> Option<u32> {
+        self.pid
+    }
+
+    pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match &mut self.kind {
+            ChildKind::Local(c) => c.try_wait(),
+            ChildKind::Remote(r) => r.try_wait(),
+        }
+    }
+
+    pub(crate) async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        match &mut self.kind {
+            ChildKind::Local(c) => c.wait().await,
+            ChildKind::Remote(r) => r.wait().await,
+        }
+    }
+
+    pub(crate) fn start_kill(&mut self) -> std::io::Result<()> {
+        match &mut self.kind {
+            ChildKind::Local(c) => c.start_kill(),
+            ChildKind::Remote(r) => r.signal(libc::SIGKILL, false),
+        }
+    }
+
+    pub(crate) fn signal(&self, sig: i32, group: bool) -> std::io::Result<()> {
+        match &self.kind {
+            ChildKind::Local(_) => {
+                let pid = self
+                    .pid
+                    .filter(|p| *p > 0 && *p <= i32::MAX as u32)
+                    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no pid"))?;
+                kernel_privs::signal_pid(pid, sig, group)
+            }
+            ChildKind::Remote(r) => r.signal(sig, group),
+        }
     }
 }
 
@@ -263,11 +524,13 @@ mod kernel_privs {
         let caps = effective_caps().unwrap_or(0);
         let needed = (1u64 << 6) | (1u64 << 7) | (1u64 << CAP_NET_BIND_SERVICE);
         let local_caps_ok = caps & needed == needed;
-        // The setuid root helper carries CAP_SETUID/CAP_SETGID on the
-        // agent's behalf. It is only usable for a non-root agent; a
-        // root agent with a restricted bounding set still needs its
-        // own local caps.
-        let helper_ok = euid != 0 && crate::root_helper::setuid_helper_available();
+        // The root daemon (preferred, NoNewPrivileges=yes main unit) or
+        // legacy setuid helper carries CAP_SETUID/CAP_SETGID on the
+        // agent's behalf. A root agent with a restricted bounding set
+        // still needs its own local caps.
+        let helper_ok = euid != 0
+            && (crate::root_daemon::socket_available()
+                || crate::root_helper::setuid_helper_available());
         let caps_ok = local_caps_ok || helper_ok;
         let ids = identity_for(ktype);
         match decide_identity(euid, caps_ok, ids, allow_kernel_as_agent()) {
@@ -501,40 +764,51 @@ mod kernel_privs {
         Ok(())
     }
 
-    /// Whether a dedicated-uid drop must go through the setuid root
-    /// helper (new unit without ambient CAP_SETUID/SETGID, non-root).
-    fn helper_drop_mode() -> bool {
-        let euid = unsafe { libc::geteuid() };
-        if euid == 0 {
-            return false;
-        }
-        let caps = effective_caps().unwrap_or(0);
-        let needed = (1u64 << 6) | (1u64 << 7) | (1u64 << CAP_NET_BIND_SERVICE);
-        caps & needed != needed
-    }
-
-    /// Build the command used to launch/check/probe a kernel binary.
-    /// In helper mode the child process is the setuid root helper
-    /// invoked with the `kernel-exec` op: the helper validates the
-    /// request and replaces itself (execve) with the kernel after
-    /// dropping to the per-kernel UID with the same restrictions as
-    /// `configure_child`. Otherwise this is the legacy/direct path.
-    pub fn build_command(
+    /// Spawn a kernel/check/probe child. Transport selection:
+    ///  * local direct drop when the agent is root or carries the
+    ///    legacy SETUID/SETGID/NET_BIND ambient caps;
+    ///  * root daemon (preferred, NNP=yes main unit);
+    ///  * legacy setuid helper (old units being migrated).
+    pub async fn spawn_child(
         ktype: &str,
         exe: &Path,
         cwd: &Path,
         args: &[String],
         env: &[(String, String)],
         ids: Option<(u32, u32)>,
-    ) -> Result<Command> {
-        if let Some(_) = ids {
-            if helper_drop_mode() {
-                if !crate::root_helper::setuid_helper_available() {
-                    bail!(
-                        "setuid root helper 不可用（{} 缺失或权限不符），拒绝以错误身份启动内核",
-                        crate::root_helper::ROOT_HELPER_PATH
-                    );
-                }
+        capture_stdout: bool,
+        capture_stderr: bool,
+    ) -> Result<KernelChild> {
+        let euid = unsafe { libc::geteuid() };
+        let caps = effective_caps().unwrap_or(0);
+        let needed = (1u64 << 6) | (1u64 << 7) | (1u64 << CAP_NET_BIND_SERVICE);
+        let local_drop = euid == 0 || caps & needed == needed;
+        if ids.is_some() && !local_drop {
+            if crate::root_daemon::socket_available() {
+                let req = crate::root_helper::KernelExecRequest {
+                    ktype: ktype.to_string(),
+                    cwd: cwd
+                        .to_str()
+                        .ok_or_else(|| anyhow::anyhow!("内核工作目录不是 UTF-8: {}", cwd.display()))?
+                        .to_string(),
+                    exe: exe
+                        .to_str()
+                        .ok_or_else(|| anyhow::anyhow!("内核二进制路径不是 UTF-8: {}", exe.display()))?
+                        .to_string(),
+                    args: args.to_vec(),
+                    env: env
+                        .iter()
+                        .map(|(k, v)| [k.clone(), v.clone()])
+                        .collect(),
+                };
+                let raw = tokio::task::spawn_blocking(move || {
+                    crate::root_daemon::spawn_kernel_raw(req, capture_stdout, capture_stderr)
+                })
+                .await
+                .context("root daemon 启动任务异常")??;
+                return KernelChild::from_remote(raw);
+            }
+            if crate::root_helper::setuid_helper_available() {
                 let payload = serde_json::json!({
                     "ktype": ktype,
                     "cwd": cwd.to_str().ok_or_else(|| anyhow::anyhow!("内核工作目录不是 UTF-8: {}", cwd.display()))?,
@@ -548,20 +822,33 @@ mod kernel_privs {
                     .arg("kernel-exec")
                     .arg(payload)
                     .env_clear()
-                    .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
-                // Deliberately NOT configure_child(): NoNewPrivileges
-                // would suppress the setuid-root helper transition.
-                return Ok(cmd);
+                    .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+                    .stdin(Stdio::null())
+                    .stdout(if capture_stdout { Stdio::piped() } else { Stdio::null() })
+                    .stderr(if capture_stderr { Stdio::piped() } else { Stdio::null() })
+                    .kill_on_drop(true);
+                let child = cmd.spawn().context("启动 setuid root helper 失败")?;
+                return Ok(KernelChild::from_local(child));
             }
+            bail!(
+                "无法降级到独立内核用户：root daemon 不可用且 setuid helper 缺失/无权限（{} / {}）",
+                crate::root_daemon::ROOT_DAEMON_SOCKET,
+                crate::root_helper::ROOT_HELPER_PATH
+            );
         }
         let mut cmd = Command::new(exe);
         cmd.args(args).env_clear();
         for (k, v) in env {
             cmd.env(k, v);
         }
-        cmd.current_dir(cwd);
+        cmd.current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(if capture_stdout { Stdio::piped() } else { Stdio::null() })
+            .stderr(if capture_stderr { Stdio::piped() } else { Stdio::null() })
+            .kill_on_drop(true);
         configure_child(&mut cmd, ids);
-        Ok(cmd)
+        let child = cmd.spawn().context("启动内核子进程失败")?;
+        Ok(KernelChild::from_local(child))
     }
 
     /// Signal a kernel process/process-group. A direct kill is tried
@@ -927,22 +1214,29 @@ mod kernel_privs {
         }
     }
 
-    pub fn build_command(
+    pub async fn spawn_child(
         _ktype: &str,
         exe: &Path,
         cwd: &Path,
         args: &[String],
         env: &[(String, String)],
         ids: Option<(u32, u32)>,
-    ) -> Result<Command> {
+        capture_stdout: bool,
+        capture_stderr: bool,
+    ) -> Result<KernelChild> {
         let mut cmd = Command::new(exe);
         cmd.args(args).env_clear();
         for (k, v) in env {
             cmd.env(k, v);
         }
-        cmd.current_dir(cwd);
+        cmd.current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(if capture_stdout { Stdio::piped() } else { Stdio::null() })
+            .stderr(if capture_stderr { Stdio::piped() } else { Stdio::null() })
+            .kill_on_drop(true);
         configure_child(&mut cmd, ids);
-        Ok(cmd)
+        let child = cmd.spawn().context("启动内核子进程失败")?;
+        Ok(KernelChild::from_local(child))
     }
 
     pub fn signal_pid(pid: u32, sig: i32, group: bool) -> std::io::Result<()> {
@@ -1092,7 +1386,7 @@ struct SupervisedKernel {
     /// Log sequence at the most recent spawn, so a later exit can
     /// quote the lines this start produced.
     last_start_log_seq: u64,
-    children: Vec<Child>,
+    children: Vec<KernelChild>,
     args: Vec<String>,
     processes: Vec<ProcessSpec>,
     bin_path: PathBuf,
@@ -1436,22 +1730,21 @@ impl KernelManager {
         verify_recorded_hash(&bin, &meta.installed_sha256, "内核 xray")?;
         let kernel_ids = kernel_privs::process_ids("xray")?;
         let env = vec![("PATH".to_string(), "/usr/sbin:/usr/bin:/sbin:/bin".to_string())];
-        let mut cmd = kernel_privs::build_command(
+        let mut child = kernel_privs::spawn_child(
             "xray",
             &bin,
             &kdir,
             &["vlessenc".to_string()],
             &env,
             kernel_ids,
-        )?;
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let mut child = cmd.spawn().context("启动 xray vlessenc 失败")?;
+            true,
+            true,
+        )
+        .await
+        .context("启动 xray vlessenc 失败")?;
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let read_capped = |pipe: Option<tokio::process::ChildStdout>| async move {
+        let read_capped = |pipe: Option<ChildPipe>| async move {
             let mut buf = Vec::new();
             if let Some(mut p) = pipe {
                 let mut chunk = [0u8; 4096];
@@ -1469,7 +1762,7 @@ impl KernelManager {
             }
             buf
         };
-        let read_capped_err = |pipe: Option<tokio::process::ChildStderr>| async move {
+        let read_capped_err = |pipe: Option<ChildPipe>| async move {
             let mut buf = Vec::new();
             if let Some(mut p) = pipe {
                 let mut chunk = [0u8; 4096];
@@ -1487,7 +1780,6 @@ impl KernelManager {
             }
             buf
         };
-        let pid = child.id().unwrap_or(0);
         let timed = tokio::time::timeout(Duration::from_secs(15), async {
             let (o, e) = tokio::join!(read_capped(stdout), read_capped_err(stderr));
             let st = child.wait().await;
@@ -1497,10 +1789,8 @@ impl KernelManager {
         let (status, out, err) = match timed {
             Ok(v) => v,
             Err(_) => {
-                if pid > 0 {
-                    let _ = kernel_privs::signal_pid(pid, libc::SIGKILL, true);
-                    let _ = kernel_privs::signal_pid(pid, libc::SIGKILL, false);
-                }
+                let _ = child.signal(libc::SIGKILL, true);
+                let _ = child.signal(libc::SIGKILL, false);
                 let _ = timeout(Duration::from_secs(2), child.wait()).await;
                 anyhow::bail!("xray vlessenc 超时");
             }
@@ -3864,28 +4154,52 @@ async fn singbox_has_v2ray_api(
     kernel_ids: Option<(u32, u32)>,
 ) -> bool {
     let env = vec![("PATH".to_string(), "/usr/sbin:/usr/bin:/sbin:/bin".to_string())];
-    let mut cmd = match kernel_privs::build_command(
+    let mut child = match kernel_privs::spawn_child(
         "singbox",
         bin,
         dir,
         &["version".to_string()],
         &env,
         kernel_ids,
-    ) {
-        Ok(cmd) => cmd,
+        true,
+        false,
+    )
+    .await
+    {
+        Ok(c) => c,
         Err(err) => {
             warn!(%err, "failed to prepare sing-box version probe command");
             return false;
         }
     };
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let output = timeout(Duration::from_secs(5), cmd.output()).await;
-    match output {
-        Ok(Ok(out)) => parse_singbox_version_tags(&String::from_utf8_lossy(&out.stdout)),
-        _ => false,
+    let stdout = child.stdout.take();
+    let run = async {
+        let mut out = Vec::new();
+        if let Some(mut stdout) = stdout {
+            let mut buf = [0u8; 4096];
+            loop {
+                match stdout.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        out.extend_from_slice(&buf[..n]);
+                        if out.len() >= 8192 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = child.wait().await;
+        parse_singbox_version_tags(&String::from_utf8_lossy(&out))
+    };
+    match timeout(Duration::from_secs(5), run).await {
+        Ok(v) => v,
+        Err(_) => {
+            let _ = child.signal(libc::SIGKILL, true);
+            let _ = child.signal(libc::SIGKILL, false);
+            let _ = timeout(Duration::from_secs(2), child.wait()).await;
+            false
+        }
     }
 }
 
@@ -5226,7 +5540,7 @@ fn check_child_env(overrides: &HashMap<String, String>) -> HashMap<String, Strin
 
 struct SpawnedCheck {
     label: String,
-    child: Child,
+    child: KernelChild,
     out_task: tokio::task::JoinHandle<Vec<u8>>,
     err_task: tokio::task::JoinHandle<Vec<u8>>,
 }
@@ -5250,30 +5564,33 @@ async fn read_capped_drain<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> V
     kept
 }
 
-fn spawn_check(
+async fn spawn_check(
     job: &CheckJob,
     cwd: &Path,
     kernel_ids: Option<(u32, u32)>,
 ) -> Result<SpawnedCheck> {
     let env_map = check_child_env(&job.env);
     let env: Vec<(String, String)> = env_map.into_iter().collect();
-    let mut cmd = kernel_privs::build_command(
+    let mut child = kernel_privs::spawn_child(
         &job.ktype,
         &job.bin,
         cwd,
         &job.args,
         &env,
         kernel_ids,
-    )?;
-    cmd.kill_on_drop(true)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("启动内核校验进程 {} 失败", job.label))?;
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
+        true,
+        true,
+    )
+    .await
+    .with_context(|| format!("启动内核校验进程 {} 失败", job.label))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("校验进程 {} 缺少 stdout", job.label))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("校验进程 {} 缺少 stderr", job.label))?;
     Ok(SpawnedCheck {
         label: job.label.clone(),
         child,
@@ -5282,19 +5599,15 @@ fn spawn_check(
     })
 }
 
-fn kill_check_group(child: &Child) {
-    if let Some(pid) = child.id().filter(|&p| p > 0 && p <= i32::MAX as u32) {
-        let _ = kernel_privs::signal_pid(pid, libc::SIGTERM, true);
-    }
+fn kill_check_group(child: &KernelChild) {
+    let _ = child.signal(libc::SIGTERM, true);
 }
 
 async fn finish_check(mut spawned: SpawnedCheck) -> String {
     let _ = timeout(Duration::from_secs(2), spawned.child.wait()).await;
     if matches!(spawned.child.try_wait(), Ok(None)) {
-        if let Some(pid) = spawned.child.id().filter(|&p| p > 0 && p <= i32::MAX as u32) {
-            let _ = kernel_privs::signal_pid(pid, libc::SIGKILL, true);
-            let _ = kernel_privs::signal_pid(pid, libc::SIGKILL, false);
-        }
+        let _ = spawned.child.signal(libc::SIGKILL, true);
+        let _ = spawned.child.signal(libc::SIGKILL, false);
         let _ = spawned.child.start_kill();
         let _ = timeout(Duration::from_secs(2), spawned.child.wait()).await;
     }
@@ -5456,7 +5769,7 @@ async fn run_kernel_checks(
     kernel_ids: Option<(u32, u32)>,
 ) -> Result<()> {
     for job in jobs.iter().filter(|j| !j.probe) {
-        let mut spawned = spawn_check(job, cwd, kernel_ids)?;
+        let mut spawned = spawn_check(job, cwd, kernel_ids).await?;
         match timeout(CHECK_TIMEOUT, spawned.child.wait()).await {
             Ok(Ok(status)) if status.success() => {
                 let _ = finish_check(spawned).await;
@@ -5500,7 +5813,7 @@ async fn run_kernel_checks(
             if let Some(uds) = job.env.get("MITA_UDS_PATH") {
                 let _ = std::fs::remove_file(uds);
             }
-            match spawn_check(job, cwd, kernel_ids) {
+            match spawn_check(job, cwd, kernel_ids).await {
                 Ok(s) => spawned.push(s),
                 Err(e) => {
                     for s in spawned {
@@ -5705,21 +6018,18 @@ async fn start_kernel_processes(k: &mut SupervisedKernel) -> Result<()> {
                 env.push((ek.clone(), ev.clone()));
             }
         }
-        let mut cmd = kernel_privs::build_command(
+        let mut child = match kernel_privs::spawn_child(
             &k.kernel_type,
             &exe,
             &k.dir,
             &spec.args,
             &env,
             kernel_ids,
-        )?;
-        cmd.kill_on_drop(true)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = match cmd
-            .spawn()
-            .with_context(|| format!("启动进程 {} ({}) 失败", spec.name, exe.display()))
+            true,
+            true,
+        )
+        .await
+        .with_context(|| format!("启动进程 {} ({}) 失败", spec.name, exe.display()))
         {
             Ok(c) => c,
             Err(err) => {
@@ -6012,24 +6322,24 @@ async fn probe_binary_version(
     };
     let env = vec![("PATH".to_string(), "/usr/sbin:/usr/bin:/sbin:/bin".to_string())];
     let args_vec: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    let mut cmd = match kernel_privs::build_command(kernel_type, bin, dir, &args_vec, &env, kernel_ids) {
-        Ok(cmd) => cmd,
+    let mut child = match kernel_privs::spawn_child(
+        kernel_type,
+        bin,
+        dir,
+        &args_vec,
+        &env,
+        kernel_ids,
+        true,
+        false,
+    )
+    .await
+    {
+        Ok(c) => c,
         Err(err) => {
             warn!(%err, kernel = %kernel_type, "failed to prepare kernel version probe command");
             return "unknown".to_string();
         }
     };
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        // Version banners go to stdout; an unread stderr pipe
-        // could block a chatty binary until the timeout.
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(_) => return "unknown".to_string(),
-    };
-    let pid = child.id().unwrap_or(0);
     let stdout = child.stdout.take();
     let run = async {
         let mut out = Vec::new();
@@ -6054,10 +6364,8 @@ async fn probe_binary_version(
         Ok(bytes) => parse_binary_version_output(&String::from_utf8_lossy(&bytes))
             .unwrap_or_else(|| "unknown".to_string()),
         Err(_) => {
-            if pid > 0 {
-                let _ = kernel_privs::signal_pid(pid, libc::SIGKILL, true);
-                let _ = kernel_privs::signal_pid(pid, libc::SIGKILL, false);
-            }
+            let _ = child.signal(libc::SIGKILL, true);
+            let _ = child.signal(libc::SIGKILL, false);
             // The timeout future was dropped, releasing its mutable
             // borrow of `child`; reap it briefly so no zombie remains.
             let _ = timeout(Duration::from_secs(2), child.wait()).await;
@@ -6109,31 +6417,26 @@ async fn read_bounded_lines<R: AsyncRead + Unpin>(
     }
 }
 
-async fn stop_children(children: &mut Vec<Child>) {
-    let drained: Vec<Child> = std::mem::take(children);
+async fn stop_children(children: &mut Vec<KernelChild>) {
+    let drained: Vec<KernelChild> = std::mem::take(children);
     if drained.is_empty() {
         return;
     }
     for child in &drained {
-        if let Some(pid) = child.id().filter(|&p| p > 0 && p <= i32::MAX as u32) {
-            let _ = kernel_privs::signal_pid(pid, libc::SIGTERM, true);
-        }
+        let _ = child.signal(libc::SIGTERM, true);
     }
     let deadline = Instant::now() + Duration::from_secs(3);
     for mut child in drained {
         if matches!(child.try_wait(), Ok(Some(_))) {
             continue;
         }
-        let pid_opt = child.id().filter(|&p| p > 0 && p <= i32::MAX as u32);
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() || timeout(remaining, child.wait()).await.is_err() {
             if matches!(child.try_wait(), Ok(Some(_))) {
                 continue;
             }
-            if let Some(pid) = pid_opt {
-                let _ = kernel_privs::signal_pid(pid, libc::SIGKILL, true);
-                let _ = kernel_privs::signal_pid(pid, libc::SIGKILL, false);
-            }
+            let _ = child.signal(libc::SIGKILL, true);
+            let _ = child.signal(libc::SIGKILL, false);
             let _ = child.start_kill();
             let _ = timeout(Duration::from_secs(5), child.wait()).await;
         }

@@ -41,8 +41,9 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 # Dedicated system accounts (M7): flyx-agent runs the agent itself (no
 # longer root; only network-related AmbientCapabilities are on the
-# agent, root operations go through the installed setuid helper),
-# flyx-kernel is the identity third-party proxy kernels drop to. Both
+# agent, NoNewPrivileges=yes; root operations go through the separate
+# root daemon service), flyx-kernel is the identity third-party proxy
+# kernels drop to. Both
 # are mandatory: the unit has User=flyx-agent and
 # SupplementaryGroups=flyx-kernel, and a missing group fails systemd
 # namespace setup. Create them before touching any existing install
@@ -76,7 +77,7 @@ LEGACY_TUNE_PATH="/etc/sysctl.d/99-flyx-tune.conf"
 # Refuse symlinked install dirs/unit/tune files: chown -R /
 # install / the tune migration copy would follow them outside
 # the expected tree.
-for p in /etc/flyx-agent /etc/flyx-agent/config.json /var/lib/flyx-agent /etc/systemd/system/flyx-agent.service /etc/systemd/system/flyx-fw-early.service "$TUNE_PATH" "$LEGACY_TUNE_PATH"; do
+for p in /etc/flyx-agent /etc/flyx-agent/config.json /var/lib/flyx-agent /etc/systemd/system/flyx-agent.service /etc/systemd/system/flyx-agent-rootd.service /etc/systemd/system/flyx-fw-early.service "$TUNE_PATH" "$LEGACY_TUNE_PATH"; do
   if [ -L "$p" ]; then
     echo "拒绝安装: $p 是符号链接，请先移除后重试" >&2
     exit 1
@@ -263,7 +264,11 @@ if [ "$PANEL_SCHEME" = "ws" ]; then
 fi
 BIN_PATH="/usr/local/bin/flyx-agent"
 HELPER_DIR="/usr/local/lib/flyx"
+# Legacy setuid helper (removed on successful migration) and the new
+# root daemon binary/unit.
 HELPER_PATH="$HELPER_DIR/flyx-agent-helper"
+ROOTD_PATH="$HELPER_DIR/flyx-agent-rootd"
+ROOTD_UNIT_PATH="/etc/systemd/system/flyx-agent-rootd.service"
 CFG_DIR="/etc/flyx-agent"
 DATA_DIR="/var/lib/flyx-agent"
 # Custom data_dir (FW-28 + recheck P2-2): an existing config
@@ -539,6 +544,8 @@ HAD_UNIT=0
 HAD_CONFIG=0
 HAD_BINARY=0
 HAD_HELPER=0
+HAD_ROOTD_BIN=0
+HAD_ROOTD_UNIT=0
 HAD_TUNE=0
 HAD_LEGACY_TUNE=0
 WAS_ACTIVE=0
@@ -547,6 +554,8 @@ if [ -f "$UNIT_PATH" ]; then cp -a "$UNIT_PATH" "$BACKUP_DIR/flyx-agent.service"
 if [ -f "$CFG_DIR/config.json" ]; then cp -a "$CFG_DIR/config.json" "$BACKUP_DIR/config.json"; HAD_CONFIG=1; fi
 if [ -f "$BIN_PATH" ]; then cp -a "$BIN_PATH" "$BACKUP_DIR/flyx-agent"; HAD_BINARY=1; fi
 if [ -f "$HELPER_PATH" ]; then cp -a "$HELPER_PATH" "$BACKUP_DIR/flyx-agent-helper"; HAD_HELPER=1; fi
+if [ -f "$ROOTD_PATH" ]; then cp -a "$ROOTD_PATH" "$BACKUP_DIR/flyx-agent-rootd"; HAD_ROOTD_BIN=1; fi
+if [ -f "$ROOTD_UNIT_PATH" ]; then cp -a "$ROOTD_UNIT_PATH" "$BACKUP_DIR/flyx-agent-rootd.service"; HAD_ROOTD_UNIT=1; fi
 if [ -f "$TUNE_PATH" ]; then cp -a "$TUNE_PATH" "$BACKUP_DIR/99-zz-flyx-tune.conf"; HAD_TUNE=1; fi
 if [ -f "$LEGACY_TUNE_PATH" ]; then cp -a "$LEGACY_TUNE_PATH" "$BACKUP_DIR/99-flyx-tune.conf"; HAD_LEGACY_TUNE=1; fi
 if systemctl is-active --quiet flyx-agent 2>/dev/null; then WAS_ACTIVE=1; fi
@@ -555,6 +564,7 @@ rollback_install() {
   set +e
   echo "安装/迁移失败，正在回滚到安装前状态…" >&2
   systemctl stop flyx-agent >/dev/null 2>&1
+  systemctl stop flyx-agent-rootd >/dev/null 2>&1
   if [ "$HAD_BINARY" = 1 ]; then cp -a "$BACKUP_DIR/flyx-agent" "$BIN_PATH"; else rm -f "$BIN_PATH"; fi
   if [ "$HAD_HELPER" = 1 ]; then
     mkdir -p "$HELPER_DIR"
@@ -563,6 +573,20 @@ rollback_install() {
     chmod 4750 "$HELPER_PATH" 2>/dev/null || true
   else
     rm -f "$HELPER_PATH"
+  fi
+  if [ "$HAD_ROOTD_BIN" = 1 ]; then
+    mkdir -p "$HELPER_DIR"
+    cp -a "$BACKUP_DIR/flyx-agent-rootd" "$ROOTD_PATH"
+    chown root:root "$ROOTD_PATH" 2>/dev/null || true
+    chmod 0700 "$ROOTD_PATH" 2>/dev/null || true
+  else
+    rm -f "$ROOTD_PATH"
+  fi
+  if [ "$HAD_ROOTD_UNIT" = 1 ]; then
+    cp -a "$BACKUP_DIR/flyx-agent-rootd.service" "$ROOTD_UNIT_PATH"
+  else
+    systemctl disable flyx-agent-rootd >/dev/null 2>&1
+    rm -f "$ROOTD_UNIT_PATH" /etc/systemd/system/multi-user.target.wants/flyx-agent-rootd.service
   fi
   if [ "$HAD_UNIT" = 1 ]; then cp -a "$BACKUP_DIR/flyx-agent.service" "$UNIT_PATH"; else rm -f "$UNIT_PATH"; fi
   mkdir -p "$CFG_DIR" "$DATA_DIR" /etc/sysctl.d
@@ -581,6 +605,7 @@ rollback_install() {
     if [ "$HAD_LEGACY_TUNE" = 1 ]; then chown root:root "$LEGACY_TUNE_PATH"; fi
   fi
   systemctl daemon-reload
+  if [ "$HAD_ROOTD_UNIT" = 1 ]; then systemctl restart flyx-agent-rootd; fi
   if [ "$WAS_ACTIVE" = 1 ]; then systemctl restart flyx-agent; fi
 }
 on_exit() {
@@ -601,6 +626,7 @@ MIGRATION_STARTED=1
 # Stop the existing agent before replacing the binary and migrating
 # ownership so it does not write state mid-chown.
 if [ "$WAS_ACTIVE" = 1 ]; then systemctl stop flyx-agent; fi
+systemctl stop flyx-agent-rootd >/dev/null 2>&1 || true
 
 if [ -f "$REPO_ROOT/target/release/flyx-agent" ]; then
   install -m 0755 "$REPO_ROOT/target/release/flyx-agent" /usr/local/bin/flyx-agent
@@ -609,14 +635,14 @@ elif [ ! -x /usr/local/bin/flyx-agent ]; then
   exit 1
 fi
 
-# Install the fixed-opcode setuid root helper. The agent itself has no
-# CAP_SETUID/CAP_SETGID/CAP_CHOWN/CAP_KILL; root operations go through
-# this root-owned 4750 binary whose scripts/validators are compiled in.
+# Install the root daemon binary (root-only 0700, not setuid). The
+# agent unit keeps NoNewPrivileges=yes and talks to the daemon over a
+# 0660 Unix socket; the legacy setuid helper is removed after verify.
 install -d -m 0755 -o root -g root "$HELPER_DIR"
-_helper_tmp="$(mktemp "$HELPER_DIR/.flyx-agent-helper.XXXXXX")" || exit 1
-if ! ( cp "$BIN_PATH" "$_helper_tmp" && chown root:flyx-agent "$_helper_tmp" && chmod 4750 "$_helper_tmp" && mv -f "$_helper_tmp" "$HELPER_PATH" ); then
-  rm -f "$_helper_tmp"
-  echo "安装 setuid root helper 失败: $HELPER_PATH" >&2
+_rootd_tmp="$(mktemp "$HELPER_DIR/.flyx-agent-rootd.XXXXXX")" || exit 1
+if ! ( cp "$BIN_PATH" "$_rootd_tmp" && chown root:root "$_rootd_tmp" && chmod 0700 "$_rootd_tmp" && mv -f "$_rootd_tmp" "$ROOTD_PATH" ); then
+  rm -f "$_rootd_tmp"
+  echo "安装 root daemon 失败: $ROOTD_PATH" >&2
   exit 1
 fi
 
@@ -708,6 +734,8 @@ chmod 600 /etc/flyx-agent/config.json
 install -m 0644 "$SCRIPT_DIR/flyx-agent.service" /etc/systemd/system/flyx-agent.service
 # ReadWritePaths must cover the real (possibly custom) data dir.
 sed -i "s|/var/lib/flyx-agent|$DATA_DIR|g" /etc/systemd/system/flyx-agent.service
+install -m 0644 "$SCRIPT_DIR/flyx-agent-rootd.service" "$ROOTD_UNIT_PATH"
+sed -i "s|/var/lib/flyx-agent|$DATA_DIR|g" "$ROOTD_UNIT_PATH"
 # Early-boot firewall restore: applies the agent-maintained
 # confirmed-plan fragment before network-pre.target. Left in
 # place on install rollback (it only ever holds the confirmed
@@ -719,8 +747,10 @@ if [ -f "$SCRIPT_DIR/flyx-fw-early.service" ]; then
   sed -i "s|/var/lib/flyx-agent|$DATA_DIR|g" /etc/systemd/system/flyx-fw-early.service
 fi
 systemctl daemon-reload
+systemctl enable flyx-agent-rootd
 systemctl enable flyx-agent
 systemctl enable flyx-fw-early || echo "警告: flyx-fw-early 启用失败，开机早期防火墙恢复未生效（agent 启动恢复仍兜底）" >&2
+systemctl restart flyx-agent-rootd
 systemctl restart flyx-agent
 # Verify the agent is actually up as flyx-agent, not silently
 # still root or crash-looping; failure triggers the rollback.
@@ -731,35 +761,43 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
     MAIN_PID="$(systemctl show -p MainPID --value flyx-agent 2>/dev/null || echo 0)"
     if [ -n "$MAIN_PID" ] && [ "$MAIN_PID" != 0 ] && [ -r "/proc/$MAIN_PID/status" ]; then
       RUN_UID="$(awk '/^Uid:/ {print $2}' "/proc/$MAIN_PID/status")"
-      # Ambient caps must be exactly NET_BIND_SERVICE NET_ADMIN
-      # NET_RAW: no SETUID/SETGID/CHOWN/KILL (a permissive drop-in
-      # would otherwise pass a uid-only check). The root helper must
-      # also be present root-owned 4750 root:flyx-agent.
+      # Ambient/permitted/effective caps must be exactly
+      # NET_BIND_SERVICE NET_ADMIN NET_RAW, NNP=1, and the root daemon
+      # must be active with its 0660 socket + 0700 binary.
       CAP_AMB="$(awk '/^CapAmb:/ {print $2}' "/proc/$MAIN_PID/status")"
       CAP_PRM="$(awk '/^CapPrm:/ {print $2}' "/proc/$MAIN_PID/status")"
       CAP_EFF="$(awk '/^CapEff:/ {print $2}' "/proc/$MAIN_PID/status")"
+      NNP="$(awk '/^NoNewPrivs:/ {print $2}' "/proc/$MAIN_PID/status")"
       REQUIRED_CAPS=$(( (1<<10) | (1<<12) | (1<<13) ))
-      HELPER_OK=0
-      if [ -f "$HELPER_PATH" ] && [ ! -L "$HELPER_PATH" ] \
-        && [ "$(stat -c %u "$HELPER_PATH" 2>/dev/null)" = "0" ] \
-        && [ "$(stat -c %g "$HELPER_PATH" 2>/dev/null)" = "$(id -g flyx-agent)" ] \
-        && [ "$(stat -c %a "$HELPER_PATH" 2>/dev/null)" = "4750" ]; then
-        HELPER_OK=1
+      ROOTD_OK=0
+      if systemctl is-active --quiet flyx-agent-rootd \
+        && [ -f "$ROOTD_PATH" ] && [ ! -L "$ROOTD_PATH" ] \
+        && [ "$(stat -c %u:%g:%a "$ROOTD_PATH" 2>/dev/null)" = "0:0:700" ] \
+        && [ -S /run/flyx-agent-rootd/helper.sock ] \
+        && [ "$(stat -c %u:%g:%a /run/flyx-agent-rootd/helper.sock 2>/dev/null)" = "0:$(id -g flyx-agent):660" ]; then
+        ROOTD_OK=1
       fi
       if [ "$RUN_UID" = "$AGENT_UID" ] && [ -n "$CAP_AMB" ] && [ -n "$CAP_PRM" ] && [ -n "$CAP_EFF" ] \
         && [ $((16#$CAP_AMB)) -eq $REQUIRED_CAPS ] \
         && [ $((16#$CAP_PRM)) -eq $REQUIRED_CAPS ] \
-        && [ $((16#$CAP_EFF)) -eq $REQUIRED_CAPS ] && [ "$HELPER_OK" = 1 ]; then VERIFY_OK=1; break; fi
+        && [ $((16#$CAP_EFF)) -eq $REQUIRED_CAPS ] \
+        && [ "$NNP" = "1" ] && [ "$ROOTD_OK" = 1 ]; then VERIFY_OK=1; break; fi
     fi
   fi
   sleep 1
 done
 if [ "$VERIFY_OK" != 1 ]; then
   echo "flyx-agent 未以 flyx-agent 用户正常启动，请查看: journalctl -u flyx-agent -n 50" >&2
-  echo "检查: 进程应以 flyx-agent 运行且仅有 NET_BIND_SERVICE NET_ADMIN NET_RAW ambient capabilities；" >&2
-  echo "      $HELPER_PATH 必须存在且为 root:flyx-agent 4750 的 setuid helper。" >&2
+  echo "检查: 进程应以 flyx-agent 运行、仅有 NET_BIND_SERVICE NET_ADMIN NET_RAW capabilities 且 NoNewPrivs=1；" >&2
+  echo "      flyx-agent-rootd.service 必须 active，$ROOTD_PATH 为 root:root 0700，/run/flyx-agent-rootd/helper.sock 为 root:flyx-agent 0660。" >&2
   echo "常见原因: flyx-agent/flyx-kernel 用户不存在、/etc/flyx-agent 或 /var/lib/flyx-agent 权限未迁移、" >&2
   echo "或旧内核的 SystemCallFilter 兼容问题（可临时注释 unit 中的 SystemCallFilter 行验证）。" >&2
   exit 1
 fi
-echo "flyx-agent 已启动（以 flyx-agent 用户运行）"
+# Migration complete: remove the legacy setuid helper now that the
+# daemon is verified up and the agent no longer has privilege to use it.
+if [ -e "$HELPER_PATH" ] || [ -L "$HELPER_PATH" ]; then
+  rm -f "$HELPER_PATH"
+  echo "已移除旧 setuid helper: $HELPER_PATH"
+fi
+echo "flyx-agent 已启动（以 flyx-agent 用户运行，root daemon 代理特权操作，NoNewPrivileges=yes）"
