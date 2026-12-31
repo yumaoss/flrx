@@ -165,6 +165,64 @@ fn cleaned_last_error_for_get(
     parts.join("；")
 }
 
+/// Cap a stored `last_error` at 512 chars without letting
+/// retained legacy warnings / preserved notices crowd out
+/// the real failure (FW-32): the text is partitioned into
+/// error / warning / notice tiers, errors are written first
+/// with a guaranteed budget, and warnings/notices share
+/// only the remainder (separately truncated). A plain
+/// `.chars().take(512)` over a warnings-first join could
+/// cut the trailing `后台同步防火墙失败：…` segment off
+/// entirely, making `firewall_last_error_is_failure` return
+/// false (missed badge/notification, reconcile retry
+/// degrading to the 30-minute stale pace).
+fn cap_last_error(text: &str) -> String {
+    const CAP: usize = 512;
+    if text.chars().count() <= CAP {
+        return text.to_string();
+    }
+    let (errors, warnings, notices) = partition_firewall_segments(text);
+    let errors = errors.join("；");
+    let warnings = warnings.join("；");
+    let notices = notices.join("；");
+    let take = |s: &str, n: usize| s.chars().take(n).collect::<String>();
+    // Reserve room for the lower tiers when they exist so a
+    // huge error does not erase every retained warning, but
+    // the error tier always keeps the majority of the budget
+    // (its failure markers must survive).
+    let error_budget = if warnings.is_empty() && notices.is_empty() {
+        CAP
+    } else {
+        320
+    };
+    let mut parts: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    let push_tier = |tier: String, budget: usize, parts: &mut Vec<String>, used: &mut usize| {
+        if tier.is_empty() || budget == 0 {
+            return;
+        }
+        let sep = if parts.is_empty() { 0 } else { 1 };
+        let room = budget.min(CAP.saturating_sub(*used + sep));
+        if room == 0 {
+            return;
+        }
+        let kept = take(&tier, room);
+        *used += sep + kept.chars().count();
+        parts.push(kept);
+    };
+    push_tier(errors, error_budget, &mut parts, &mut used);
+    // Warnings (badge-relevant) before notices; reserve a
+    // slice for notices when both are present.
+    let warning_budget = if notices.is_empty() {
+        CAP
+    } else {
+        CAP.saturating_sub(used + 65)
+    };
+    push_tier(warnings, warning_budget, &mut parts, &mut used);
+    push_tier(notices, CAP, &mut parts, &mut used);
+    parts.join("；")
+}
+
 /// Legacy warning segments still living only in a stored
 /// `last_error` (pre-partition rows whose warning snapshot
 /// was never stored).
@@ -181,17 +239,24 @@ fn legacy_warning_segments_of(last_error: &str) -> Vec<String> {
 /// replacing it wholesale (apply entering pending, confirm
 /// plan-build failure, background-sync failure, SSH key-login
 /// confirmation, agent-config adoption, …) would make a
-/// standing warning silently disappear. Segments go first so
-/// the writers' 512-char cap truncates the new text, never
-/// the retained warning. With key-only SSH login the SSH
-/// any-source segment is deliberately dropped (suppressed);
-/// every other legacy segment is retained.
+/// standing warning silently disappear. The new text (the
+/// real error / notice being written) goes first and the
+/// retained segments after it: writers cap through
+/// `cap_last_error`, which budgets the error tier ahead of
+/// warnings, so a long legacy warning can no longer push
+/// the failure marker past the 512-char cap (FW-32). With
+/// key-only SSH login the SSH any-source segment is
+/// deliberately dropped (suppressed); every other legacy
+/// segment is retained.
 fn retain_legacy_warning_segments(
     new_text: &str,
     existing_last_error: &str,
     ssh_key_only: bool,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
+    if !new_text.trim().is_empty() {
+        parts.push(new_text.to_string());
+    }
     for segment in legacy_warning_segments_of(existing_last_error) {
         if ssh_key_only && is_ssh_any_source_warning(&segment) {
             continue;
@@ -200,10 +265,55 @@ fn retain_legacy_warning_segments(
             parts.push(segment);
         }
     }
-    if !new_text.trim().is_empty() {
-        parts.push(new_text.to_string());
-    }
     parts.join("；")
+}
+
+/// Instance identity of a warning message for legacy-seed
+/// deduplication (FW-44): the quoted label (`规则「ssh」`,
+/// `本机端口转发「lf」`, …) plus every number in the text
+/// (SSH/sensitive/in/out ports, stats range). Two warnings
+/// of the same kind are the same instance only when label
+/// and numbers match — a computed ackable SSH warning for
+/// port 22 must not supersede a legacy segment about port
+/// 52021. Kinds with neither label nor numbers (accept
+/// policies, Docker standard, ACME's fixed 80) are
+/// single-instance, so their key is just the kind;
+/// trusted-interfaces carries its instance in the iface
+/// list text itself.
+fn warning_instance_key(kind: &str, message: &str) -> String {
+    if kind == "trusted_interfaces" {
+        return format!("{kind}|{message}");
+    }
+    // Single-instance kinds: wording/version numbers in the
+    // message must not split one standing warning into two.
+    if matches!(
+        kind,
+        "acme_http_80"
+            | "input_policy_accept"
+            | "forward_policy_accept"
+            | "docker_standard"
+            | "old_agent_degraded"
+    ) {
+        return kind.to_string();
+    }
+    let label = message
+        .split('「')
+        .nth(1)
+        .and_then(|rest| rest.split('」').next())
+        .unwrap_or("");
+    let mut numbers: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for c in message.chars() {
+        if c.is_ascii_digit() {
+            cur.push(c);
+        } else if !cur.is_empty() {
+            numbers.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        numbers.push(cur);
+    }
+    format!("{kind}|{label}|{}", numbers.join(","))
 }
 
 /// Seed legacy warning segments from a stored `last_error`
@@ -214,8 +324,11 @@ fn retain_legacy_warning_segments(
 /// recompute is definitive for its kind (`definitive` — the
 /// computed set is authoritative: a segment it does not
 /// reproduce is fixed/superseded, not retained), or when a
-/// fingerprinted computed warning of the same kind (or the
-/// verbatim message) already supersedes it.
+/// fingerprinted computed warning of the same instance
+/// (same kind + label + ports, or the verbatim message)
+/// already supersedes it. Same kind alone is not enough
+/// (FW-44): a computed SSH warning for one port must not
+/// swallow a legacy segment about another port.
 fn seed_legacy_warnings(
     warnings: &mut Vec<FirewallWarning>,
     existing_last_error: &str,
@@ -230,10 +343,13 @@ fn seed_legacy_warnings(
         if definitive(kind) {
             continue;
         }
-        if warnings
-            .iter()
-            .any(|w| w.message == segment || (w.kind == kind && w.ackable))
-        {
+        let instance = warning_instance_key(kind, &segment);
+        if warnings.iter().any(|w| {
+            w.message == segment
+                || (w.kind == kind
+                    && w.ackable
+                    && warning_instance_key(&w.kind, &w.message) == instance)
+        }) {
             continue;
         }
         warnings.push(FirewallWarning::unackable(kind, segment));
@@ -344,6 +460,73 @@ fn prune_warning_acks(
 /// `last_error` on the assumption the snapshot now holds
 /// them must check this.
 fn store_warning_snapshot(conn: &Connection, node_id: i64, warnings: &[FirewallWarning]) -> bool {
+    store_warning_snapshot_inner(conn, node_id, warnings, false)
+}
+
+/// As `store_warning_snapshot`, but acknowledgements of
+/// SSH-dependent warnings are exempt from pruning. Used
+/// when SSH ports/auth were not probed for this recompute
+/// (offline GET / warning-ack, probe-failed confirm or
+/// background sync): the computed set cannot reproduce
+/// those warnings, so their absence proves nothing — in
+/// particular an ack made against a pending candidate
+/// (not yet in the stored snapshot) must not be pruned by
+/// the first unprobed snapshot store after confirm
+/// (FW-41). The next probed recompute prunes definitively.
+fn store_warning_snapshot_preserving_ssh_acks(
+    conn: &Connection,
+    node_id: i64,
+    warnings: &[FirewallWarning],
+) -> bool {
+    store_warning_snapshot_inner(conn, node_id, warnings, true)
+}
+
+/// Store a snapshot computed with (`ssh_known`) or without
+/// a live SSH probe; unprobed stores preserve SSH-dependent
+/// acknowledgements (see above).
+fn store_warning_snapshot_for_ssh_known(
+    conn: &Connection,
+    node_id: i64,
+    warnings: &[FirewallWarning],
+    ssh_known: bool,
+) -> bool {
+    if ssh_known {
+        store_warning_snapshot(conn, node_id, warnings)
+    } else {
+        store_warning_snapshot_preserving_ssh_acks(conn, node_id, warnings)
+    }
+}
+
+fn store_warning_snapshot_inner(
+    conn: &Connection,
+    node_id: i64,
+    warnings: &[FirewallWarning],
+    preserve_ssh_acks: bool,
+) -> bool {
+    // Snapshot write + ack read/prune run in one SQLite
+    // transaction (FW-12): the first UPDATE takes the write
+    // lock, so a concurrent warning-ack / apply on another
+    // pooled connection cannot interleave between the
+    // snapshot UPDATE and the ack SELECT/UPDATE and have
+    // its acknowledgement read stale or pruned away. If the
+    // caller already holds a transaction, BEGIN fails and
+    // the sequence runs inside that outer transaction.
+    match conn.unchecked_transaction() {
+        Ok(tx) => {
+            let stored =
+                store_warning_snapshot_tx(&tx, node_id, warnings, preserve_ssh_acks);
+            stored && tx.commit().is_ok()
+        }
+        Err(_) => store_warning_snapshot_tx(conn, node_id, warnings, preserve_ssh_acks),
+    }
+}
+
+fn store_warning_snapshot_tx(
+    conn: &Connection,
+    node_id: i64,
+    warnings: &[FirewallWarning],
+    preserve_ssh_acks: bool,
+) -> bool {
     let json = serde_json::to_string(warnings).unwrap_or_else(|_| "[]".into());
     // Actually stored means a row was updated: an UPDATE
     // against a missing row succeeds with 0 rows affected,
@@ -356,13 +539,27 @@ fn store_warning_snapshot(conn: &Connection, node_id: i64, warnings: &[FirewallW
         ),
         Ok(rows) if rows > 0
     );
+    if !stored {
+        return false;
+    }
     if let Ok(raw) = conn.query_row(
         "SELECT COALESCE(warning_acks_json, '') FROM node_firewall WHERE node_id = ?1",
         params![node_id],
         |r| r.get::<_, String>(0),
     ) {
         let acks = parse_warning_acks(&raw);
-        let pruned = prune_warning_acks(&acks, warnings);
+        let mut pruned = prune_warning_acks(&acks, warnings);
+        if preserve_ssh_acks {
+            for ack in &acks {
+                if SSH_DEPENDENT_WARNING_KINDS.contains(&ack.kind.as_str())
+                    && !pruned
+                        .iter()
+                        .any(|a| a.kind == ack.kind && a.fingerprint == ack.fingerprint)
+                {
+                    pruned.push(ack.clone());
+                }
+            }
+        }
         if pruned.len() != acks.len() {
             let acks_json = serde_json::to_string(&pruned).unwrap_or_else(|_| "[]".into());
             let _ = conn.execute(
@@ -395,8 +592,8 @@ const SSH_DEPENDENT_WARNING_KINDS: &[&str] = &[
 ///   that class (`unackable_recomputed == false`), or when
 ///   SSH is unknown and the entry is SSH-dependent. An
 ///   unackable entry superseded by a computed ackable warning
-///   of the same kind (legacy segment now fingerprinted) is
-///   dropped.
+///   of the same instance (legacy segment now fingerprinted;
+///   same kind alone is not enough, FW-44) is dropped.
 fn merge_warning_snapshot(
     mut warnings: Vec<FirewallWarning>,
     snapshot: &[FirewallWarning],
@@ -419,8 +616,15 @@ fn merge_warning_snapshot(
             true
         } else if !w.ackable && !unackable_recomputed {
             // Superseded by a fingerprinted computed warning
-            // of the same kind: the legacy entry is redundant.
-            !warnings.iter().any(|c| c.kind == w.kind && c.ackable)
+            // of the same instance: the legacy entry is
+            // redundant. A same-kind warning for a different
+            // port/rule does not supersede it.
+            let instance = warning_instance_key(&w.kind, &w.message);
+            !warnings.iter().any(|c| {
+                c.kind == w.kind
+                    && c.ackable
+                    && warning_instance_key(&c.kind, &c.message) == instance
+            })
         } else {
             false
         };
@@ -441,6 +645,50 @@ fn retain_snapshot_ssh_warnings(
     ssh_known: bool,
 ) -> Vec<FirewallWarning> {
     merge_warning_snapshot(warnings, snapshot, ssh_known, false)
+}
+
+/// Re-add unackable SSH-dependent snapshot entries after a
+/// recompute that stripped the unackable class wholesale
+/// (background sync's old-agent-gate re-derivation) when
+/// SSH was not probed (FW-44): with `input_policy=accept`
+/// a probe failure does not pause the sync, and the
+/// gate-definitive merge (`ssh_known=true,
+/// unackable_recomputed=true`) would otherwise clear a
+/// migrated unackable SSH warning the recompute never saw.
+/// Ackable SSH entries survive that strip on their own;
+/// only the unackable ones need restoring. Entries
+/// superseded by a same-instance ackable warning stay out.
+fn retain_unprobed_ssh_snapshot_entries(
+    mut warnings: Vec<FirewallWarning>,
+    snapshot: &[FirewallWarning],
+    ssh_known: bool,
+) -> Vec<FirewallWarning> {
+    if ssh_known {
+        return warnings;
+    }
+    for w in snapshot {
+        if w.ackable || !SSH_DEPENDENT_WARNING_KINDS.contains(&w.kind.as_str()) {
+            continue;
+        }
+        if warnings
+            .iter()
+            .any(|c| c.kind == w.kind && c.message == w.message)
+        {
+            continue;
+        }
+        let instance = warning_instance_key(&w.kind, &w.message);
+        if warnings.iter().any(|c| {
+            c.kind == w.kind
+                && c.ackable
+                && warning_instance_key(&c.kind, &c.message) == instance
+        }) {
+            continue;
+        }
+        warnings.push(w.clone());
+    }
+    warnings.sort_by(|a, b| a.message.cmp(&b.message).then(a.kind.cmp(&b.kind)));
+    warnings.dedup_by(|a, b| a.kind == b.kind && a.message == b.message);
+    warnings
 }
 
 /// Node-list badge state from stored tiers: a real error or
@@ -473,6 +721,60 @@ pub fn firewall_badge_state(
         unacked,
         errors.join("；"),
     )
+}
+
+/// Badge state for the node list, aware of the stored
+/// enabled flag (FW-42): a disabled firewall must not badge
+/// for a stale `old_agent_degraded` snapshot entry (the
+/// degradation describes a live managed-port dispatch that
+/// no longer happens once disabled; disabling now also
+/// clears the snapshot, this covers rows disabled before
+/// that cleanup or by import). Real errors and other
+/// warnings still badge exactly as `firewall_badge_state`.
+pub fn firewall_badge_state_for_enabled(
+    enabled: bool,
+    last_error: &str,
+    last_warnings_json: &str,
+    warning_acks_json: &str,
+) -> (bool, bool, usize, String) {
+    if enabled {
+        return firewall_badge_state(last_error, last_warnings_json, warning_acks_json);
+    }
+    let snapshot: Vec<FirewallWarning> = parse_warning_snapshot(last_warnings_json)
+        .into_iter()
+        .filter(|w| w.kind != "old_agent_degraded")
+        .collect();
+    // A legacy degradation segment still living in
+    // last_error is likewise not a standing warning of a
+    // disabled firewall.
+    let cleaned_error = split_firewall_segments(last_error)
+        .into_iter()
+        .filter(|seg| {
+            !seg.contains("入站监听地址收窄（listenAddrs）")
+                && !seg.starts_with("请升级 agent")
+        })
+        .collect::<Vec<_>>()
+        .join("；");
+    let snapshot_json = serde_json::to_string(&snapshot).unwrap_or_else(|_| "[]".into());
+    // With the degradation filtered out the snapshot may
+    // become empty; an explicitly empty snapshot must not
+    // fall back to counting legacy warning segments that
+    // the snapshot had already superseded. Only pass the
+    // cleaned last_error through when the original row had
+    // no snapshot at all (true legacy row).
+    if parse_warning_snapshot(last_warnings_json).is_empty() {
+        firewall_badge_state(&cleaned_error, &snapshot_json, warning_acks_json)
+    } else {
+        let (badge, has_error, unacked, _) =
+            firewall_badge_state("", &snapshot_json, warning_acks_json);
+        let (errors, _, _) = partition_firewall_segments(&cleaned_error);
+        (
+            has_error || badge || !errors.is_empty(),
+            !errors.is_empty(),
+            unacked,
+            errors.join("；"),
+        )
+    }
 }
 
 const WS_RECONNECT_WAIT_SECS: u64 = 12;
@@ -1007,32 +1309,39 @@ fn pending_source_changed_last_error(existing_last_error: &str, changed_node_id:
     let note = format!(
         "待确认防火墙配置引用的来源节点 {changed_node_id} 已变更，确认后将自动按最新 IP 重新同步"
     );
+    // Existing error tier first, the notice after it: the
+    // 512-char cap must never let a notice crowd out a real
+    // failure marker (FW-32).
     let merged = if existing.is_empty() {
         note
     } else if existing.contains(&note) {
         existing
     } else {
-        format!("{note}；{existing}")
+        format!("{existing}；{note}")
     };
     retain_legacy_warning_segments(&merged, existing_last_error, false)
 }
 
 /// `warning` with any preserved notices from the previous
 /// `last_error` merged in (deduplicated), for background-sync /
-/// confirm write-backs.
+/// confirm write-backs. The new text (real error first)
+/// leads and preserved notices follow, so the writers'
+/// 512-char cap cannot truncate the failure marker behind
+/// a long notice (FW-32; `cap_last_error` budgets tiers
+/// the same way).
 fn merge_preserved_notices(warning: String, existing_last_error: &str) -> String {
     let preserved = preserved_last_error_notices(existing_last_error);
     if preserved.is_empty() {
         return warning;
     }
     let mut parts: Vec<String> = Vec::new();
+    if !warning.trim().is_empty() {
+        parts.push(warning.clone());
+    }
     for seg in preserved {
         if !warning.contains(&seg) && !parts.contains(&seg) {
             parts.push(seg);
         }
-    }
-    if !warning.trim().is_empty() {
-        parts.push(warning);
     }
     parts.join("；")
 }
@@ -1770,12 +2079,21 @@ fn build_plan_from_config(
 ///   every background sync during the panel-first upgrade window
 ///   for any specific-bind inbound, and the degraded form (all
 ///   interfaces) is the pre-existing behavior, now explicit.
+///
+/// A disabled plan is never gated (FW-42): turning the
+/// firewall off dispatches no managed openings, so an
+/// active iperf temporary opening must not refuse the
+/// disable, and no `old_agent_degraded` warning may be
+/// minted for a disabled config (it would badge forever).
 fn old_agent_firewall_gate(
     conn: &Connection,
     node_id: i64,
     panel_version: &str,
     plan: &FirewallPlan,
 ) -> (Option<String>, Option<String>) {
+    if !plan.config.enabled {
+        return (None, None);
+    }
     let restricted_temp = plan
         .managed_ports
         .iter()
@@ -1990,11 +2308,30 @@ fn store_background_sync_last_error(
         let _ = conn.execute(
             "UPDATE node_firewall SET last_error = ?1, updated_time = ?3 WHERE node_id = ?2",
             params![
-                stored.chars().take(512).collect::<String>(),
+                cap_last_error(&stored),
                 node_id,
                 Utc::now().timestamp_millis()
             ],
         );
+    }
+}
+
+/// Agent-returned background-sync failure text with the
+/// uniform failure prefix (FW-11). Every other failure
+/// branch (plan build, render, serialize, transport)
+/// already stores `后台同步防火墙失败：…`; the agent
+/// rejection branch stored the raw agent message, several
+/// of which (`nftables 规则预检失败`, `安全拦截：…`, …)
+/// matched no failure marker, so the badge/notification
+/// missed it and reconcile fell back to the 30-minute pace.
+fn background_sync_agent_failure_message(message: &str) -> String {
+    let message = message.trim();
+    if message.starts_with("后台同步防火墙失败") {
+        message.to_string()
+    } else if message.is_empty() {
+        "后台同步防火墙失败：agent 未返回失败原因".to_string()
+    } else {
+        format!("后台同步防火墙失败：{message}")
     }
 }
 
@@ -2203,7 +2540,12 @@ pub async fn sync_node_firewall_if_confirmed(
                             || !SSH_DEPENDENT_WARNING_KINDS.contains(&kind)
                     },
                 );
-                store_warning_snapshot(&conn, node_id, &structured_warnings);
+                store_warning_snapshot_for_ssh_known(
+                    &conn,
+                    node_id,
+                    &structured_warnings,
+                    ssh_probe_known,
+                );
             }
         }
         if let Some(reason) =
@@ -2251,11 +2593,21 @@ pub async fn sync_node_firewall_if_confirmed(
         structured_warnings = merge_warning_snapshot(
             structured_warnings,
             &last_warnings,
-            // SSH-dependent entries were already retained in
-            // the first merge when unprobed; do not re-add
-            // legacy unackable entries here.
+            // The gate recompute is definitive for the
+            // unackable class (old-agent degradation), so
+            // legacy unackable entries are not re-added here.
             true,
             true,
+        );
+        // …but when SSH was not probed (probe failure under
+        // an accept input policy does not pause the sync),
+        // that strip also dropped unackable SSH-dependent
+        // snapshot entries the recompute never saw; restore
+        // them instead of clearing the badge (FW-44).
+        structured_warnings = retain_unprobed_ssh_snapshot_entries(
+            structured_warnings,
+            &last_warnings,
+            ssh_probe_known,
         );
         // The ackable-only retain above also dropped legacy
         // segments seeded into the first snapshot; re-seed
@@ -2271,8 +2623,12 @@ pub async fn sync_node_firewall_if_confirmed(
             ssh_key_only,
             |kind| ssh_probe_known || !SSH_DEPENDENT_WARNING_KINDS.contains(&kind),
         );
-        warning_snapshot_stored =
-            store_warning_snapshot(&conn, node_id, &structured_warnings);
+        warning_snapshot_stored = store_warning_snapshot_for_ssh_known(
+            &conn,
+            node_id,
+            &structured_warnings,
+            ssh_probe_known,
+        );
     }
     let script = match render_firewall_script(&plan) {
         Ok(script) => script,
@@ -2345,7 +2701,7 @@ pub async fn sync_node_firewall_if_confirmed(
                     "UPDATE node_firewall SET last_applied_hash = ?1, last_error = ?2, updated_time = ?3 WHERE node_id = ?4",
                     params![
                         hash,
-                        warning.chars().take(512).collect::<String>(),
+                        cap_last_error(&warning),
                         Utc::now().timestamp_millis(),
                         node_id
                     ],
@@ -2354,14 +2710,19 @@ pub async fn sync_node_firewall_if_confirmed(
             Ok(FirewallSyncOutcome::Applied)
         }
         Ok(resp) => {
+            // Agent-returned rejection: same failure prefix
+            // as every other background-sync failure branch
+            // (FW-11), so failure markers / reconcile pacing
+            // / notifications see it.
+            let message = background_sync_agent_failure_message(&resp.message);
             store_background_sync_last_error(
                 state,
                 node_id,
-                &resp.message,
+                &message,
                 &source_warnings,
                 ssh_key_only,
             );
-            Err(anyhow!(resp.message))
+            Err(anyhow!(message))
         }
         Err(e) => {
             // Transport failure (offline / send failed / timeout /
@@ -2394,7 +2755,7 @@ pub fn spawn_sync_node_firewall_if_confirmed(state: AppState, node_id: i64) {
 /// `source_node_ids` after that node's IPs are updated.
 pub fn spawn_sync_firewalls_referencing_node(state: AppState, changed_node_id: i64) {
     tokio::spawn(async move {
-        let target_ids: Vec<i64> = {
+        let (target_ids, pending_note_ids): (Vec<i64>, Vec<i64>) = {
             let Ok(conn) = state.db.get() else { return };
             let now_ms = Utc::now().timestamp_millis();
             // Scan pending candidates too: a pending config that
@@ -2421,6 +2782,7 @@ pub fn spawn_sync_firewalls_referencing_node(state: AppState, changed_node_id: i
                 })
                 .ok();
             let mut ids = Vec::new();
+            let mut pending_note_ids = Vec::new();
             if let Some(rows) = rows {
                 for row in rows.flatten() {
                     let (node_id, enabled, confirmed, cfg_json, pending_json, pending_expires) =
@@ -2432,15 +2794,7 @@ pub fn spawn_sync_firewalls_referencing_node(state: AppState, changed_node_id: i
                             serde_json::from_str::<FirewallConfig>(&pending_json)
                         {
                             if config_references_node(&pending_cfg, changed_node_id) {
-                                let existing = load_firewall_row(&conn, node_id)
-                                    .map(|r| r.last_error)
-                                    .unwrap_or_default();
-                                let merged =
-                                    pending_source_changed_last_error(&existing, changed_node_id);
-                                let _ = conn.execute(
-                                    "UPDATE node_firewall SET last_error = ?1 WHERE node_id = ?2",
-                                    params![merged, node_id],
-                                );
+                                pending_note_ids.push(node_id);
                                 continue;
                             }
                         }
@@ -2454,8 +2808,36 @@ pub fn spawn_sync_firewalls_referencing_node(state: AppState, changed_node_id: i
                     }
                 }
             }
-            ids
+            (ids, pending_note_ids)
         };
+        // Pending-candidate notes are last_error writes:
+        // take the per-node lock and re-check the row is
+        // still pending on a referencing candidate before
+        // writing, so a concurrent apply/confirm/GET cannot
+        // be overwritten by this scan's stale view (FW-12
+        // same-class).
+        for nid in pending_note_ids {
+            let lock = state.node_nft_lock(nid).await;
+            let _lock = lock.lock().await;
+            if let Ok(conn) = state.db.get() {
+                if let Ok(row) = load_firewall_row(&conn, nid) {
+                    let still_referencing = row
+                        .pending_config
+                        .as_ref()
+                        .is_some_and(|cfg| config_references_node(cfg, changed_node_id));
+                    if still_referencing {
+                        let merged = pending_source_changed_last_error(
+                            &row.last_error,
+                            changed_node_id,
+                        );
+                        let _ = conn.execute(
+                            "UPDATE node_firewall SET last_error = ?1 WHERE node_id = ?2",
+                            params![cap_last_error(&merged), nid],
+                        );
+                    }
+                }
+            }
+        }
         for nid in target_ids {
             if let Err(err) = sync_node_firewall_if_confirmed(&state, nid).await {
                 warn!(node_id = nid, changed_node_id, %err, "re-sync firewall referencing updated node failed");
@@ -2485,9 +2867,55 @@ pub fn firewall_last_error_is_failure(last_error: &str) -> bool {
         "回收过期临时",
         "SSH 端口集已变更",
         "不支持受限临时放行",
+        // Agent-returned rejection texts (FW-11): stored
+        // rows from before the uniform background-sync
+        // prefix, and manual-apply failures, carry these
+        // verbatim.
+        "nftables 规则预检失败",
+        "应用防火墙规则失败",
+        "安全拦截：",
+        "已暂停同步",
     ]
     .iter()
     .any(|m| last_error.contains(m))
+}
+
+/// Nodes due for a periodic reconcile at `now` (ms): a
+/// failing confirmed firewall retries after 5 minutes, any
+/// confirmed firewall re-syncs after 30 minutes stale. A
+/// live pending candidate is never trampled, but an
+/// expired one (operator abandoned the confirm, or the
+/// transport died mid-apply) must not exclude the node
+/// forever (FW-10): `load_firewall_row` clears expired
+/// pending state inside the sync itself, using the same
+/// `pending_expires_at + 5s` grace.
+fn reconcile_candidate_ids(conn: &Connection, now: i64) -> Vec<i64> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT node_id, COALESCE(last_error, ''), updated_time FROM node_firewall
+         WHERE enabled = 1 AND confirmed = 1
+           AND (COALESCE(pending_config_json, '') = ''
+                OR (COALESCE(pending_expires_at, 0) > 0
+                    AND pending_expires_at + 5000 < ?1))
+         ORDER BY node_id ASC LIMIT 200",
+    ) else {
+        return Vec::new();
+    };
+    let rows = stmt.query_map(params![now], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+    });
+    let mut ids = Vec::new();
+    if let Ok(rows) = rows {
+        for row in rows.flatten() {
+            let (node_id, last_error, updated_time) = row;
+            let failing_retry = firewall_last_error_is_failure(&last_error)
+                && updated_time < now - 5 * 60 * 1000;
+            let stale = updated_time < now - 30 * 60 * 1000;
+            if failing_retry || stale {
+                ids.push(node_id);
+            }
+        }
+    }
+    ids
 }
 
 /// Periodic reconcile: re-sync confirmed firewalls that are
@@ -2501,30 +2929,7 @@ pub async fn reconcile_confirmed_firewalls(state: &AppState) {
     let now = Utc::now().timestamp_millis();
     let ids: Vec<i64> = {
         let Ok(conn) = state.db.get() else { return };
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT node_id, COALESCE(last_error, ''), updated_time FROM node_firewall
-             WHERE enabled = 1 AND confirmed = 1
-               AND COALESCE(pending_config_json, '') = ''
-             ORDER BY node_id ASC LIMIT 200",
-        ) else {
-            return;
-        };
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
-        });
-        let mut ids = Vec::new();
-        if let Ok(rows) = rows {
-            for row in rows.flatten() {
-                let (node_id, last_error, updated_time) = row;
-                let failing_retry = firewall_last_error_is_failure(&last_error)
-                    && updated_time < now - 5 * 60 * 1000;
-                let stale = updated_time < now - 30 * 60 * 1000;
-                if failing_retry || stale {
-                    ids.push(node_id);
-                }
-            }
-        }
-        ids
+        reconcile_candidate_ids(&conn, now)
     };
     for node_id in ids {
         if let Err(err) = sync_node_firewall_if_confirmed(state, node_id).await {
@@ -2541,6 +2946,18 @@ pub async fn node_firewall_get(
     if node_id <= 0 {
         return err_msg("服务器 ID 不能为空");
     }
+    // GET is not read-only: it reconciles the panel row
+    // against the live probe (clears stale pending, adopts
+    // the agent's confirmed config via UPSERT, stores the
+    // warning snapshot and prunes acks, rewrites last_error).
+    // Hold the per-node lock for the whole probe+write-back
+    // like apply/confirm/warning-ack/background-sync do
+    // (FW-12), so a concurrent apply/confirm/ack cannot be
+    // overwritten by this GET's stale row/probe. The probe
+    // is a plain FirewallStatus RPC; nothing under the lock
+    // re-enters a lock holder.
+    let lock = state.node_nft_lock(node_id).await;
+    let _lock = lock.lock().await;
 
     let (row, managed_ports, has_active_forwards, source_nodes, preview_script, role_info) = {
         let Ok(conn) = state.db.get() else {
@@ -2794,7 +3211,12 @@ pub async fn node_firewall_get(
             && active_pending.is_none()
             && effective_row.enabled
             && effective_row.confirmed
-            && store_warning_snapshot(&conn, node_id, &structured_warnings);
+            && store_warning_snapshot_for_ssh_known(
+                &conn,
+                node_id,
+                &structured_warnings,
+                probe.is_some(),
+            );
         // Strip legacy warning segments from last_error only
         // when the snapshot now holds them; with a pending
         // candidate (or no snapshot for any other reason) they
@@ -2884,6 +3306,13 @@ pub async fn node_firewall_preview(
     if let Err(e) = validate_firewall_config(&cfg) {
         return err_msg(e.to_string());
     }
+    // Preview can write: a password-login detection revokes
+    // the stored manual SSH confirmation. Serialize with
+    // apply/confirm/ack/GET under the per-node lock so a
+    // stale preview probe cannot revoke a confirmation a
+    // concurrent confirm just recorded (FW-12 same-class).
+    let lock = state.node_nft_lock(node_id).await;
+    let _lock = lock.lock().await;
     let ssh_ports: Vec<u16> = req
         .get("sshPorts")
         .and_then(|v| v.as_array())
@@ -3173,7 +3602,7 @@ pub async fn node_firewall_apply(
                             last_error = excluded.last_error",
                         params![
                             node_id,
-                            failure.chars().take(512).collect::<String>(),
+                            cap_last_error(&failure),
                             Utc::now().timestamp_millis()
                         ],
                     );
@@ -3270,7 +3699,7 @@ pub async fn node_firewall_apply(
                                 updated_time = excluded.updated_time",
                             params![
                                 node_id,
-                                merged.chars().take(512).collect::<String>(),
+                                cap_last_error(&merged),
                                 Utc::now().timestamp_millis()
                             ],
                         );
@@ -3317,14 +3746,11 @@ pub async fn node_firewall_apply(
         // the warning vanish after a pending rollback. The
         // immediate-apply branch below strips them only once
         // the seeded snapshot is actually stored.
-        let apply_warning_retained = retain_legacy_warning_segments(
+        let apply_warning_retained = cap_last_error(&retain_legacy_warning_segments(
             &apply_warning,
             &existing_last_error,
             ssh_key_only,
-        )
-        .chars()
-        .take(512)
-        .collect::<String>();
+        ));
         if apply_res.pending_confirm {
             let expires_at = apply_res
                 .rollback_at_ms
@@ -3386,7 +3812,7 @@ pub async fn node_firewall_apply(
                 let _ = conn.execute(
                     "UPDATE node_firewall SET last_error = ?1 WHERE node_id = ?2",
                     params![
-                        apply_warning.chars().take(512).collect::<String>(),
+                        cap_last_error(&apply_warning),
                         node_id
                     ],
                 );
@@ -3519,6 +3945,17 @@ pub async fn node_firewall_confirm(
         Err(e) => return err_msg(format!("确认防火墙变更失败: {e}")),
     }
 
+    // Probe SSH ports/auth before computing the confirmed
+    // warning snapshot (FW-41): computing with no SSH ports
+    // and Unknown auth cannot reproduce the candidate's SSH
+    // warnings, so storing that snapshot pruned
+    // acknowledgements made during the pending window and
+    // copied the pre-confirm snapshot's (possibly fixed)
+    // SSH warnings forward. Probe failure keeps the old
+    // retain behavior, with SSH acks exempt from pruning.
+    let confirm_probe =
+        probe_firewall_host(&state, node_id, Duration::from_secs(8)).await;
+
     let now = Utc::now().timestamp_millis();
     let mut adopted_agent_outer = false;
     let mut confirm_warnings_outer: Vec<String> = Vec::new();
@@ -3582,6 +4019,26 @@ pub async fn node_firewall_confirm(
                 .as_ref()
                 .map(|r| r.last_warnings.clone())
                 .unwrap_or_default();
+            // SSH state under the confirmed config from the
+            // post-confirm probe (FW-41); a password
+            // detection revokes a manual confirmation here
+            // too, like every other probed path.
+            let ssh_confirmation = existing_row
+                .as_ref()
+                .map(|r| r.ssh_key_login.clone())
+                .unwrap_or_default();
+            let (confirm_ssh_state, _) = resolve_ssh_auth_state(
+                &ssh_confirmation,
+                confirm_probe.as_ref(),
+                &confirmed_cfg,
+            );
+            revoke_confirmation_if_password_enabled(
+                &conn,
+                node_id,
+                confirm_ssh_state,
+                &ssh_confirmation,
+            );
+            let confirm_ssh_key_only = confirm_ssh_state.is_key_only();
             let mut confirm_warnings_computed = false;
             let (hash, confirm_warning) =
                 match build_plan_from_config(&conn, node_id, &confirmed_cfg, false, 60, false) {
@@ -3590,19 +4047,29 @@ pub async fn node_firewall_confirm(
                             .map(|script| sha256_hex(script.as_bytes()))
                             .unwrap_or_default();
                         // Structured risk warnings under the
-                        // confirmed config. SSH ports/auth are
-                        // not probed here; retain the snapshot's
-                        // SSH-dependent entries (SSH any-source,
-                        // local-forward/managed collisions) and
-                        // let the background re-sync below
-                        // refresh them live. Old-agent
-                        // degradation is recomputed definitively.
+                        // confirmed config, with the probed SSH
+                        // ports/auth (FW-41): an acknowledgement
+                        // made against the pending candidate
+                        // binds the same fingerprint computed
+                        // here, so it survives the snapshot
+                        // store's ack pruning, and SSH warnings
+                        // the new config fixed are not copied
+                        // from the pre-confirm snapshot. Only a
+                        // failed probe retains the snapshot's
+                        // SSH-dependent entries (and exempts
+                        // their acks from pruning below).
+                        // Old-agent degradation is recomputed
+                        // definitively either way.
+                        let ssh_ports: Vec<u16> = confirm_probe
+                            .as_ref()
+                            .map(|p| p.ssh_ports.clone())
+                            .unwrap_or_default();
                         let mut computed = compute_structured_warnings(
                             &conn,
                             node_id,
                             &plan,
-                            &[],
-                            SshAuthState::Unknown,
+                            &ssh_ports,
+                            confirm_ssh_state,
                         );
                         let (_refuse, degrade) = old_agent_firewall_gate(
                             &conn,
@@ -3619,20 +4086,23 @@ pub async fn node_firewall_confirm(
                         confirm_structured_outer = merge_warning_snapshot(
                             computed,
                             &snapshot_before,
-                            false,
+                            confirm_probe.is_some(),
                             true,
                         );
                         // Seed legacy segments this recompute
-                        // cannot definitively supersede (SSH
-                        // is not probed here, so SSH-dependent
-                        // kinds) into the snapshot, so storing
+                        // cannot definitively supersede
+                        // (SSH-dependent kinds when the probe
+                        // failed) into the snapshot, so storing
                         // it below is what allows stripping
                         // them from last_error.
                         seed_legacy_warnings(
                             &mut confirm_structured_outer,
                             &existing_last_error,
-                            false,
-                            |kind| !SSH_DEPENDENT_WARNING_KINDS.contains(&kind),
+                            confirm_ssh_key_only,
+                            |kind| {
+                                confirm_probe.is_some()
+                                    || !SSH_DEPENDENT_WARNING_KINDS.contains(&kind)
+                            },
                         );
                         // Includes the partial-reference case,
                         // not just fully-empty sources.
@@ -3692,27 +4162,31 @@ pub async fn node_firewall_confirm(
                     // stored, and on success they may be
                     // stripped only once the seeded snapshot
                     // below is actually stored.
-                    retain_legacy_warning_segments(
+                    cap_last_error(&retain_legacy_warning_segments(
                         &confirm_warning,
                         &existing_last_error,
-                        false,
-                    )
-                    .chars()
-                    .take(512)
-                    .collect::<String>(),
+                        confirm_ssh_key_only,
+                    )),
                 ],
             );
             // Only a successful recompute may overwrite the
             // snapshot: a plan-build failure must not clear
             // standing warnings (old-agent degradation,
-            // SSH-dependent entries) from the badge.
+            // SSH-dependent entries) from the badge. An
+            // unprobed store preserves SSH-dependent acks
+            // (FW-41).
             if confirm_warnings_computed
-                && store_warning_snapshot(&conn, node_id, &confirm_structured_outer)
+                && store_warning_snapshot_for_ssh_known(
+                    &conn,
+                    node_id,
+                    &confirm_structured_outer,
+                    confirm_probe.is_some(),
+                )
             {
                 let _ = conn.execute(
                     "UPDATE node_firewall SET last_error = ?1 WHERE node_id = ?2",
                     params![
-                        confirm_warning.chars().take(512).collect::<String>(),
+                        cap_last_error(&confirm_warning),
                         node_id
                     ],
                 );
@@ -3744,7 +4218,7 @@ pub async fn node_firewall_confirm(
                 params![
                     node_id,
                     now,
-                    preserved.chars().take(512).collect::<String>()
+                    cap_last_error(&preserved)
                 ],
             );
         }
@@ -3769,6 +4243,31 @@ pub async fn node_firewall_confirm(
         "warnings": confirm_warnings_outer,
         "structuredWarnings": warnings_json(&confirm_structured_outer, &confirm_acks_outer),
     }))
+}
+
+/// Panel-row write-back after a successful agent rollback:
+/// clear the pending candidate, and — for a never-confirmed
+/// candidate (first enable) — also clear warning
+/// acknowledgements made against it (FW-45). The config
+/// never went live, so re-applying the same dangerous
+/// config later must prompt again instead of silently
+/// reviving the ack. A previously confirmed config's acks
+/// stay: they bind its live slices.
+fn apply_rollback_to_row(conn: &Connection, node_id: i64, now: i64) {
+    let confirmed = load_firewall_row(conn, node_id)
+        .map(|r| r.confirmed)
+        .unwrap_or(false);
+    if confirmed {
+        let _ = conn.execute(
+            "UPDATE node_firewall SET pending_config_json = '', pending_expires_at = 0, updated_time = ?1 WHERE node_id = ?2",
+            params![now, node_id],
+        );
+    } else {
+        let _ = conn.execute(
+            "UPDATE node_firewall SET pending_config_json = '', pending_expires_at = 0, warning_acks_json = '[]', updated_time = ?1 WHERE node_id = ?2",
+            params![now, node_id],
+        );
+    }
 }
 
 pub async fn node_firewall_rollback(
@@ -3806,10 +4305,7 @@ pub async fn node_firewall_rollback(
     }
 
     if let Ok(conn) = state.db.get() {
-        let _ = conn.execute(
-            "UPDATE node_firewall SET pending_config_json = '', pending_expires_at = 0, updated_time = ?1 WHERE node_id = ?2",
-            params![Utc::now().timestamp_millis(), node_id],
-        );
+        apply_rollback_to_row(&conn, node_id, Utc::now().timestamp_millis());
         record_audit(
             &conn,
             auth.user_id,
@@ -3875,6 +4371,65 @@ pub async fn node_firewall_takeover(
         "message": resp.message,
         "probe": resp.data,
     }))
+}
+
+/// Refresh the stored warning snapshot after an SSH auth
+/// state change made through the key-login confirmation
+/// endpoint (FW-45): setting the confirmation suppresses
+/// `ssh_any_source`, clearing it (or a password detection
+/// revoking it) brings the warning back — without a
+/// snapshot refresh the node-list badge kept the pre-change
+/// state until the next GET/background sync. Only the
+/// confirmed config's snapshot is stored (never a pending
+/// candidate's), and only when the config the operator is
+/// looking at is that confirmed config; otherwise the
+/// next GET/background sync recomputes authoritatively.
+/// Returns the refreshed warning set when stored.
+fn refresh_warning_snapshot_after_ssh_state_change(
+    conn: &Connection,
+    node_id: i64,
+    panel_version: &str,
+    row: &StoredFirewallRow,
+    cfg: &FirewallConfig,
+    probe: Option<&FirewallHostProbe>,
+    ssh_state: SshAuthState,
+) -> Option<Vec<FirewallWarning>> {
+    if !row.enabled || !row.confirmed || row.pending_config.is_some() {
+        return None;
+    }
+    if !firewall_configs_match(cfg, &row.config) {
+        return None;
+    }
+    let (plan, _, _, _, _) = build_plan_from_config(
+        conn,
+        node_id,
+        &row.config,
+        false,
+        DEFAULT_CONFIRM_TIMEOUT_SECS,
+        true,
+    )
+    .ok()?;
+    let ssh_ports: Vec<u16> = probe.map(|p| p.ssh_ports.clone()).unwrap_or_default();
+    let mut computed =
+        compute_structured_warnings(conn, node_id, &plan, &ssh_ports, ssh_state);
+    let (_refuse, degrade) = old_agent_firewall_gate(conn, node_id, panel_version, &plan);
+    if let Some(w) = degrade {
+        computed.push(FirewallWarning::unackable("old_agent_degraded", w));
+    }
+    let mut warnings =
+        merge_warning_snapshot(computed, &row.last_warnings, probe.is_some(), true);
+    seed_legacy_warnings(
+        &mut warnings,
+        &row.last_error,
+        ssh_state.is_key_only(),
+        |kind| probe.is_some() || !SSH_DEPENDENT_WARNING_KINDS.contains(&kind),
+    );
+    warnings.sort_by(|a, b| a.message.cmp(&b.message).then(a.kind.cmp(&b.kind)));
+    if store_warning_snapshot_for_ssh_known(conn, node_id, &warnings, probe.is_some()) {
+        Some(warnings)
+    } else {
+        None
+    }
 }
 
 /// Set/clear the manual "SSH is key-only" confirmation.
@@ -3944,10 +4499,26 @@ pub async fn node_firewall_ssh_key_login_confirm(
             probe.as_ref(),
             &cfg,
         );
+        // Clearing brings the SSH any-source warning back:
+        // refresh the snapshot now instead of leaving the
+        // badge suppressed until the next GET/sync (FW-45).
+        let refreshed = state.db.get().ok().and_then(|conn| {
+            refresh_warning_snapshot_after_ssh_state_change(
+                &conn,
+                node_id,
+                &state.cfg.version,
+                &row,
+                &cfg,
+                probe.as_ref(),
+                ssh_state,
+            )
+        });
         return ok(json!({
             "sshAuthState": ssh_state.as_str(),
             "sshKeyLoginConfirmedAt": 0,
             "sshKeyLoginConfirmationStale": false,
+            "structuredWarnings": refreshed
+                .map(|w| warnings_json(&w, &row.warning_acks)),
         }));
     }
 
@@ -3964,26 +4535,67 @@ pub async fn node_firewall_ssh_key_login_confirm(
         resolve_ssh_auth_state(&row.ssh_key_login, Some(&probe), &cfg);
     match ssh_state {
         SshAuthState::KeyOnlyDetected => {
+            // Detected key-only suppresses the SSH warning;
+            // refresh a snapshot minted while auth was
+            // unknown (FW-45).
+            let refreshed = state.db.get().ok().and_then(|conn| {
+                refresh_warning_snapshot_after_ssh_state_change(
+                    &conn,
+                    node_id,
+                    &state.cfg.version,
+                    &row,
+                    &cfg,
+                    Some(&probe),
+                    ssh_state,
+                )
+            });
             return ok(json!({
                 "sshAuthState": ssh_state.as_str(),
                 "sshKeyLoginConfirmedAt": 0,
                 "sshKeyLoginConfirmationStale": false,
                 "message": "已检测到 SSH 密钥登录（密码登录已禁用），无需手动确认",
+                "structuredWarnings": refreshed
+                    .map(|w| warnings_json(&w, &row.warning_acks)),
             }));
         }
         SshAuthState::PasswordEnabled => {
             if let Ok(conn) = state.db.get() {
                 clear_ssh_key_login_confirmation(&conn, node_id);
+                // Revoking the manual confirmation brings
+                // the SSH any-source warning back into the
+                // snapshot immediately (FW-45).
+                refresh_warning_snapshot_after_ssh_state_change(
+                    &conn,
+                    node_id,
+                    &state.cfg.version,
+                    &row,
+                    &cfg,
+                    Some(&probe),
+                    ssh_state,
+                );
             }
             return err_msg(
                 "已检测到 SSH 密码/键盘交互登录开启，不能用手动确认盖过；请在 sshd 禁用密码登录（PasswordAuthentication no 且 KbdInteractiveAuthentication no）后刷新检测，或填管理来源限制 SSH 来源",
             );
         }
         SshAuthState::KeyOnlyConfirmed => {
+            let refreshed = state.db.get().ok().and_then(|conn| {
+                refresh_warning_snapshot_after_ssh_state_change(
+                    &conn,
+                    node_id,
+                    &state.cfg.version,
+                    &row,
+                    &cfg,
+                    Some(&probe),
+                    ssh_state,
+                )
+            });
             return ok(json!({
                 "sshAuthState": ssh_state.as_str(),
                 "sshKeyLoginConfirmedAt": row.ssh_key_login.confirmed_at,
                 "sshKeyLoginConfirmationStale": false,
+                "structuredWarnings": refreshed
+                    .map(|w| warnings_json(&w, &row.warning_acks)),
             }));
         }
         SshAuthState::Unknown => {}
@@ -4034,10 +4646,24 @@ pub async fn node_firewall_ssh_key_login_confirm(
         "",
         &format!("node_id={node_id} ssh_ports={ports:?}"),
     );
+    // Suppressing the SSH any-source warning must reach
+    // the stored snapshot/badge now, not at the next
+    // GET/background sync (FW-45).
+    let refreshed = refresh_warning_snapshot_after_ssh_state_change(
+        &conn,
+        node_id,
+        &state.cfg.version,
+        &row,
+        &cfg,
+        Some(&probe),
+        SshAuthState::KeyOnlyConfirmed,
+    );
     ok(json!({
         "sshAuthState": SshAuthState::KeyOnlyConfirmed.as_str(),
         "sshKeyLoginConfirmedAt": now,
         "sshKeyLoginConfirmationStale": false,
+        "structuredWarnings": refreshed
+            .map(|w| warnings_json(&w, &row.warning_acks)),
     }))
 }
 
@@ -4095,7 +4721,7 @@ pub async fn node_firewall_warning_ack(
     let probe = probe_firewall_host(&state, node_id, Duration::from_secs(8)).await;
     let (ssh_state, _) =
         resolve_ssh_auth_state(&row.ssh_key_login, probe.as_ref(), &effective_cfg);
-    let structured_warnings = {
+    let mut structured_warnings = {
         let Ok(conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
@@ -4123,6 +4749,21 @@ pub async fn node_firewall_warning_ack(
             Err(e) => return err_code(-2, format!("构建防火墙计划失败: {e}")),
         }
     };
+    // Seed legacy warning segments still living only in
+    // last_error before this path stores a snapshot (FW-33):
+    // offline (or probe timeout) the recompute cannot
+    // reproduce SSH-dependent warnings, and storing a
+    // snapshot holding only the just-acknowledged warning
+    // would make firewall_badge_state ignore the remaining
+    // unacknowledged legacy segments in last_error — the
+    // badge would vanish from the node list.
+    seed_legacy_warnings(
+        &mut structured_warnings,
+        &row.last_error,
+        ssh_state.is_key_only(),
+        |kind| probe.is_some() || !SSH_DEPENDENT_WARNING_KINDS.contains(&kind),
+    );
+    structured_warnings.sort_by(|a, b| a.message.cmp(&b.message).then(a.kind.cmp(&b.kind)));
 
     let mut acks = row.warning_acks.clone();
     if acked {
@@ -4164,7 +4805,12 @@ pub async fn node_firewall_warning_ack(
         return err_code(-2, format!("保存已知悉确认失败: {e}"));
     }
     if row.enabled && row.confirmed && row.pending_config.is_none() {
-        store_warning_snapshot(&conn, node_id, &structured_warnings);
+        store_warning_snapshot_for_ssh_known(
+            &conn,
+            node_id,
+            &structured_warnings,
+            probe.is_some(),
+        );
     }
     record_audit(
         &conn,
@@ -4383,17 +5029,24 @@ mod tests {
         // Apply entering pending: last_error is replaced by
         // the apply warning, no snapshot stored — both legacy
         // segments must survive (a pending rollback must not
-        // make them disappear), idempotently, and ahead of
-        // the 512-char truncation.
+        // make them disappear), idempotently. The new text
+        // leads (FW-32) and the tier-budgeted cap keeps both
+        // the failure and the retained warnings.
         let applied = retain_legacy_warning_segments("规则「x」来源解析为空", &existing, false);
+        assert!(applied.starts_with("规则「x」来源解析为空"), "{applied}");
         assert_eq!(legacy_of(&applied).len(), 2, "{applied}");
-        assert!(applied.contains("规则「x」来源解析为空"), "{applied}");
         assert_eq!(
             retain_legacy_warning_segments(&applied, &applied, false),
             applied
         );
-        let long = retain_legacy_warning_segments(&"错".repeat(600), &existing, false);
-        let truncated: String = long.chars().take(512).collect();
+        let long = retain_legacy_warning_segments(
+            &format!("后台同步防火墙失败：{}", "错".repeat(600)),
+            &existing,
+            false,
+        );
+        let truncated = cap_last_error(&long);
+        assert!(truncated.chars().count() <= 512, "{truncated}");
+        assert!(firewall_last_error_is_failure(&truncated), "{truncated}");
         assert_eq!(legacy_of(&truncated).len(), 2, "{truncated}");
 
         // Pending referenced-source-changed note: notice and
@@ -4908,6 +5561,27 @@ mod tests {
     fn firewall_failure_markers_distinguish_warnings() {
         assert!(firewall_last_error_is_failure("后台同步防火墙失败：超时"));
         assert!(firewall_last_error_is_failure("启动恢复防火墙失败: x"));
+        // Agent-returned rejection texts (FW-11), including
+        // rows stored before the uniform prefix existed.
+        for text in [
+            "nftables 规则预检失败: syntax error",
+            "应用防火墙规则失败（已恢复旧持久化状态，旧规则仍在生效）: x",
+            "安全拦截：当前防火墙规则未放行全部检测到的 SSH 端口",
+            "免确认后台同步的防火墙配置与 agent 已确认配置不一致，已暂停同步；请在防火墙页核对后手动应用并确认",
+        ] {
+            assert!(firewall_last_error_is_failure(text), "{text}");
+            let prefixed = background_sync_agent_failure_message(text);
+            assert!(prefixed.starts_with("后台同步防火墙失败："), "{prefixed}");
+            assert!(firewall_last_error_is_failure(&prefixed), "{prefixed}");
+        }
+        // Prefix is idempotent and empty messages still fail.
+        assert_eq!(
+            background_sync_agent_failure_message("后台同步防火墙失败：超时"),
+            "后台同步防火墙失败：超时"
+        );
+        assert!(firewall_last_error_is_failure(
+            &background_sync_agent_failure_message("")
+        ));
         assert!(!firewall_last_error_is_failure("SSH 端口 22 对任意来源放行"));
         assert!(!firewall_last_error_is_failure(""));
     }
@@ -5394,6 +6068,7 @@ mod tests {
         )
         .unwrap();
         let mut plan = FirewallPlan::default();
+        plan.config.enabled = true;
         plan.managed_ports = vec![FirewallManagedPort {
             protocol: "both".into(),
             port: "40001".into(),
@@ -5402,6 +6077,14 @@ mod tests {
             expires_at_ms: now + 60_000,
             ..Default::default()
         }];
+        // Disabled plan is never gated (FW-42): an active
+        // restricted iperf opening must not refuse turning
+        // the firewall off, and no degradation warning is
+        // minted for a disabled config.
+        plan.config.enabled = false;
+        let (refuse, degrade) = old_agent_firewall_gate(&conn, 7, "4.3.34", &plan);
+        assert!(refuse.is_none() && degrade.is_none());
+        plan.config.enabled = true;
         // Old / unknown agent: restricted temporary refused.
         let (refuse, _) = old_agent_firewall_gate(&conn, 7, "4.3.34", &plan);
         assert!(refuse.unwrap().contains("受限临时放行"));
@@ -5421,6 +6104,11 @@ mod tests {
         let (refuse, degrade) = old_agent_firewall_gate(&conn, 7, "4.3.34", &plan);
         assert!(refuse.is_none());
         assert!(degrade.unwrap().contains("listenAddrs"));
+        // Disabled + narrowed: no ghost degradation either.
+        plan.config.enabled = false;
+        let (refuse, degrade) = old_agent_firewall_gate(&conn, 7, "4.3.34", &plan);
+        assert!(refuse.is_none() && degrade.is_none());
+        plan.config.enabled = true;
         // No new fields: no gate even for old agents.
         plan.managed_ports[0].listen_addrs.clear();
         let (refuse, degrade) = old_agent_firewall_gate(&conn, 7, "4.3.34", &plan);
@@ -5594,5 +6282,506 @@ mod tests {
         assert!(!cleared.confirmed && cleared.ports.is_empty() && cleared.fingerprint.is_empty());
         // Missing row loads as unconfirmed default.
         assert!(!load_firewall_row(&conn, 99).unwrap().ssh_key_login.confirmed);
+    }
+
+    #[test]
+    fn reconcile_candidates_include_expired_pending_only() {
+        // FW-10: an abandoned/expired pending candidate must
+        // not exclude a confirmed node from reconcile
+        // forever; a live candidate is never trampled.
+        let (pool, _) = init_memory_pool("test-jwt-secret").unwrap();
+        let conn = pool.get().unwrap();
+        let now = 1_800_000_000_000i64;
+        for id in 1..=6 {
+            conn.execute(
+                "INSERT INTO node (id, name, secret, server_ip, port, created_time)
+                 VALUES (?1, 'n', ?2, '192.0.2.1', '1-65535', 0)",
+                params![id, format!("s{id}")],
+            )
+            .unwrap();
+        }
+        let insert = |id: i64, pending: &str, expires: i64, last_error: &str, updated: i64| {
+            conn.execute(
+                "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json,
+                                            pending_config_json, pending_expires_at,
+                                            last_error, updated_time)
+                 VALUES (?1, 1, 1, '{}', ?2, ?3, ?4, ?5)",
+                params![id, pending, expires, last_error, updated],
+            )
+            .unwrap();
+        };
+        // 1: expired pending + stale -> candidate.
+        insert(1, "{\"enabled\":true}", now - 60_000, "", now - 31 * 60 * 1000);
+        // 2: live pending + stale -> excluded.
+        insert(2, "{\"enabled\":true}", now + 60_000, "", now - 31 * 60 * 1000);
+        // 3: pending within the 5s grace -> excluded.
+        insert(3, "{\"enabled\":true}", now - 4_000, "", now - 31 * 60 * 1000);
+        // 4: no pending, failing, past 5m retry pace -> candidate.
+        insert(4, "", 0, "后台同步防火墙失败：x", now - 6 * 60 * 1000);
+        // 5: no pending, failing, inside retry pace -> excluded.
+        insert(5, "", 0, "后台同步防火墙失败：x", now - 60 * 1000);
+        // 6: expired pending + failing past pace -> candidate.
+        insert(
+            6,
+            "{\"enabled\":true}",
+            now - 60_000,
+            "nftables 规则预检失败: x",
+            now - 6 * 60 * 1000,
+        );
+        assert_eq!(reconcile_candidate_ids(&conn, now), vec![1, 4, 6]);
+    }
+
+    #[test]
+    fn cap_last_error_budgets_error_tier_first() {
+        // FW-32: >512 chars of legacy warning + preserved
+        // notice ahead of a real failure must not truncate
+        // the failure marker away.
+        let legacy = format!(
+            "ACME HTTP-01 需要 80/tcp 对任意来源永久放行{}；不需要时请改用 DNS-01 验证",
+            "（说明）".repeat(120)
+        );
+        let notice = format!(
+            "已采纳 agent 已确认的防火墙配置{}",
+            "（与面板原配置不一致，未后台推回旧配置）".repeat(20)
+        );
+        let failure = "后台同步防火墙失败：nftables 规则预检失败: syntax error";
+        // Even a warnings/notices-first stored text (old
+        // rows) caps to error-first.
+        let stored = format!("{legacy}；{notice}；{failure}");
+        assert!(stored.chars().count() > 512);
+        let capped = cap_last_error(&stored);
+        assert!(capped.chars().count() <= 512, "{capped}");
+        assert!(capped.starts_with("后台同步防火墙失败"), "{capped}");
+        assert!(firewall_last_error_is_failure(&capped), "{capped}");
+        // Warnings/notices keep a separately-truncated slice.
+        assert!(capped.contains("ACME HTTP-01"), "{capped}");
+        // Short text passes through verbatim.
+        assert_eq!(cap_last_error(failure), failure);
+        // Error-only long text keeps the full budget.
+        let long_error = format!("后台同步防火墙失败：{}", "错".repeat(600));
+        let capped = cap_last_error(&long_error);
+        assert_eq!(capped.chars().count(), 512);
+        assert!(firewall_last_error_is_failure(&capped));
+        // merge_preserved_notices / retain order: new error
+        // text leads, notices and legacy warnings follow.
+        let merged = merge_preserved_notices(failure.to_string(), &notice);
+        assert!(merged.starts_with(failure), "{merged}");
+        let retained = retain_legacy_warning_segments(failure, &legacy, false);
+        assert!(retained.starts_with(failure), "{retained}");
+    }
+
+    #[test]
+    fn legacy_seed_and_merge_match_warning_instance() {
+        // FW-44(1): same kind, different port/rule instances
+        // do not supersede each other.
+        let legacy_ssh = "规则「ssh」将 SSH 端口 52021 对任意来源放行且未配置限流";
+        let computed_other_port = FirewallWarning::ackable(
+            "ssh_any_source",
+            "规则「ssh」将 SSH 端口 22 对任意来源放行且未配置限流；建议限制来源".into(),
+            "ssh|22",
+        );
+        let mut warnings = vec![computed_other_port.clone()];
+        seed_legacy_warnings(&mut warnings, legacy_ssh, false, |_| false);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings
+            .iter()
+            .any(|w| !w.ackable && w.message.contains("52021")));
+        // Same instance (same label + port) supersedes.
+        let computed_same = FirewallWarning::ackable(
+            "ssh_any_source",
+            "规则「ssh」将 SSH 端口 52021 对任意来源放行且未配置限流；建议限制来源".into(),
+            "ssh|52021",
+        );
+        let mut warnings = vec![computed_same.clone()];
+        seed_legacy_warnings(&mut warnings, legacy_ssh, false, |_| false);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        // Merge: unackable legacy entry survives a same-kind
+        // different-instance ackable warning, drops for the
+        // same instance.
+        let legacy_entry =
+            FirewallWarning::unackable("ssh_any_source", legacy_ssh.into());
+        let merged = merge_warning_snapshot(
+            vec![computed_other_port],
+            &[legacy_entry.clone()],
+            true,
+            false,
+        );
+        assert_eq!(merged.len(), 2, "{merged:?}");
+        let merged =
+            merge_warning_snapshot(vec![computed_same], &[legacy_entry], true, false);
+        assert_eq!(merged.len(), 1, "{merged:?}");
+    }
+
+    #[test]
+    fn unprobed_sync_retains_unackable_ssh_snapshot_entries() {
+        // FW-44(2): accept-policy probe failure path — the
+        // gate-definitive strip must not clear a migrated
+        // unackable SSH warning.
+        let legacy_ssh = FirewallWarning::unackable(
+            "ssh_any_source",
+            "规则「ssh」将 SSH 端口 52021 对任意来源放行且未配置限流".into(),
+        );
+        let acme = FirewallWarning::ackable(
+            "acme_http_80",
+            "ACME HTTP-01 需要 80/tcp 对任意来源永久放行".into(),
+            "acme=80",
+        );
+        let snapshot = vec![legacy_ssh.clone(), acme.clone()];
+        // Simulate the background-sync second phase: ackable
+        // retain + definitive merge, then restore.
+        let mut structured = snapshot.clone();
+        structured.retain(|w| w.ackable);
+        structured = merge_warning_snapshot(structured, &snapshot, true, true);
+        assert_eq!(structured, vec![acme.clone()]);
+        let restored =
+            retain_unprobed_ssh_snapshot_entries(structured.clone(), &snapshot, false);
+        assert!(restored.contains(&legacy_ssh), "{restored:?}");
+        // Probed recompute is definitive: no restore.
+        let probed =
+            retain_unprobed_ssh_snapshot_entries(structured, &snapshot, true);
+        assert_eq!(probed, vec![acme]);
+    }
+
+    #[test]
+    fn badge_state_disabled_hides_old_agent_degradation() {
+        // FW-42: stale degradation snapshot on a disabled
+        // firewall does not badge; enabled it does; real
+        // errors badge either way.
+        let degraded = FirewallWarning::unackable(
+            "old_agent_degraded",
+            "agent v4.3.33 过旧，入站监听地址收窄（listenAddrs）与 SSH 端口自动剔除不生效；请升级 agent".into(),
+        );
+        let snapshot = serde_json::to_string(&vec![degraded]).unwrap();
+        let (badge, _, unacked, _) =
+            firewall_badge_state_for_enabled(true, "", &snapshot, "");
+        assert!(badge && unacked == 1);
+        let (badge, has_error, unacked, _) =
+            firewall_badge_state_for_enabled(false, "", &snapshot, "");
+        assert!(!badge && !has_error && unacked == 0);
+        let (badge, has_error, _, error_text) = firewall_badge_state_for_enabled(
+            false,
+            "后台同步防火墙失败：超时",
+            &snapshot,
+            "",
+        );
+        assert!(badge && has_error && error_text.contains("后台同步防火墙失败"));
+        // Legacy degradation segment in last_error, disabled.
+        let (badge, _, unacked, _) = firewall_badge_state_for_enabled(
+            false,
+            "agent 过旧，入站监听地址收窄（listenAddrs）不生效；请升级 agent 到 v4.3.36",
+            "",
+            "",
+        );
+        assert!(!badge && unacked == 0);
+    }
+
+    #[test]
+    fn snapshot_store_preserves_ssh_acks_when_unprobed() {
+        // FW-41: ack made against a pending candidate (not
+        // in the stored snapshot) survives an unprobed
+        // snapshot store; a probed definitive store prunes.
+        let (pool, _) = init_memory_pool("test-jwt-secret").unwrap();
+        let conn = pool.get().unwrap();
+        conn.execute(
+            "INSERT INTO node (id, name, secret, server_ip, port, created_time)
+             VALUES (1, 'n1', 's1', '192.0.2.1', '1-65535', 0)",
+            [],
+        )
+        .unwrap();
+        let ssh_ack = WarningAck {
+            kind: "ssh_any_source".into(),
+            fingerprint: "candidate-ssh-fp".into(),
+            acked_at: 1,
+        };
+        let acme_ack = WarningAck {
+            kind: "acme_http_80".into(),
+            fingerprint: "acme-fp".into(),
+            acked_at: 1,
+        };
+        conn.execute(
+            "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, last_error,
+                                        updated_time, warning_acks_json, last_warnings_json)
+             VALUES (1, 1, 1, '{}', '', 0, ?1, '[]')",
+            params![serde_json::to_string(&vec![ssh_ack.clone(), acme_ack]).unwrap()],
+        )
+        .unwrap();
+        // Unprobed store of a set without either warning:
+        // SSH ack preserved, ACME ack pruned, snapshot and
+        // ack prune land together (one transaction).
+        assert!(store_warning_snapshot_for_ssh_known(&conn, 1, &[], false));
+        let row = load_firewall_row(&conn, 1).unwrap();
+        assert_eq!(row.warning_acks, vec![ssh_ack.clone()]);
+        // Probed store is definitive: SSH ack prunes too.
+        assert!(store_warning_snapshot_for_ssh_known(&conn, 1, &[], true));
+        assert!(load_firewall_row(&conn, 1).unwrap().warning_acks.is_empty());
+        // Confirm-time fingerprint continuity: the warning
+        // computed under the confirmed config with probed
+        // SSH ports/auth carries the same fingerprint the
+        // pending-window ack bound, so storing it keeps the
+        // ack (no pruning).
+        let cfg = FirewallConfig {
+            enabled: true,
+            rules: vec![FirewallRule {
+                id: "ssh".into(),
+                name: "ssh".into(),
+                enabled: true,
+                action: "accept".into(),
+                protocol: "tcp".into(),
+                port: "52021".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let plan = FirewallPlan {
+            config: cfg,
+            ..Default::default()
+        };
+        let computed = compute_structured_warnings(
+            &conn,
+            1,
+            &plan,
+            &[52021],
+            SshAuthState::Unknown,
+        );
+        let ssh_warning = computed
+            .iter()
+            .find(|w| w.kind == "ssh_any_source")
+            .expect("ssh warning computed");
+        let ack = WarningAck {
+            kind: ssh_warning.kind.clone(),
+            fingerprint: ssh_warning.fingerprint.clone(),
+            acked_at: 2,
+        };
+        conn.execute(
+            "UPDATE node_firewall SET warning_acks_json = ?1 WHERE node_id = 1",
+            params![serde_json::to_string(&vec![ack.clone()]).unwrap()],
+        )
+        .unwrap();
+        assert!(store_warning_snapshot(&conn, 1, &computed));
+        assert_eq!(load_firewall_row(&conn, 1).unwrap().warning_acks, vec![ack]);
+    }
+
+    #[tokio::test]
+    async fn warning_ack_offline_seeds_legacy_warnings() {
+        // FW-33: offline ack of one warning must not store
+        // a snapshot that hides the remaining unacknowledged
+        // legacy SSH warning in last_error.
+        let (pool, jwt) = init_memory_pool("test-jwt-secret").unwrap();
+        let cfg = crate::config::PanelConfig {
+            addr: "127.0.0.1:0".into(),
+            db_path: std::path::PathBuf::from(":memory:"),
+            jwt_secret: "test-jwt-secret".into(),
+            frontend_dir: std::path::PathBuf::from("/nonexistent-frontend"),
+            builtin_status_theme_dir: std::path::PathBuf::from("/nonexistent-theme"),
+            status_themes_dir: std::path::PathBuf::from("/nonexistent-themes"),
+            version: "4.0.0-test".into(),
+            agent_bin_dir: std::path::PathBuf::from("/nonexistent-bin"),
+            trusted_proxies: Vec::new(),
+            cors_allowed_origins: Vec::new(),
+        };
+        let state = AppState::new(cfg, pool, jwt);
+        let fw_cfg = FirewallConfig {
+            enabled: true,
+            input_policy: "accept".into(),
+            ..Default::default()
+        };
+        let legacy_ssh = "规则「ssh」将 SSH 端口 52021 对任意来源放行且未配置限流";
+        {
+            let conn = state.db.get().unwrap();
+            conn.execute(
+                "INSERT INTO node (id, name, secret, server_ip, created_time)
+                 VALUES (1, 'n1', 's1', '192.0.2.1', 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json,
+                                            pending_config_json, last_error, updated_time,
+                                            warning_acks_json, last_warnings_json)
+                 VALUES (1, 1, 1, ?1, '', ?2, 0, '[]', '')",
+                params![serde_json::to_string(&fw_cfg).unwrap(), legacy_ssh],
+            )
+            .unwrap();
+        }
+        let accept_warning = FirewallWarning::ackable(
+            "input_policy_accept",
+            "入站默认策略为 accept".into(),
+            "input=accept",
+        );
+        // Node offline: probe returns None.
+        let resp = node_firewall_warning_ack(
+            State(state.clone()),
+            Extension(AuthUser {
+                user_id: 1,
+                username: "admin".into(),
+                role_id: 0,
+            }),
+            Json(json!({
+                "nodeId": 1,
+                "kind": "input_policy_accept",
+                "fingerprint": accept_warning.fingerprint,
+                "acked": true,
+            })),
+        )
+        .await;
+        assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
+        let conn = state.db.get().unwrap();
+        let row = load_firewall_row(&conn, 1).unwrap();
+        // Snapshot holds the acked warning AND the seeded
+        // legacy SSH warning; badge still shows 1 unacked.
+        assert!(row
+            .last_warnings
+            .iter()
+            .any(|w| w.kind == "input_policy_accept" && w.ackable));
+        assert!(row
+            .last_warnings
+            .iter()
+            .any(|w| w.kind == "ssh_any_source" && !w.ackable));
+        let (badge, has_error, unacked, _) = firewall_badge_state(
+            &row.last_error,
+            &serde_json::to_string(&row.last_warnings).unwrap(),
+            &serde_json::to_string(&row.warning_acks).unwrap(),
+        );
+        assert!(badge && !has_error && unacked == 1);
+    }
+
+    #[test]
+    fn rollback_clears_acks_only_when_never_confirmed() {
+        // FW-45(1).
+        let (pool, _) = init_memory_pool("test-jwt-secret").unwrap();
+        let conn = pool.get().unwrap();
+        let acks = serde_json::to_string(&vec![WarningAck {
+            kind: "acme_http_80".into(),
+            fingerprint: "x".into(),
+            acked_at: 1,
+        }])
+        .unwrap();
+        for (id, confirmed) in [(1, 0), (2, 1)] {
+            conn.execute(
+                "INSERT INTO node (id, name, secret, server_ip, port, created_time)
+                 VALUES (?1, 'n', ?2, '192.0.2.1', '1-65535', 0)",
+                params![id, format!("s{id}")],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json,
+                                            pending_config_json, pending_expires_at,
+                                            last_error, updated_time, warning_acks_json)
+                 VALUES (?1, 1, ?2, '{}', '{\"enabled\":true}', 999, '', 0, ?3)",
+                params![id, confirmed, acks],
+            )
+            .unwrap();
+            apply_rollback_to_row(&conn, id, 12345);
+            let row = load_firewall_row(&conn, id).unwrap();
+            assert!(row.pending_config.is_none());
+            if confirmed == 0 {
+                assert!(row.warning_acks.is_empty(), "never-confirmed acks cleared");
+            } else {
+                assert_eq!(row.warning_acks.len(), 1, "confirmed acks kept");
+            }
+        }
+    }
+
+    #[test]
+    fn ssh_state_change_refreshes_warning_snapshot() {
+        // FW-45(2): setting key-only confirmation removes
+        // ssh_any_source from the snapshot; clearing (state
+        // back to unknown) brings it back — immediately.
+        let (pool, _) = init_memory_pool("test-jwt-secret").unwrap();
+        let conn = pool.get().unwrap();
+        conn.execute(
+            "INSERT INTO node (id, name, secret, server_ip, port, created_time)
+             VALUES (1, 'n1', 's1', '192.0.2.1', '1-65535', 0)",
+            [],
+        )
+        .unwrap();
+        let cfg = FirewallConfig {
+            enabled: true,
+            rules: vec![FirewallRule {
+                id: "ssh".into(),
+                name: "ssh".into(),
+                enabled: true,
+                action: "accept".into(),
+                protocol: "tcp".into(),
+                port: "52021".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        conn.execute(
+            "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json,
+                                        pending_config_json, last_error, updated_time,
+                                        warning_acks_json, last_warnings_json)
+             VALUES (1, 1, 1, ?1, '', '', 0, '[]', '[]')",
+            params![serde_json::to_string(&cfg).unwrap()],
+        )
+        .unwrap();
+        let probe = FirewallHostProbe {
+            ssh_ports: vec![52021],
+            ..Default::default()
+        };
+        let row = load_firewall_row(&conn, 1).unwrap();
+        // Unknown auth: SSH warning present.
+        let warnings = refresh_warning_snapshot_after_ssh_state_change(
+            &conn,
+            1,
+            "4.0.0-test",
+            &row,
+            &cfg,
+            Some(&probe),
+            SshAuthState::Unknown,
+        )
+        .expect("snapshot refreshed");
+        assert!(warnings.iter().any(|w| w.kind == "ssh_any_source"));
+        assert!(load_firewall_row(&conn, 1)
+            .unwrap()
+            .last_warnings
+            .iter()
+            .any(|w| w.kind == "ssh_any_source"));
+        // Key-only confirmed: warning suppressed in snapshot.
+        let row = load_firewall_row(&conn, 1).unwrap();
+        let warnings = refresh_warning_snapshot_after_ssh_state_change(
+            &conn,
+            1,
+            "4.0.0-test",
+            &row,
+            &cfg,
+            Some(&probe),
+            SshAuthState::KeyOnlyConfirmed,
+        )
+        .expect("snapshot refreshed");
+        assert!(!warnings.iter().any(|w| w.kind == "ssh_any_source"));
+        assert!(!load_firewall_row(&conn, 1)
+            .unwrap()
+            .last_warnings
+            .iter()
+            .any(|w| w.kind == "ssh_any_source"));
+        // Password enabled (confirmation revoked): back.
+        let row = load_firewall_row(&conn, 1).unwrap();
+        let warnings = refresh_warning_snapshot_after_ssh_state_change(
+            &conn,
+            1,
+            "4.0.0-test",
+            &row,
+            &cfg,
+            Some(&probe),
+            SshAuthState::PasswordEnabled,
+        )
+        .expect("snapshot refreshed");
+        assert!(warnings.iter().any(|w| w.kind == "ssh_any_source"));
+        // Pending candidate / config mismatch: no snapshot
+        // write (next GET/sync recomputes authoritatively).
+        let mut pending_row = load_firewall_row(&conn, 1).unwrap();
+        pending_row.pending_config = Some(cfg.clone());
+        assert!(refresh_warning_snapshot_after_ssh_state_change(
+            &conn,
+            1,
+            "4.0.0-test",
+            &pending_row,
+            &cfg,
+            Some(&probe),
+            SshAuthState::KeyOnlyConfirmed,
+        )
+        .is_none());
     }
 }

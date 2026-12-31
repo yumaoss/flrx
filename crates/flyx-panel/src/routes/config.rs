@@ -3914,6 +3914,9 @@ pub async fn backup_import(
                     // Operator acknowledgements (SSH key-login confirmation, warning
                     // "已知悉" acks + snapshot) are not carried over either: they were
                     // made against the old host/config and must be re-made after restore.
+                    // The old row's last_error / last_applied_hash / pending expiry
+                    // are cleared too (FW-43): a restored node must not immediately
+                    // badge with the previous host's failure.
                     if let Err(e) = tx.execute(
                         "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, pending_config_json, last_applied_hash, last_error, updated_time)
                          VALUES (?1, ?2, 0, ?3, '', '', '', ?4)
@@ -3922,6 +3925,9 @@ pub async fn backup_import(
                             confirmed = 0,
                             config_json = excluded.config_json,
                             pending_config_json = '',
+                            pending_expires_at = 0,
+                            last_applied_hash = '',
+                            last_error = '',
                             ssh_key_login_confirmed = 0,
                             ssh_key_login_confirmed_ports = '',
                             ssh_key_login_confirmed_fingerprint = '',
@@ -5952,11 +5958,13 @@ mod tests {
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, last_error, updated_time,
+                "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, pending_config_json,
+                                            pending_expires_at, last_applied_hash, last_error, updated_time,
                                             ssh_key_login_confirmed, ssh_key_login_confirmed_ports,
                                             ssh_key_login_confirmed_fingerprint, ssh_key_login_confirmed_at,
                                             warning_acks_json, last_warnings_json)
-                 VALUES (?1, 1, 1, '{\"enabled\":true}', '', 0, 1, '[52021]', 'fp', 1,
+                 VALUES (?1, 1, 1, '{\"enabled\":true}', '{\"enabled\":true}', 9999999999999,
+                         'oldhash', '后台同步防火墙失败：旧机报错', 0, 1, '[52021]', 'fp', 1,
                          '[{\"kind\":\"acme_http_80\",\"fingerprint\":\"x\",\"ackedAt\":1}]',
                          '[{\"kind\":\"acme_http_80\",\"message\":\"m\",\"fingerprint\":\"x\",\"ackable\":true}]')",
                 params![id],
@@ -5990,5 +5998,20 @@ mod tests {
             )
             .unwrap();
         assert_eq!(row, (0, 0, String::new(), String::new()));
+        // FW-43: the previous host's failure/hash/pending
+        // expiry must not survive the restore either.
+        let row: (String, String, String, i64) = state
+            .db
+            .get()
+            .unwrap()
+            .query_row(
+                "SELECT COALESCE(last_error, ''), COALESCE(last_applied_hash, ''),
+                        COALESCE(pending_config_json, ''), COALESCE(pending_expires_at, 0)
+                 FROM node_firewall WHERE node_id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (String::new(), String::new(), String::new(), 0));
     }
 }

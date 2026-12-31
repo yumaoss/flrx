@@ -208,7 +208,8 @@ pub async fn node_list(State(state): State<AppState>) -> ApiResult {
             // and notices do not. firewallLastError carries
             // the error tier only.
             let (fw_badge, fw_has_error, fw_unacked, fw_error_text) =
-                crate::routes::firewall::firewall_badge_state(
+                crate::routes::firewall::firewall_badge_state_for_enabled(
+                    r.get::<_, i64>(42)? != 0,
                     &r.get::<_, String>(45)?,
                     &r.get::<_, String>(46)?,
                     &r.get::<_, String>(47)?,
