@@ -124,16 +124,21 @@ const FW_EARLY_UNIT_PATH: &str = "/etc/systemd/system/flyx-fw-early.service";
 /// Unit text with the agent data dir substituted, or `None`
 /// for a data dir we refuse to hand to a root script /
 /// systemd unit (relative, or characters outside the plain
-/// path charset — the same discipline as `persist_target`).
+/// path charset — the same discipline as `persist_target`
+/// and the installers' custom-data_dir validation, recheck
+/// P2-2: `+ @ , = : ~` are legal path characters and safe in
+/// every quoted/systemd/sed use; shell, sed, specifier and
+/// JSON metacharacters stay rejected).
 fn fw_early_unit_content(dir: &Path) -> Option<String> {
     if !dir.is_absolute() {
         return None;
     }
     let text = dir.to_string_lossy();
     if text.len() > 512
-        || !text
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+        || !text.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b'@' | b',' | b'=' | b':' | b'~')
+        })
     {
         return None;
     }
@@ -149,7 +154,7 @@ fn fw_early_unit_content(dir: &Path) -> Option<String> {
 const ENSURE_FW_EARLY_SCRIPT: &str = r#"
 data_dir="$1"; content="$2"
 case "$data_dir" in /*) ;; *) exit 2 ;; esac
-case "$data_dir" in *[!A-Za-z0-9/._-]*) exit 2 ;; esac
+case "$data_dir" in *[!A-Za-z0-9/._+@,=:~-]*) exit 2 ;; esac
 unit=/etc/systemd/system/flyx-fw-early.service
 [ ! -L "$unit" ] || exit 3
 tmp=$(mktemp /etc/systemd/system/.flyx-fw-early.XXXXXX) || exit 4
@@ -2100,9 +2105,15 @@ mod tests {
         assert!(content.contains("ConditionPathExists=/data/flyx/firewall-early.nft"));
         assert!(!content.contains("/var/lib/flyx-agent"), "{content}");
         // Hostile / relative data dirs refused.
-        for bad in ["relative/dir", "/data/flyx agent", "/data/$(reboot)", "/data/a;b"] {
+        for bad in ["relative/dir", "/data/flyx agent", "/data/$(reboot)", "/data/a;b",
+                    "/data/a&b", "/data/%h", "/data/a'b"] {
             assert!(fw_early_unit_content(Path::new(bad)).is_none(), "{bad}");
         }
+        // Recheck P2-2: single-segment and +-style legal
+        // paths accepted, same charset as the installers.
+        let content = fw_early_unit_content(Path::new("/data+flyx@x")).unwrap();
+        assert!(content.contains("RequiresMountsFor=/data+flyx@x"), "{content}");
+        assert!(ENSURE_FW_EARLY_SCRIPT.contains("[!A-Za-z0-9/._+@,=:~-]"));
         // Ensure script contract: symlink refusal, mktemp
         // atomic replace, daemon-reload + enable, no $$ temps.
         assert!(ENSURE_FW_EARLY_SCRIPT.contains("[ ! -L \"$unit\" ]"));

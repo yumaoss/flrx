@@ -233,36 +233,72 @@ fi
 BIN_PATH="/usr/local/bin/flyx-agent"
 CFG_DIR="/etc/flyx-agent"
 DATA_DIR="/var/lib/flyx-agent"
-# Custom data_dir (FW-28): an existing config may point the
-# agent at a non-default data dir; every path below (mkdir,
-# chown, backup/rollback, both units' ReadWritePaths and the
-# early fragment location, rewritten config) must follow it,
-# or the early unit restores from the wrong place and the
-# agent cannot write its real data dir under the unit sandbox.
-# Parsed with sed only (no jq/python assumption) and validated
-# conservatively before any mutation: absolute, sed-safe
-# charset, no .. or empty components, not a system root or
-# the config dir, not a symlink. Invalid aborts loudly
-# instead of silently installing against the default.
+# Custom data_dir (FW-28 + recheck P2-2): an existing config
+# may point the agent at a non-default data dir; every path
+# below (mkdir, chown, backup/rollback, both units'
+# ReadWritePaths and the early fragment location, rewritten
+# config) must follow it, or the early unit restores from the
+# wrong place and the agent cannot write its real data dir
+# under the unit sandbox. Parsed with sed only (no jq/python
+# assumption) and validated before any data-dir mutation:
+# absolute (a single segment like /data is fine), safe charset
+# (letters/digits and . _ / - + @ , = : ~ — every use is
+# quoted shell, a sed replacement, a systemd path or a JSON
+# string, so shell/sed/systemd-specifier/JSON metacharacters
+# stay rejected), no . or .. or empty components, not a
+# system root/dangerous dir or the config dir, not a symlink.
+# An existing dir must also be dedicated — empty or holding
+# only flyx's own entries: the installer recursively chowns
+# the data dir and chmods it 700, so a shared dir (e.g. /data
+# with other services' files) aborts loudly here instead of
+# taking ownership of foreign files and locking their owners
+# out. Invalid aborts instead of silently installing against
+# the default.
 if [ -f "$CFG_DIR/config.json" ]; then
   _custom_data_dir="$(sed -n 's/.*"data_dir"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CFG_DIR/config.json" | head -n 1)"
   _custom_data_dir="${_custom_data_dir%/}"
   if [ -n "$_custom_data_dir" ] && [ "$_custom_data_dir" != "$DATA_DIR" ]; then
     _bad_data_dir=0
     case "$_custom_data_dir" in
-      /*/*) ;;
+      /*) ;;
       *) _bad_data_dir=1 ;;
     esac
     case "$_custom_data_dir" in
-      *[!A-Za-z0-9._/-]*|*/../*|*/..|*//*|*/./*) _bad_data_dir=1 ;;
+      *[!A-Za-z0-9._/+@,=:~-]*|*/../*|*/..|*/./*|*/.|*//*) _bad_data_dir=1 ;;
     esac
     case "$_custom_data_dir" in
-      /etc|/usr|/var|/var/lib|/home|/root|/bin|/sbin|/lib|/lib64|/proc|/sys|/dev|/run|/boot|"$CFG_DIR"|"$CFG_DIR"/*) _bad_data_dir=1 ;;
+      /etc|/usr|/usr/local|/var|/var/lib|/var/log|/var/cache|/var/tmp|/home|/root|/bin|/sbin|/lib|/lib64|/proc|/sys|/dev|/run|/boot|/opt|/tmp|/lost+found|"$CFG_DIR"|"$CFG_DIR"/*) _bad_data_dir=1 ;;
     esac
     if [ -L "$_custom_data_dir" ]; then _bad_data_dir=1; fi
+    if [ -e "$_custom_data_dir" ] && [ ! -d "$_custom_data_dir" ]; then _bad_data_dir=1; fi
     if [ "$_bad_data_dir" = 1 ]; then
-      echo "拒绝安装: 现有 config.json 的 data_dir 不合法或不安全: $_custom_data_dir（需为绝对路径、无 ..、非系统目录/符号链接），请修正后重试" >&2
+      echo "拒绝安装: 现有 config.json 的 data_dir 不合法或不安全: $_custom_data_dir（需为绝对路径、无 ./..、非系统目录/符号链接，字符集限字母数字与 ._/−+@,=:~），请修正后重试" >&2
       exit 1
+    fi
+    # Dedicated-dir check, before any recursive chown/chmod
+    # of the data dir (recheck P2-2): top-level entries must
+    # all be flyx's own (kernel/iperf/upgrade trees, state
+    # files and their atomic-write temps; lost+found of a
+    # dedicated mount is left alone and pruned from the
+    # recursive chown below).
+    if [ -d "$_custom_data_dir" ]; then
+      _foreign_count=0
+      _foreign_names=""
+      for _entry in "$_custom_data_dir"/* "$_custom_data_dir"/.[!.]* "$_custom_data_dir"/..?*; do
+        [ -e "$_entry" ] || [ -L "$_entry" ] || continue
+        case "${_entry##*/}" in
+          kernels|iperf3|upgrade|firewall-state.json|firewall-early.nft|nft-forwards.json|ws-replay.txt|tune-snapshot.conf|sshd-probe-hostkey|sshd-probe-hostkey.pub|lost+found|.tune-snapshot.conf.tmp|.sshd-probe-hostkey.tmp-*|.firewall-state.json.*.tmp|.firewall-early.nft.*.tmp|.nft-forwards.json.*.tmp|.ws-replay.txt.*.tmp) ;;
+          *)
+            _foreign_count=$((_foreign_count + 1))
+            if [ "$_foreign_count" -le 5 ]; then _foreign_names="$_foreign_names ${_entry##*/}"; fi
+            ;;
+        esac
+      done
+      if [ "$_foreign_count" -gt 0 ]; then
+        echo "拒绝安装: 自定义 data_dir $_custom_data_dir 含非 flyx 文件（共 $_foreign_count 项，如:$_foreign_names），安装脚本会对 data_dir 递归 chown 并 chmod 700，不能接管共享目录" >&2
+        echo "请将 data_dir 改为专用目录（如 $_custom_data_dir/flyx-agent）或先移走上述文件，再重跑安装脚本（现有安装未改动）" >&2
+        exit 1
+      fi
     fi
     DATA_DIR="$_custom_data_dir"
     echo "使用现有 config.json 的自定义 data_dir: $DATA_DIR"
@@ -425,16 +461,17 @@ tune_merge_confs() {
 # again for a legacy root unit, whose capability-restricted root
 # has no CAP_DAC_OVERRIDE to read flyx-agent-owned 0700 dirs).
 # Root-only: the config copy contains the node secret.
-# Recursive chown that never touches the sing-box ACME store:
-# kernels/singbox/acme/** is kernel-uid-owned (private keys 0600);
-# chowning it to flyx-agent/root leaves the kernel unable to read
-# its own key and the TLS inbound down. The agent normalizes the
-# acme subtree itself on every sing-box start.
+# Recursive chown that never touches the sing-box ACME store
+# or a dedicated mount's lost+found: kernels/singbox/acme/** is
+# kernel-uid-owned (private keys 0600); chowning it to
+# flyx-agent/root leaves the kernel unable to read its own key
+# and the TLS inbound down. The agent normalizes the acme
+# subtree itself on every sing-box start.
 chown_tree_excluding_acme() {
   _owner="$1"; shift
   for _dir in "$@"; do
     [ -e "$_dir" ] || continue
-    find "$_dir" -path "$DATA_DIR/kernels/singbox/acme" -prune -o -exec chown -h "$_owner" {} +
+    find "$_dir" \( -path "$DATA_DIR/kernels/singbox/acme" -o -path "$DATA_DIR/lost+found" \) -prune -o -exec chown -h "$_owner" {} +
   done
 }
 BACKUP_DIR="$(mktemp -d /root/.flyx-agent-install-backup.XXXXXX)"

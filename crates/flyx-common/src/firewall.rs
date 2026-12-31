@@ -234,6 +234,15 @@ impl FirewallPlan {
             self.panel_port
         }
     }
+
+    /// Both panel ports warnings/subtraction must cover
+    /// (recheck P2-4): the default 6365 (a node may host a
+    /// panel there regardless of where this panel listens)
+    /// and the custom `SERVER_ADDR` port when it differs.
+    /// Same set `sensitive_tcp_ports_with_panel` subtracts.
+    pub fn panel_ports(&self) -> BTreeSet<u16> {
+        [PANEL_PORT, self.panel_port()].into_iter().collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -2744,15 +2753,20 @@ pub fn firewall_risk_warnings_structured(
                 ));
             }
         }
-        if rule_covers_port(rule, "tcp", plan.panel_port()) {
-            out.push(FirewallWarning::ackable(
-                "sensitive_port_any_source",
-                format!(
-                    "规则「{label}」将面板端口 {} 对任意来源放行；面板应只经隧道/反代访问，请确认这是有意为之",
-                    plan.panel_port()
-                ),
-                &format!("{slice}|port={}", plan.panel_port()),
-            ));
+        // Both panel ports (recheck P2-4): with a custom
+        // panel port, an any-source rule covering the
+        // default 6365 warns too, matching the sensitive
+        // subtraction set.
+        for port in plan.panel_ports() {
+            if rule_covers_port(rule, "tcp", port) {
+                out.push(FirewallWarning::ackable(
+                    "sensitive_port_any_source",
+                    format!(
+                        "规则「{label}」将面板端口 {port} 对任意来源放行；面板应只经隧道/反代访问，请确认这是有意为之"
+                    ),
+                    &format!("{slice}|port={port}"),
+                ));
+            }
         }
         let stats_hit = (STATS_PORT_RANGE_START..=STATS_PORT_RANGE_END)
             .any(|port| rule_covers_port(rule, "tcp", port));
@@ -2781,7 +2795,10 @@ pub fn firewall_risk_warnings_structured(
         }
         let label = if lf.name.trim().is_empty() { "未命名转发" } else { lf.name.trim() };
         let slice = local_forward_fingerprint_slice(lf);
-        let sensitive = lf.to_port == plan.panel_port()
+        // Source-restricted forwards to either panel port
+        // warn (recheck P2-4); any-source ones are rejected
+        // by validation for both ports already.
+        let sensitive = plan.panel_ports().contains(&lf.to_port)
             || (STATS_PORT_RANGE_START..=STATS_PORT_RANGE_END).contains(&lf.to_port)
             || ssh.contains(&lf.to_port);
         if sensitive {
@@ -2811,7 +2828,7 @@ pub fn firewall_risk_warnings_structured(
                 }
             }
         }
-        if lf.in_port == plan.panel_port()
+        if plan.panel_ports().contains(&lf.in_port)
             || (STATS_PORT_RANGE_START..=STATS_PORT_RANGE_END).contains(&lf.in_port)
             || ssh.contains(&lf.in_port)
         {
@@ -3492,20 +3509,23 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
             // arbitrary external traffic toward container IPs).
             out.push_str("    iifname \"docker0\" accept\n");
             out.push_str("    iifname \"br-*\" accept\n");
-            // Published-port DNAT only toward Docker bridges
-            // (FW-16), and never FLYX's own DNAT forwards when
-            // auto-allow-forwards is off — the unconditional
-            // form re-opened them under standard mode.
+            // Published-port DNAT passes on any egress bridge
+            // (recheck P2-3): narrowing to oifname
+            // docker0/br-* broke published ports on custom
+            // bridge names (user-defined networks with a
+            // custom `com.docker.network.bridge.name`, podman,
+            // …). The only exclusion is FLYX's own DNAT mark
+            // when auto-allow-forwards is off — the
+            // unconditional form re-opened FLYX forwards under
+            // standard mode (FW-16). Strict mode below keeps
+            // its oifname-mirrored user rules.
             let flyx_exclude = if cfg.auto_allow_forwards {
                 String::new()
             } else {
                 format!("ct mark != {FLYX_DNAT_MARK} ")
             };
             out.push_str(&format!(
-                "    oifname \"docker0\" ct status dnat {flyx_exclude}ct state new accept\n"
-            ));
-            out.push_str(&format!(
-                "    oifname \"br-*\" ct status dnat {flyx_exclude}ct state new accept\n"
+                "    ct status dnat {flyx_exclude}ct state new accept\n"
             ));
         }
         "strict" => {
@@ -5245,9 +5265,12 @@ mod tests {
         c1.rules.reverse();
         assert_ne!(fp1, ssh_source_rules_fingerprint(&c1, &[22]));
 
-        // FW-16/19: strict mirrors any-protocol drop; standard
-        // DNAT scoped to bridges and excludes FLYX mark when
-        // auto_allow_forwards off; trusted iface ingress only.
+        // FW-16/19 + recheck P2-3: strict mirrors any-protocol
+        // drop onto bridge egress (oifname kept); standard
+        // DNAT has no oifname narrowing (custom bridge names
+        // keep published ports) and only excludes the FLYX
+        // mark when auto_allow_forwards off; trusted iface
+        // ingress only.
         let any_drop = FirewallRule {
             id: "blk".into(), name: "blk".into(), enabled: true,
             action: "drop".into(), protocol: "any".into(), port: "".into(),
@@ -5268,8 +5291,18 @@ mod tests {
             auto_allow_forwards: false, ..Default::default()
         }, ..Default::default() };
         let script = render_firewall_script(&standard).unwrap();
-        assert!(script.contains("oifname \"docker0\" ct status dnat ct mark != 0x464c5958 ct state new accept"), "{script}");
-        assert!(!script.contains("\n    ct status dnat ct state new accept"), "{script}");
+        assert!(script.contains("\n    ct status dnat ct mark != 0x464c5958 ct state new accept\n"), "{script}");
+        assert!(!script.contains("oifname \"docker0\" ct status dnat"), "{script}");
+        assert!(!script.contains("oifname \"br-*\" ct status dnat"), "{script}");
+        // auto_allow_forwards on: no mark exclusion (FLYX DNAT
+        // already accepted above), still no oifname narrowing.
+        let standard_on = FirewallPlan { config: FirewallConfig {
+            enabled: true, docker_mode: "standard".into(),
+            auto_allow_forwards: true, ..Default::default()
+        }, ..Default::default() };
+        let script = render_firewall_script(&standard_on).unwrap();
+        assert!(script.contains("\n    ct status dnat ct state new accept\n"), "{script}");
+        assert!(!script.contains("oifname"), "{script}");
 
         // FW-18: echo-request only, meta l4proto.
         let icmp = FirewallPlan { config: FirewallConfig {
@@ -5324,6 +5357,81 @@ mod tests {
         assert!(validate_firewall_plan(&plan).is_err());
         assert_eq!(plan.panel_port(), 18080);
         assert_eq!(FirewallPlan::default().panel_port(), PANEL_PORT);
+
+        // Recheck P2-4: with a custom panel port, warnings
+        // cover BOTH {6365, custom} — any-source rules and
+        // source-restricted forwards (target and entry
+        // collision) — matching the subtraction set.
+        assert_eq!(
+            plan.panel_ports(),
+            [PANEL_PORT, 18080].into_iter().collect::<BTreeSet<_>>()
+        );
+        assert_eq!(
+            FirewallPlan::default().panel_ports(),
+            [PANEL_PORT].into_iter().collect::<BTreeSet<_>>()
+        );
+        let mk_accept = |port: &str| FirewallRule {
+            id: "r".into(), name: "r".into(), enabled: true,
+            action: "accept".into(), protocol: "tcp".into(),
+            port: port.into(), sources: vec![],
+            source_node_ids: vec![], resolved_sources: vec![],
+            rate_limit: None,
+        };
+        let warn_plan = FirewallPlan { panel_port: 18080, config: FirewallConfig {
+            enabled: true,
+            rules: vec![mk_accept("6365"), mk_accept("18080"), mk_accept("6000-19000")],
+            local_forwards: vec![
+                FirewallLocalForward {
+                    id: "a".into(), name: "a".into(), enabled: true,
+                    protocol: "tcp".into(), in_port: 9001, to_port: 6365,
+                    sources: vec!["203.0.113.1".into()],
+                    source_node_ids: vec![], resolved_sources: vec![],
+                },
+                FirewallLocalForward {
+                    id: "b".into(), name: "b".into(), enabled: true,
+                    protocol: "tcp".into(), in_port: 9002, to_port: 18080,
+                    sources: vec!["203.0.113.1".into()],
+                    source_node_ids: vec![], resolved_sources: vec![],
+                },
+                FirewallLocalForward {
+                    id: "c".into(), name: "c".into(), enabled: true,
+                    protocol: "tcp".into(), in_port: 6365, to_port: 443,
+                    sources: vec!["203.0.113.1".into()],
+                    source_node_ids: vec![], resolved_sources: vec![],
+                },
+                FirewallLocalForward {
+                    id: "d".into(), name: "d".into(), enabled: true,
+                    protocol: "tcp".into(), in_port: 18080, to_port: 443,
+                    sources: vec!["203.0.113.1".into()],
+                    source_node_ids: vec![], resolved_sources: vec![],
+                },
+            ],
+            ..Default::default()
+        }, ..Default::default() };
+        let warnings = firewall_risk_warnings(&warn_plan, &[22], false);
+        // Any-source rule warnings for both ports (the range
+        // rule produces one per port; messages dedup by port
+        // text only across identical labels, so count >= 2
+        // distinct port mentions).
+        assert!(warnings.iter().any(|w| w.contains("面板端口 6365 对任意来源")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("面板端口 18080 对任意来源")), "{warnings:?}");
+        // Source-restricted forward target warnings both ports.
+        assert!(warnings.iter().any(|w| w.contains("重定向到敏感端口 6365")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("重定向到敏感端口 18080")), "{warnings:?}");
+        // Entry-collision warnings both ports.
+        assert!(warnings.iter().any(|w| w.contains("入口端口 6365 与")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("入口端口 18080 与")), "{warnings:?}");
+        // Default panel port: exactly one panel-port warning
+        // per covering rule (no duplicate for 6365 == custom).
+        let default_plan = FirewallPlan { config: FirewallConfig {
+            enabled: true, rules: vec![mk_accept("6365")], ..Default::default()
+        }, ..Default::default() };
+        let warnings = firewall_risk_warnings(&default_plan, &[22], false);
+        assert_eq!(
+            warnings.iter().filter(|w| w.contains("面板端口 6365")).count(),
+            1,
+            "{warnings:?}"
+        );
 
         // FW-48(4): empty-id rules with different names get
         // different warning fingerprints; ACME order-free.

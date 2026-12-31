@@ -179,61 +179,204 @@ fn cleaned_last_error_for_get(
     parts.join("；")
 }
 
-/// Cap a stored `last_error` at 512 chars without letting
-/// retained legacy warnings / preserved notices crowd out
-/// the real failure (FW-32): the text is partitioned into
-/// error / warning / notice tiers, errors are written first
-/// with a guaranteed budget, and warnings/notices share
-/// only the remainder (separately truncated). A plain
-/// `.chars().take(512)` over a warnings-first join could
-/// cut the trailing `后台同步防火墙失败：…` segment off
-/// entirely, making `firewall_last_error_is_failure` return
-/// false (missed badge/notification, reconcile retry
-/// degrading to the 30-minute stale pace).
+/// Failure markers `firewall_last_error_is_failure` keys on
+/// (badge/notification + reconcile retry pace). Shared with
+/// `cap_last_error`, which must never cap the marker away.
+const FIREWALL_FAILURE_MARKERS: &[&str] = &[
+    "后台同步防火墙失败",
+    "已暂停免确认后台同步",
+    "启动恢复防火墙失败",
+    "持久化防火墙规则无效",
+    "无 nftables 权限",
+    "重新应用失败",
+    "自动回滚失败",
+    "可能无防火墙防护",
+    "表缺失/为空",
+    "持久化失败",
+    "degraded",
+    "回收过期临时",
+    "SSH 端口集已变更",
+    "不支持受限临时放行",
+    // Agent-returned rejection texts (FW-11): stored rows
+    // from before the uniform background-sync prefix, and
+    // manual-apply failures, carry these verbatim.
+    "nftables 规则预检失败",
+    "应用防火墙规则失败",
+    "安全拦截：",
+    "已暂停同步",
+];
+
+/// Truncate one oversize error segment to `room` chars,
+/// keeping a failure marker inside the kept slice when the
+/// segment carries one (a marker past the cut would make
+/// `firewall_last_error_is_failure` return false). Only
+/// used when no whole error segment fits the cap at all.
+fn truncate_error_segment(segment: &str, room: usize) -> String {
+    let chars: Vec<char> = segment.chars().collect();
+    if chars.len() <= room {
+        return segment.to_string();
+    }
+    if room == 0 {
+        return String::new();
+    }
+    // Earliest marker occurrence, in char indices.
+    let mut marker_at: Option<(usize, usize)> = None;
+    for marker in FIREWALL_FAILURE_MARKERS {
+        if let Some(byte_idx) = segment.find(marker) {
+            let char_idx = segment[..byte_idx].chars().count();
+            let marker_len = marker.chars().count();
+            if marker_at.is_none_or(|(at, _)| char_idx < at) {
+                marker_at = Some((char_idx, marker_len));
+            }
+        }
+    }
+    let start = match marker_at {
+        // Marker already inside the head slice: plain cut.
+        Some((at, len)) if at + len <= room => 0,
+        // Marker beyond the head slice: window around it so
+        // the whole marker survives (room smaller than the
+        // marker itself keeps the marker's head — nothing
+        // better fits the cap).
+        Some((at, len)) => {
+            let lead = room.saturating_sub(len) / 2;
+            at.saturating_sub(lead).min(chars.len() - room)
+        }
+        None => 0,
+    };
+    chars[start..start + room].iter().collect()
+}
+
+/// Cap a stored `last_error` at 512 chars by packing whole
+/// segments (recheck P2-1), without letting retained legacy
+/// warnings / preserved notices crowd out the real failure
+/// (FW-32): the text is partitioned into error / warning /
+/// notice tiers and segments are kept whole or dropped —
+/// never half-truncated, since a warning cut mid-segment
+/// reclassifies as an error (or an orphan continuation) on
+/// read-back. Error segments pack first and at least one
+/// segment carrying a failure marker is guaranteed whole
+/// whenever one fits the cap; warnings/notices then fill
+/// the remainder whole-or-dropped. A reserve keeps a huge
+/// error from erasing every retained legacy warning (their
+/// only durable copy until a snapshot is stored): other
+/// error segments pack within 320 chars first, lower tiers
+/// next, then leftover error segments fill any remaining
+/// room. The one exception to whole-segment packing is an
+/// error tier where no segment fits the cap at all (e.g. a
+/// single >512-char failure): that segment is truncated
+/// into the reserved room with its failure marker kept, so
+/// the badge/notification and the 5-minute reconcile retry
+/// pace survive.
 fn cap_last_error(text: &str) -> String {
     const CAP: usize = 512;
+    const ERROR_RESERVE: usize = 320;
     if text.chars().count() <= CAP {
         return text.to_string();
     }
     let (errors, warnings, notices) = partition_firewall_segments(text);
-    let errors = errors.join("；");
-    let warnings = warnings.join("；");
-    let notices = notices.join("；");
-    let take = |s: &str, n: usize| s.chars().take(n).collect::<String>();
-    // Reserve room for the lower tiers when they exist so a
-    // huge error does not erase every retained warning, but
-    // the error tier always keeps the majority of the budget
-    // (its failure markers must survive).
-    let error_budget = if warnings.is_empty() && notices.is_empty() {
-        CAP
-    } else {
-        320
-    };
-    let mut parts: Vec<String> = Vec::new();
+    let seg_len = |s: &String| s.chars().count();
     let mut used = 0usize;
-    let push_tier = |tier: String, budget: usize, parts: &mut Vec<String>, used: &mut usize| {
-        if tier.is_empty() || budget == 0 {
-            return;
+    let mut kept_errors: Vec<bool> = vec![false; errors.len()];
+    let mut kept_warnings: Vec<bool> = vec![false; warnings.len()];
+    let mut kept_notices: Vec<bool> = vec![false; notices.len()];
+    // Pack whole segments of one tier, in order, while the
+    // running total stays within `limit` (separators count).
+    fn pack(
+        segments: &[String],
+        kept: &mut [bool],
+        used: &mut usize,
+        limit: usize,
+    ) {
+        for (i, seg) in segments.iter().enumerate() {
+            if kept[i] {
+                continue;
+            }
+            let sep = if *used == 0 { 0 } else { 1 };
+            let len = seg.chars().count();
+            if *used + sep + len <= limit {
+                kept[i] = true;
+                *used += sep + len;
+            }
         }
-        let sep = if parts.is_empty() { 0 } else { 1 };
-        let room = budget.min(CAP.saturating_sub(*used + sep));
-        if room == 0 {
-            return;
-        }
-        let kept = take(&tier, room);
-        *used += sep + kept.chars().count();
-        parts.push(kept);
-    };
-    push_tier(errors, error_budget, &mut parts, &mut used);
-    // Warnings (badge-relevant) before notices; reserve a
-    // slice for notices when both are present.
-    let warning_budget = if notices.is_empty() {
-        CAP
+    }
+    let has_lower = !warnings.is_empty() || !notices.is_empty();
+    // Guaranteed failure segment: the first error segment
+    // carrying a failure marker that fits the cap whole.
+    let guaranteed = errors.iter().position(|seg| {
+        seg_len(seg) <= CAP
+            && FIREWALL_FAILURE_MARKERS.iter().any(|m| seg.contains(m))
+    });
+    if let Some(idx) = guaranteed {
+        kept_errors[idx] = true;
+        used = seg_len(&errors[idx]);
+    }
+    // Other error segments within the reserve (full cap
+    // when no lower tier needs room).
+    let error_limit = if has_lower {
+        ERROR_RESERVE.max(used)
     } else {
-        CAP.saturating_sub(used + 65)
+        CAP
     };
-    push_tier(warnings, warning_budget, &mut parts, &mut used);
-    push_tier(notices, CAP, &mut parts, &mut used);
+    pack(&errors, &mut kept_errors, &mut used, error_limit);
+    // No error segment packed yet but one fits the cap
+    // whole (e.g. a single 400-char error beside warnings):
+    // error priority keeps it whole, lower tiers fill after.
+    if !errors.is_empty() && !kept_errors.iter().any(|k| *k) {
+        if let Some(idx) = errors.iter().position(|seg| seg_len(seg) <= CAP) {
+            kept_errors[idx] = true;
+            used = seg_len(&errors[idx]);
+        }
+    }
+    // Lower tiers whole-or-dropped. When the error tier
+    // still needs its truncated fallback (no whole error
+    // segment fit), hold the reserve back from them.
+    let error_fallback_needed =
+        !errors.is_empty() && !kept_errors.iter().any(|k| *k);
+    let lower_limit = if error_fallback_needed {
+        CAP - ERROR_RESERVE
+    } else {
+        CAP
+    };
+    pack(&warnings, &mut kept_warnings, &mut used, lower_limit);
+    pack(&notices, &mut kept_notices, &mut used, lower_limit);
+    // Leftover room: remaining error segments first, then
+    // any lower-tier segment that now fits.
+    pack(&errors, &mut kept_errors, &mut used, CAP);
+    pack(&warnings, &mut kept_warnings, &mut used, CAP);
+    pack(&notices, &mut kept_notices, &mut used, CAP);
+
+    let mut parts: Vec<String> = Vec::new();
+    if error_fallback_needed {
+        // Truncate the first failure-marker segment (else
+        // the first error) into the room the lower tiers
+        // left, marker kept.
+        let idx = errors
+            .iter()
+            .position(|seg| FIREWALL_FAILURE_MARKERS.iter().any(|m| seg.contains(m)))
+            .unwrap_or(0);
+        let sep = if used == 0 { 0 } else { 1 };
+        let room = CAP.saturating_sub(used + sep);
+        let truncated = truncate_error_segment(&errors[idx], room);
+        if !truncated.is_empty() {
+            parts.push(truncated);
+        }
+    } else {
+        for (seg, kept) in errors.iter().zip(&kept_errors) {
+            if *kept {
+                parts.push(seg.clone());
+            }
+        }
+    }
+    for (seg, kept) in warnings.iter().zip(&kept_warnings) {
+        if *kept {
+            parts.push(seg.clone());
+        }
+    }
+    for (seg, kept) in notices.iter().zip(&kept_notices) {
+        if *kept {
+            parts.push(seg.clone());
+        }
+    }
     parts.join("；")
 }
 
@@ -2953,32 +3096,9 @@ pub fn spawn_sync_firewalls_referencing_node(state: AppState, changed_node_id: i
 /// risk warnings). Shared by periodic reconcile pacing and the
 /// firewall_error notification evaluator.
 pub fn firewall_last_error_is_failure(last_error: &str) -> bool {
-    [
-        "后台同步防火墙失败",
-        "已暂停免确认后台同步",
-        "启动恢复防火墙失败",
-        "持久化防火墙规则无效",
-        "无 nftables 权限",
-        "重新应用失败",
-        "自动回滚失败",
-        "可能无防火墙防护",
-        "表缺失/为空",
-        "持久化失败",
-        "degraded",
-        "回收过期临时",
-        "SSH 端口集已变更",
-        "不支持受限临时放行",
-        // Agent-returned rejection texts (FW-11): stored
-        // rows from before the uniform background-sync
-        // prefix, and manual-apply failures, carry these
-        // verbatim.
-        "nftables 规则预检失败",
-        "应用防火墙规则失败",
-        "安全拦截：",
-        "已暂停同步",
-    ]
-    .iter()
-    .any(|m| last_error.contains(m))
+    FIREWALL_FAILURE_MARKERS
+        .iter()
+        .any(|m| last_error.contains(m))
 }
 
 /// Nodes due for a periodic reconcile at `now` (ms): a
@@ -6530,8 +6650,16 @@ mod tests {
         assert!(capped.chars().count() <= 512, "{capped}");
         assert!(capped.starts_with("后台同步防火墙失败"), "{capped}");
         assert!(firewall_last_error_is_failure(&capped), "{capped}");
-        // Warnings/notices keep a separately-truncated slice.
-        assert!(capped.contains("ACME HTTP-01"), "{capped}");
+        // Recheck P2-1 whole-segment packing: the >512-char
+        // legacy warning segment is dropped whole (never a
+        // half segment that reclassifies on read-back), the
+        // notice segment is kept whole.
+        assert!(!capped.contains("ACME HTTP-01"), "{capped}");
+        assert!(capped.contains(&notice), "{capped}");
+        let (errs, warns, notices) = partition_firewall_segments(&capped);
+        assert_eq!(errs, vec![failure.to_string()], "{capped}");
+        assert!(warns.is_empty(), "{capped}");
+        assert_eq!(notices, vec![notice.clone()], "{capped}");
         // Short text passes through verbatim.
         assert_eq!(cap_last_error(failure), failure);
         // Error-only long text keeps the full budget.
@@ -6545,6 +6673,66 @@ mod tests {
         assert!(merged.starts_with(failure), "{merged}");
         let retained = retain_legacy_warning_segments(failure, &legacy, false);
         assert!(retained.starts_with(failure), "{retained}");
+    }
+
+    #[test]
+    fn cap_last_error_packs_whole_segments() {
+        // Recheck P2-1: segments are kept whole or dropped,
+        // error tier first, at least one failure-marker
+        // segment guaranteed whole.
+        let warn_a = format!(
+            "规则「a」将 SSH 端口 22 对任意来源放行且未配置限流{}",
+            "甲".repeat(260)
+        );
+        let warn_b = format!(
+            "规则「b」将 SSH 端口 2202 对任意来源放行且未配置限流{}",
+            "乙".repeat(260)
+        );
+        let failure = "后台同步防火墙失败：超时";
+        // Two ~290-char warnings + failure: only one warning
+        // fits whole beside the failure; the other is dropped
+        // whole, not half-truncated into an error fragment.
+        let stored = format!("{warn_a}；{warn_b}；{failure}");
+        assert!(stored.chars().count() > 512);
+        let capped = cap_last_error(&stored);
+        assert!(capped.chars().count() <= 512, "{capped}");
+        assert!(capped.contains(failure), "{capped}");
+        assert!(capped.contains(&warn_a), "{capped}");
+        assert!(!capped.contains("规则「b」"), "{capped}");
+        let (errs, warns, _n) = partition_firewall_segments(&capped);
+        assert_eq!(errs, vec![failure.to_string()], "{capped}");
+        assert_eq!(warns, vec![warn_a.clone()], "{capped}");
+
+        // A long non-failure error segment ahead of the
+        // failure segment must not crowd the guaranteed
+        // failure segment out: it is dropped whole instead.
+        let big_error = format!("规则「x」来源解析为空{}", "错".repeat(480));
+        let stored = format!("{big_error}；{failure}；{warn_a}");
+        let capped = cap_last_error(&stored);
+        assert!(capped.chars().count() <= 512, "{capped}");
+        assert!(capped.contains(failure), "{capped}");
+        assert!(firewall_last_error_is_failure(&capped), "{capped}");
+        assert!(!capped.contains("来源解析为空"), "{capped}");
+
+        // Oversize single failure segment with the marker at
+        // the tail: truncation windows around the marker so
+        // is_failure still holds, and a retained legacy
+        // warning beside it stays whole (reserve).
+        let tail_failure = format!("{}后台同步防火墙失败：超时", "错".repeat(600));
+        let ssh_warn = "规则「ssh」将 SSH 端口 52021 对任意来源放行且未配置限流";
+        let capped = cap_last_error(&format!("{tail_failure}；{ssh_warn}"));
+        assert!(capped.chars().count() <= 512, "{capped}");
+        assert!(firewall_last_error_is_failure(&capped), "{capped}");
+        assert!(capped.contains(ssh_warn), "{capped}");
+        let (_e, warns, _n) = partition_firewall_segments(&capped);
+        assert_eq!(warns, vec![ssh_warn.to_string()], "{capped}");
+
+        // Notice segments likewise whole-or-dropped: a notice
+        // that does not fit whole beside the failure is
+        // dropped, never half-kept.
+        let big_notice = format!("已采纳 agent 已确认的防火墙配置{}", "注".repeat(500));
+        let capped = cap_last_error(&format!("{failure}；{big_notice}"));
+        assert_eq!(capped, failure, "{capped}");
     }
 
     #[test]
