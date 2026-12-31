@@ -247,6 +247,10 @@ DATA_DIR="/var/lib/flyx-agent"
 # string, so shell/sed/systemd-specifier/JSON metacharacters
 # stay rejected), no . or .. or empty components, not a
 # system root/dangerous dir or the config dir, not a symlink.
+# /home/* and /root/* are refused too: the unit's
+# ProtectHome=yes is meant to keep the agent out of home
+# dirs, so a data dir there would rely on ReadWritePaths
+# punching through that hardening.
 # An existing dir must also be dedicated — empty or holding
 # only flyx's own entries: the installer recursively chowns
 # the data dir and chmods it 700, so a shared dir (e.g. /data
@@ -254,9 +258,31 @@ DATA_DIR="/var/lib/flyx-agent"
 # taking ownership of foreign files and locking their owners
 # out. Invalid aborts instead of silently installing against
 # the default.
+# Refuse a symlinked config dir/file before sed reads
+# through it (R-06; the panel script's general symlink loop
+# runs only after this block, so the check lives here too).
+if [ -L "$CFG_DIR" ] || [ -L "$CFG_DIR/config.json" ]; then
+  echo "拒绝安装: $CFG_DIR 或 $CFG_DIR/config.json 是符号链接，请先移除后重试" >&2
+  exit 1
+fi
 if [ -f "$CFG_DIR/config.json" ]; then
-  _custom_data_dir="$(sed -n 's/.*"data_dir"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CFG_DIR/config.json" | head -n 1)"
-  _custom_data_dir="${_custom_data_dir%/}"
+  _raw_data_dir="$(sed -n 's/.*"data_dir"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CFG_DIR/config.json" | head -n 1)"
+  # Judge the raw value before normalizing (R-06): "/"
+  # used to strip to "" and silently fall back to the
+  # default while a kept config still pointed the agent at
+  # "/", and "//" stripped to "/" past the blacklist. An
+  # absent/empty value is the agent's own default too, so
+  # only a non-empty raw value that normalizes away (all
+  # slashes) is rejected outright; other values get every
+  # trailing slash stripped before validation.
+  _custom_data_dir="$_raw_data_dir"
+  while [ "$_custom_data_dir" != "${_custom_data_dir%/}" ]; do
+    _custom_data_dir="${_custom_data_dir%/}"
+  done
+  if [ -n "$_raw_data_dir" ] && [ -z "$_custom_data_dir" ]; then
+    echo "拒绝安装: 现有 config.json 的 data_dir 不合法或不安全: $_raw_data_dir（不能为 /），请修正后重试" >&2
+    exit 1
+  fi
   if [ -n "$_custom_data_dir" ] && [ "$_custom_data_dir" != "$DATA_DIR" ]; then
     _bad_data_dir=0
     case "$_custom_data_dir" in
@@ -267,7 +293,7 @@ if [ -f "$CFG_DIR/config.json" ]; then
       *[!A-Za-z0-9._/+@,=:~-]*|*/../*|*/..|*/./*|*/.|*//*) _bad_data_dir=1 ;;
     esac
     case "$_custom_data_dir" in
-      /etc|/usr|/usr/local|/var|/var/lib|/var/log|/var/cache|/var/tmp|/home|/root|/bin|/sbin|/lib|/lib64|/proc|/sys|/dev|/run|/boot|/opt|/tmp|/lost+found|"$CFG_DIR"|"$CFG_DIR"/*) _bad_data_dir=1 ;;
+      /|/etc|/usr|/usr/local|/var|/var/lib|/var/log|/var/cache|/var/tmp|/home|/home/*|/root|/root/*|/bin|/sbin|/lib|/lib64|/proc|/sys|/dev|/run|/boot|/opt|/tmp|/lost+found|"$CFG_DIR"|"$CFG_DIR"/*) _bad_data_dir=1 ;;
     esac
     if [ -L "$_custom_data_dir" ]; then _bad_data_dir=1; fi
     if [ -e "$_custom_data_dir" ] && [ ! -d "$_custom_data_dir" ]; then _bad_data_dir=1; fi

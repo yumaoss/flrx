@@ -118,18 +118,31 @@ fn data_dir() -> PathBuf {
 /// (FW-08): every successful upgrade now (re)installs and
 /// enables it via the root helper, and the firewall probe
 /// warns while it is missing/disabled on a confirmed node.
+/// The upgrade-time install alone lags one version (R-03):
+/// it runs in the *old* process, embedding the old unit
+/// text, so a node that just self-upgraded to a build with a
+/// changed unit keeps the previous text until the next
+/// upgrade. The new process therefore re-checks its own
+/// embedded unit once at startup
+/// (`ensure_fw_early_unit_on_startup`), idempotently.
 const FW_EARLY_UNIT: &str = include_str!("../../../scripts/flyx-fw-early.service");
 const FW_EARLY_UNIT_PATH: &str = "/etc/systemd/system/flyx-fw-early.service";
 
-/// Unit text with the agent data dir substituted, or `None`
-/// for a data dir we refuse to hand to a root script /
-/// systemd unit (relative, or characters outside the plain
-/// path charset — the same discipline as `persist_target`
-/// and the installers' custom-data_dir validation, recheck
+/// Normalized data dir for the early unit, or `None` for a
+/// data dir we refuse to hand to a root script / systemd
+/// unit (relative, or characters outside the plain path
+/// charset — the same discipline as `persist_target` and
+/// the installers' custom-data_dir validation, recheck
 /// P2-2: `+ @ , = : ~` are legal path characters and safe in
 /// every quoted/systemd/sed use; shell, sed, specifier and
-/// JSON metacharacters stay rejected).
-fn fw_early_unit_content(dir: &Path) -> Option<String> {
+/// JSON metacharacters stay rejected). Trailing and repeated
+/// `/` are normalized away (R-16①: `/data/flyx/` used to
+/// render `//firewall-early.nft` and fight the installers'
+/// normalized text on every upgrade); `/` itself and any
+/// `.` / `..` component are refused outright rather than
+/// resolved, so the unit never points at a directory the
+/// operator did not literally configure.
+fn normalize_fw_early_data_dir(dir: &Path) -> Option<String> {
     if !dir.is_absolute() {
         return None;
     }
@@ -142,21 +155,47 @@ fn fw_early_unit_content(dir: &Path) -> Option<String> {
     {
         return None;
     }
-    Some(FW_EARLY_UNIT.replace("/var/lib/flyx-agent", &text))
+    let mut normalized = String::new();
+    for component in text.split('/').filter(|c| !c.is_empty()) {
+        if component == "." || component == ".." {
+            return None;
+        }
+        normalized.push('/');
+        normalized.push_str(component);
+    }
+    if normalized.is_empty() {
+        return None;
+    }
+    Some(normalized)
+}
+
+/// Unit text with the normalized agent data dir substituted.
+fn fw_early_unit_content(dir: &Path) -> Option<String> {
+    let normalized = normalize_fw_early_data_dir(dir)?;
+    Some(FW_EARLY_UNIT.replace("/var/lib/flyx-agent", &normalized))
 }
 
 /// Root script installing/enabling the early unit. Args:
-/// data_dir unit_content (both derived by the agent itself,
-/// never panel input; re-validated here). An existing unit
+/// normalized data_dir unit_content (both derived by the
+/// agent itself, never panel input; re-validated here,
+/// including that the content actually references this
+/// data dir's early fragment, so `$1` is a binding check
+/// and not dead validation — R-16①). An existing unit
 /// whose content differs (older shipped version) is replaced
 /// atomically — the installers overwrite it unconditionally
-/// too; a symlinked unit path is refused, never followed.
+/// too; a symlinked, directory, or otherwise non-regular
+/// unit path is refused, never followed and never `mv`'d
+/// into.
 const ENSURE_FW_EARLY_SCRIPT: &str = r#"
 data_dir="$1"; content="$2"
 case "$data_dir" in /*) ;; *) exit 2 ;; esac
 case "$data_dir" in *[!A-Za-z0-9/._+@,=:~-]*) exit 2 ;; esac
+case "$data_dir" in /|*/|*//*|*/./*|*/.|*/../*|*/..) exit 2 ;; esac
+case "$content" in *"$data_dir/firewall-early.nft"*) ;; *) exit 2 ;; esac
 unit=/etc/systemd/system/flyx-fw-early.service
 [ ! -L "$unit" ] || exit 3
+[ ! -d "$unit" ] || exit 3
+[ ! -e "$unit" ] || [ -f "$unit" ] || exit 3
 tmp=$(mktemp /etc/systemd/system/.flyx-fw-early.XXXXXX) || exit 4
 printf '%s' "$content" > "$tmp" || { rm -f "$tmp"; exit 4; }
 chmod 644 "$tmp" || { rm -f "$tmp"; exit 4; }
@@ -185,10 +224,12 @@ fn fw_early_unit_enabled() -> bool {
 }
 
 /// Direct unit install for a root agent. Refuses a symlinked
-/// unit path; writes only when content differs.
+/// or non-regular unit path (a directory there must not be
+/// written into or replaced); writes only when content
+/// differs.
 fn ensure_fw_early_unit_direct(content: &str) -> bool {
     if let Ok(meta) = std::fs::symlink_metadata(FW_EARLY_UNIT_PATH) {
-        if meta.file_type().is_symlink() {
+        if meta.file_type().is_symlink() || !meta.is_file() {
             return false;
         }
     }
@@ -220,18 +261,28 @@ fn ensure_fw_early_unit_direct(content: &str) -> bool {
     true
 }
 
-/// Best-effort early-unit install/enable after a successful
-/// upgrade install (in-place, persisted, or staged). Failure
-/// never fails the upgrade — the binary is already replaced —
-/// but is logged, and the firewall probe keeps warning until
-/// the unit is present and enabled.
+/// Best-effort early-unit install/enable, run after a
+/// successful upgrade install (in-place, persisted, or
+/// staged) and once at agent startup (R-03). Idempotent:
+/// a unit already carrying this build's exact text and
+/// enabled is left untouched, with no root-helper
+/// round-trip. Failure never fails the upgrade or startup —
+/// but is logged with the operator remedy, and the firewall
+/// probe keeps warning until the unit is present and
+/// enabled. A non-root agent without the ambient CAP_SETUID
+/// the root helper needs cannot install it; that stays a
+/// warning telling the operator to re-run the install
+/// script as root, never a silent skip.
 fn ensure_fw_early_unit_best_effort() {
     if systemd_unit().is_none() {
         return;
     }
     let dir = data_dir();
-    let Some(content) = fw_early_unit_content(&dir) else {
-        warn!(data_dir = %dir.display(), "data dir not usable for flyx-fw-early unit; skipping early-unit install");
+    let Some(normalized_dir) = normalize_fw_early_data_dir(&dir) else {
+        warn!(data_dir = %dir.display(), "data dir not usable for flyx-fw-early unit; skipping early-unit install (fix data_dir, or re-run the install script as root)");
+        return;
+    };
+    let Some(content) = fw_early_unit_content(Path::new(&normalized_dir)) else {
         return;
     };
     // Already current and enabled: no root helper round-trip.
@@ -250,11 +301,41 @@ fn ensure_fw_early_unit_best_effort() {
     match run_root_script_wait(
         "flyx-fw-early-install",
         ENSURE_FW_EARLY_SCRIPT,
-        [dir.as_os_str(), std::ffi::OsStr::new(&content)],
+        [
+            std::ffi::OsStr::new(&normalized_dir),
+            std::ffi::OsStr::new(&content),
+        ],
         Duration::from_secs(30),
     ) {
         Ok(()) => info!("flyx-fw-early.service installed/enabled"),
-        Err(e) => warn!(%e, "failed to install/enable flyx-fw-early.service; early-boot firewall restore may be missing (probe will warn)"),
+        Err(e) => warn!(%e, "failed to install/enable flyx-fw-early.service; early-boot firewall restore may be missing (probe will warn; re-run the install script as root if this agent lacks the privilege to install it)"),
+    }
+}
+
+/// Startup self-check (R-03): install/enable this build's
+/// embedded early unit if it is missing or stale, so a
+/// self-upgrade takes effect for the unit in the same
+/// version instead of lagging one behind. Runs on a
+/// detached thread: the check may wait on the root helper
+/// (30s cap), and startup — firewall restore, panel
+/// reconnect, and the upgrade watchdog's health window —
+/// must never block on it. `systemctl enable` does not
+/// start the early unit and `daemon-reload` does not
+/// restart the agent unit, so this cannot disturb the
+/// running firewall, a staged-exec upgrade still inside
+/// its unit cgroup, or the watchdog. Outside systemd it
+/// is a no-op, exactly like the upgrade-time install.
+/// Call after `set_data_dir`; `--version` smoke tests exit
+/// in CLI parsing before this is reached.
+pub fn ensure_fw_early_unit_on_startup() {
+    if systemd_unit().is_none() {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("flyx-fw-early-ensure".into())
+        .spawn(ensure_fw_early_unit_best_effort);
+    if let Err(e) = spawned {
+        warn!(%e, "failed to spawn flyx-fw-early startup check; early-boot firewall restore may be missing (probe will warn; re-run the install script as root)");
     }
 }
 
@@ -2109,11 +2190,44 @@ mod tests {
                     "/data/a&b", "/data/%h", "/data/a'b"] {
             assert!(fw_early_unit_content(Path::new(bad)).is_none(), "{bad}");
         }
+        // R-16①: trailing/repeated slashes normalize to the
+        // same unit text (no `//firewall-early.nft`, no
+        // installer-vs-agent rewrite fight); `/` and `.`/`..`
+        // components are refused, not resolved.
+        assert_eq!(
+            fw_early_unit_content(Path::new("/data/flyx/")).unwrap(),
+            fw_early_unit_content(Path::new("/data/flyx")).unwrap()
+        );
+        assert_eq!(
+            fw_early_unit_content(Path::new("/data//flyx///")).unwrap(),
+            fw_early_unit_content(Path::new("/data/flyx")).unwrap()
+        );
+        assert!(!fw_early_unit_content(Path::new("/data/flyx/"))
+            .unwrap()
+            .contains("//firewall-early.nft"));
+        for bad in ["/", "//", "/data/../etc", "/data/..", "/..", "/data/./flyx"] {
+            assert!(fw_early_unit_content(Path::new(bad)).is_none(), "{bad}");
+            assert!(normalize_fw_early_data_dir(Path::new(bad)).is_none(), "{bad}");
+        }
+        assert_eq!(
+            normalize_fw_early_data_dir(Path::new("/data/flyx/")).as_deref(),
+            Some("/data/flyx")
+        );
         // Recheck P2-2: single-segment and +-style legal
         // paths accepted, same charset as the installers.
         let content = fw_early_unit_content(Path::new("/data+flyx@x")).unwrap();
         assert!(content.contains("RequiresMountsFor=/data+flyx@x"), "{content}");
         assert!(ENSURE_FW_EARLY_SCRIPT.contains("[!A-Za-z0-9/._+@,=:~-]"));
+        // R-16①: the script re-validates the normalized
+        // data dir (no `/`, trailing slash, `//`, `.`/`..`)
+        // and actually uses $1, binding the content to this
+        // data dir's fragment; a directory / non-regular
+        // unit path is refused before any mv.
+        assert!(ENSURE_FW_EARLY_SCRIPT.contains("/|*/|*//*|*/./*|*/.|*/../*|*/.."));
+        assert!(ENSURE_FW_EARLY_SCRIPT
+            .contains("*\"$data_dir/firewall-early.nft\"*"));
+        assert!(ENSURE_FW_EARLY_SCRIPT.contains("[ ! -d \"$unit\" ]"));
+        assert!(ENSURE_FW_EARLY_SCRIPT.contains("[ ! -e \"$unit\" ] || [ -f \"$unit\" ]"));
         // Ensure script contract: symlink refusal, mktemp
         // atomic replace, daemon-reload + enable, no $$ temps.
         assert!(ENSURE_FW_EARLY_SCRIPT.contains("[ ! -L \"$unit\" ]"));

@@ -222,6 +222,12 @@ export default function NodePage({
   const firewallListDirtyRef = useRef(false);
   const handleFirewallStatusChange = useCallback(
     (nodeId: number, patch: FirewallStatusPatch) => {
+      // R-11: a successful mutation marks the list dirty
+      // unconditionally — the patch may omit badge/error
+      // fields the server just changed, and closing the
+      // modal cancels the trailing fetchStatus that would
+      // have synced them.
+      if (patch.mutated) firewallListDirtyRef.current = true;
       setNodeList((prev) => {
         const target = prev.find((n) => n.id === nodeId);
         if (!target) return prev;

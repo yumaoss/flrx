@@ -261,12 +261,17 @@ fn truncate_error_segment(segment: &str, room: usize) -> String {
 /// only durable copy until a snapshot is stored): other
 /// error segments pack within 320 chars first, lower tiers
 /// next, then leftover error segments fill any remaining
-/// room. The one exception to whole-segment packing is an
-/// error tier where no segment fits the cap at all (e.g. a
-/// single >512-char failure): that segment is truncated
-/// into the reserved room with its failure marker kept, so
-/// the badge/notification and the 5-minute reconcile retry
-/// pace survive.
+/// room. The one exception to whole-segment packing is a
+/// failure segment that does not fit the cap whole (e.g. a
+/// >512-char failure beside a short non-marker error), or
+/// an error tier where no segment fits the cap at all:
+/// that segment is truncated into the reserved room with
+/// its failure marker kept, so the badge/notification and
+/// the 5-minute reconcile retry pace survive (R-01/R-02).
+/// While that fallback is pending, every other segment —
+/// short errors, warnings and notices alike — packs only
+/// within `CAP - ERROR_RESERVE`, so nothing can eat the
+/// reserve and slice the marker.
 fn cap_last_error(text: &str) -> String {
     const CAP: usize = 512;
     const ERROR_RESERVE: usize = 320;
@@ -300,65 +305,84 @@ fn cap_last_error(text: &str) -> String {
         }
     }
     let has_lower = !warnings.is_empty() || !notices.is_empty();
+    let has_failure_marker = |seg: &String| {
+        FIREWALL_FAILURE_MARKERS.iter().any(|m| seg.contains(m))
+    };
     // Guaranteed failure segment: the first error segment
     // carrying a failure marker that fits the cap whole.
-    let guaranteed = errors.iter().position(|seg| {
-        seg_len(seg) <= CAP
-            && FIREWALL_FAILURE_MARKERS.iter().any(|m| seg.contains(m))
-    });
-    if let Some(idx) = guaranteed {
-        kept_errors[idx] = true;
-        used = seg_len(&errors[idx]);
-    }
-    // Other error segments within the reserve (full cap
-    // when no lower tier needs room).
-    let error_limit = if has_lower {
-        ERROR_RESERVE.max(used)
+    let guaranteed = errors
+        .iter()
+        .position(|seg| seg_len(seg) <= CAP && has_failure_marker(seg));
+    // Truncated-fallback decision, made before packing
+    // anything (R-01): a failure segment exists but none
+    // fits whole, so without the fallback a short
+    // non-marker error packing whole would suppress it and
+    // the real failure would be dropped entirely. The
+    // no-marker variant (no error segment fits at all)
+    // keeps the old fallback.
+    let error_fallback_needed = guaranteed.is_none()
+        && (errors.iter().any(&has_failure_marker)
+            || (!errors.is_empty() && errors.iter().all(|seg| seg_len(seg) > CAP)));
+    if error_fallback_needed {
+        // Every other segment packs only within the room
+        // outside the reserve (R-02): warnings/notices (and
+        // short non-marker errors) must never fill up to
+        // CAP here, or the truncated failure segment below
+        // is left with a few chars and its marker is sliced.
+        let other_limit = CAP - ERROR_RESERVE;
+        pack(&errors, &mut kept_errors, &mut used, other_limit);
+        pack(&warnings, &mut kept_warnings, &mut used, other_limit);
+        pack(&notices, &mut kept_notices, &mut used, other_limit);
     } else {
-        CAP
-    };
-    pack(&errors, &mut kept_errors, &mut used, error_limit);
-    // No error segment packed yet but one fits the cap
-    // whole (e.g. a single 400-char error beside warnings):
-    // error priority keeps it whole, lower tiers fill after.
-    if !errors.is_empty() && !kept_errors.iter().any(|k| *k) {
-        if let Some(idx) = errors.iter().position(|seg| seg_len(seg) <= CAP) {
+        if let Some(idx) = guaranteed {
             kept_errors[idx] = true;
             used = seg_len(&errors[idx]);
         }
+        // Other error segments within the reserve (full cap
+        // when no lower tier needs room).
+        let error_limit = if has_lower {
+            ERROR_RESERVE.max(used)
+        } else {
+            CAP
+        };
+        pack(&errors, &mut kept_errors, &mut used, error_limit);
+        // No error segment packed yet but one fits the cap
+        // whole (e.g. a single 400-char error beside
+        // warnings): error priority keeps it whole, lower
+        // tiers fill after.
+        if !errors.is_empty() && !kept_errors.iter().any(|k| *k) {
+            if let Some(idx) = errors.iter().position(|seg| seg_len(seg) <= CAP) {
+                kept_errors[idx] = true;
+                used = seg_len(&errors[idx]);
+            }
+        }
+        // Lower tiers whole-or-dropped, then leftover room:
+        // remaining error segments first, then any
+        // lower-tier segment that now fits.
+        pack(&warnings, &mut kept_warnings, &mut used, CAP);
+        pack(&notices, &mut kept_notices, &mut used, CAP);
+        pack(&errors, &mut kept_errors, &mut used, CAP);
+        pack(&warnings, &mut kept_warnings, &mut used, CAP);
+        pack(&notices, &mut kept_notices, &mut used, CAP);
     }
-    // Lower tiers whole-or-dropped. When the error tier
-    // still needs its truncated fallback (no whole error
-    // segment fit), hold the reserve back from them.
-    let error_fallback_needed =
-        !errors.is_empty() && !kept_errors.iter().any(|k| *k);
-    let lower_limit = if error_fallback_needed {
-        CAP - ERROR_RESERVE
-    } else {
-        CAP
-    };
-    pack(&warnings, &mut kept_warnings, &mut used, lower_limit);
-    pack(&notices, &mut kept_notices, &mut used, lower_limit);
-    // Leftover room: remaining error segments first, then
-    // any lower-tier segment that now fits.
-    pack(&errors, &mut kept_errors, &mut used, CAP);
-    pack(&warnings, &mut kept_warnings, &mut used, CAP);
-    pack(&notices, &mut kept_notices, &mut used, CAP);
 
     let mut parts: Vec<String> = Vec::new();
     if error_fallback_needed {
         // Truncate the first failure-marker segment (else
-        // the first error) into the room the lower tiers
-        // left, marker kept.
-        let idx = errors
-            .iter()
-            .position(|seg| FIREWALL_FAILURE_MARKERS.iter().any(|m| seg.contains(m)))
-            .unwrap_or(0);
+        // the first error) into the reserved room, marker
+        // kept, then any short segments that packed whole
+        // outside the reserve.
+        let idx = errors.iter().position(&has_failure_marker).unwrap_or(0);
         let sep = if used == 0 { 0 } else { 1 };
         let room = CAP.saturating_sub(used + sep);
         let truncated = truncate_error_segment(&errors[idx], room);
         if !truncated.is_empty() {
             parts.push(truncated);
+        }
+        for (seg, kept) in errors.iter().zip(&kept_errors) {
+            if *kept {
+                parts.push(seg.clone());
+            }
         }
     } else {
         for (seg, kept) in errors.iter().zip(&kept_errors) {
@@ -605,6 +629,28 @@ fn prune_warning_acks(
         })
         .cloned()
         .collect()
+}
+
+/// Acknowledgements that survive a pending candidate being
+/// rolled back (manual rollback, 60s auto-rollback expiry,
+/// or the agent reporting no pending candidate on GET)
+/// (R-12): a never-confirmed candidate's acks are cleared
+/// outright — the config never went live, so re-applying it
+/// must prompt again. On a previously confirmed node only
+/// acks bound to the confirmed config's stored warning
+/// snapshot stay; acks made against the candidate during
+/// its pending window are pruned, or re-applying the same
+/// dangerous candidate later would silently revive them.
+fn pruned_acks_after_pending_rollback(
+    confirmed: bool,
+    acks: &[WarningAck],
+    last_warnings: &[FirewallWarning],
+) -> Vec<WarningAck> {
+    if confirmed {
+        prune_warning_acks(acks, last_warnings)
+    } else {
+        Vec::new()
+    }
 }
 
 /// Persist the computed warning snapshot the node-list badge
@@ -1032,11 +1078,25 @@ fn load_firewall_row(conn: &Connection, node_id: i64) -> Result<StoredFirewallRo
     let config: FirewallConfig = serde_json::from_str(&cfg_json).unwrap_or_default();
     let now = Utc::now().timestamp_millis();
     let pending_expired = pending_expires_at > 0 && now > pending_expires_at + 5_000;
+    let mut warning_acks = parse_warning_acks(&warning_acks_json);
+    let last_warnings = parse_warning_snapshot(&last_warnings_json);
     let pending_config = if pending_json.trim().is_empty() || pending_expired {
         if pending_expired && !pending_json.trim().is_empty() {
+            // The candidate auto-rolled back unconfirmed:
+            // prune its pending-window acknowledgements in
+            // the same write that clears the pending state
+            // (R-12), and return the pruned set so callers
+            // never act on the stale acks.
+            warning_acks = pruned_acks_after_pending_rollback(
+                confirmed != 0,
+                &warning_acks,
+                &last_warnings,
+            );
+            let acks_json =
+                serde_json::to_string(&warning_acks).unwrap_or_else(|_| "[]".into());
             let _ = conn.execute(
-                "UPDATE node_firewall SET pending_config_json = '', pending_expires_at = 0 WHERE node_id = ?1",
-                params![node_id],
+                "UPDATE node_firewall SET pending_config_json = '', pending_expires_at = 0, warning_acks_json = ?2 WHERE node_id = ?1",
+                params![node_id, acks_json],
             );
         }
         None
@@ -1057,8 +1117,8 @@ fn load_firewall_row(conn: &Connection, node_id: i64) -> Result<StoredFirewallRo
             fingerprint: ssh_fingerprint,
             confirmed_at: ssh_confirmed_at,
         },
-        warning_acks: parse_warning_acks(&warning_acks_json),
-        last_warnings: parse_warning_snapshot(&last_warnings_json),
+        warning_acks,
+        last_warnings,
     })
 }
 
@@ -2812,6 +2872,11 @@ pub async fn sync_node_firewall_if_confirmed(
         let (refuse, degrade) =
             old_agent_firewall_gate(&conn, node_id, &state.cfg.version, &plan);
         if let Some(reason) = refuse {
+            // `store_background_sync_last_error` takes its
+            // own pooled connection; release this one first
+            // instead of nesting `state.db.get()` while
+            // holding a pool slot (R-16).
+            drop(conn);
             store_background_sync_last_error(
                 state,
                 node_id,
@@ -3110,39 +3175,79 @@ pub fn firewall_last_error_is_failure(last_error: &str) -> bool {
 /// forever (FW-10): `load_firewall_row` clears expired
 /// pending state inside the sync itself, using the same
 /// `pending_expires_at + 5s` grace.
-fn reconcile_candidate_ids(conn: &Connection, now: i64) -> Vec<i64> {
-    let Ok(mut stmt) = conn.prepare(
-        // FW-26: prefilter to rows that can be due (failing
-        // retry needs updated_time < now-5min, stale needs
-        // < now-30min; the 5-minute bound is the superset)
-        // and take the oldest first, so >200 recent rows can
-        // never starve the oldest due node out of the window.
-        "SELECT node_id, COALESCE(last_error, ''), updated_time FROM node_firewall
-         WHERE enabled = 1 AND confirmed = 1
-           AND updated_time < ?1 - 300000
-           AND (COALESCE(pending_config_json, '') = ''
-                OR (COALESCE(pending_expires_at, 0) > 0
-                    AND pending_expires_at + 5000 < ?1))
-         ORDER BY updated_time ASC, node_id ASC LIMIT 200",
-    ) else {
+///
+/// The due condition and the online-node restriction are
+/// applied in SQL before `LIMIT 200` (FW-26, R-05): taking
+/// the 200 oldest rows past 5 minutes first and filtering
+/// in Rust let 200 healthy 6–29-minute nodes starve a
+/// failing node's 5-minute retry, and 200 offline nodes
+/// starve every online node behind them permanently.
+/// `instr` is an exact substring test, matching
+/// `firewall_last_error_is_failure`'s marker semantics.
+fn reconcile_candidate_ids(
+    conn: &Connection,
+    now: i64,
+    online_node_ids: &[i64],
+) -> Vec<i64> {
+    // Deduplicated, sorted online ids, queried in chunks so
+    // the `IN (...)` bind count stays far below SQLite's
+    // variable limit however many nodes are online; each
+    // chunk takes its own oldest 200 and the merged result
+    // is re-sorted and truncated, so chunking cannot change
+    // which nodes are selected.
+    let online: Vec<i64> = online_node_ids
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if online.is_empty() {
         return Vec::new();
-    };
-    let rows = stmt.query_map(params![now], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
-    });
-    let mut ids = Vec::new();
-    if let Ok(rows) = rows {
-        for row in rows.flatten() {
-            let (node_id, last_error, updated_time) = row;
-            let failing_retry = firewall_last_error_is_failure(&last_error)
-                && updated_time < now - 5 * 60 * 1000;
-            let stale = updated_time < now - 30 * 60 * 1000;
-            if failing_retry || stale {
-                ids.push(node_id);
+    }
+    let marker_cond = FIREWALL_FAILURE_MARKERS
+        .iter()
+        .map(|_| "instr(COALESCE(last_error, ''), ?) > 0")
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let mut due: Vec<(i64, i64)> = Vec::new();
+    for chunk in online.chunks(400) {
+        let id_placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT node_id, updated_time FROM node_firewall
+             WHERE enabled = 1 AND confirmed = 1
+               AND node_id IN ({id_placeholders})
+               AND (COALESCE(pending_config_json, '') = ''
+                    OR (COALESCE(pending_expires_at, 0) > 0
+                        AND pending_expires_at + 5000 < ?))
+               AND ((updated_time < ? AND ({marker_cond}))
+                    OR updated_time < ?)
+             ORDER BY updated_time ASC, node_id ASC LIMIT 200"
+        );
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            return Vec::new();
+        };
+        let mut values: Vec<rusqlite::types::Value> =
+            chunk.iter().map(|id| (*id).into()).collect();
+        values.push(now.into());
+        values.push((now - 5 * 60 * 1000).into());
+        values.extend(
+            FIREWALL_FAILURE_MARKERS
+                .iter()
+                .map(|m| rusqlite::types::Value::Text((*m).to_string())),
+        );
+        values.push((now - 30 * 60 * 1000).into());
+        let rows = stmt.query_map(rusqlite::params_from_iter(values), |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        });
+        if let Ok(rows) = rows {
+            for row in rows.flatten() {
+                due.push((row.1, row.0));
             }
         }
     }
-    ids
+    due.sort_unstable();
+    due.truncate(200);
+    due.into_iter().map(|(_, node_id)| node_id).collect()
 }
 
 /// Periodic reconcile: re-sync confirmed firewalls that are
@@ -3177,9 +3282,14 @@ pub async fn reconcile_confirmed_firewalls(state: &AppState) {
     }
     let _guard = Guard;
     let now = Utc::now().timestamp_millis();
+    // Online snapshot first (R-05): offline nodes are
+    // excluded inside the candidate query, before its
+    // LIMIT, instead of occupying the window and being
+    // skipped one by one inside the sync.
+    let online_node_ids = state.ws.online_node_ids().await;
     let ids: Vec<i64> = {
         let Ok(conn) = state.db.get() else { return };
-        reconcile_candidate_ids(&conn, now)
+        reconcile_candidate_ids(&conn, now, &online_node_ids)
     };
     for node_id in ids {
         if let Err(err) = sync_node_firewall_if_confirmed(state, node_id).await {
@@ -3273,12 +3383,51 @@ pub async fn node_firewall_get(
     let active_pending = if let Some(ref p) = probe {
         if !p.pending_confirm {
             if effective_row.pending_config.is_some() {
-                if let Ok(conn) = state.db.get() {
-                    let _ = conn.execute(
-                        "UPDATE node_firewall SET pending_config_json = '', pending_expires_at = 0 WHERE node_id = ?1",
-                        params![node_id],
+                // The agent no longer holds the candidate.
+                // If it instead confirmed an enabled config
+                // diverging from the panel's confirmed one,
+                // the candidate went live (confirm response
+                // lost) and the adoption below takes it over
+                // — its pending-window acks must survive for
+                // the snapshot store to judge. Otherwise the
+                // candidate rolled back: prune its acks in
+                // the same write that clears the pending
+                // state (R-12).
+                let candidate_confirmed = p.table_active
+                    && p.confirmed
+                    && p.active_config.as_ref().is_some_and(|agent_cfg| {
+                        agent_cfg.enabled
+                            && (effective_row.pending_config.as_ref().is_some_and(
+                                |pending| firewall_configs_match(agent_cfg, pending),
+                            ) || !effective_row.confirmed
+                                || !firewall_configs_match(
+                                    agent_cfg,
+                                    &effective_row.config,
+                                ))
+                    });
+                if candidate_confirmed {
+                    if let Ok(conn) = state.db.get() {
+                        let _ = conn.execute(
+                            "UPDATE node_firewall SET pending_config_json = '', pending_expires_at = 0 WHERE node_id = ?1",
+                            params![node_id],
+                        );
+                    }
+                } else {
+                    effective_row.warning_acks = pruned_acks_after_pending_rollback(
+                        effective_row.confirmed,
+                        &effective_row.warning_acks,
+                        &effective_row.last_warnings,
                     );
+                    let acks_json = serde_json::to_string(&effective_row.warning_acks)
+                        .unwrap_or_else(|_| "[]".into());
+                    if let Ok(conn) = state.db.get() {
+                        let _ = conn.execute(
+                            "UPDATE node_firewall SET pending_config_json = '', pending_expires_at = 0, warning_acks_json = ?2 WHERE node_id = ?1",
+                            params![node_id, acks_json],
+                        );
+                    }
                 }
+                effective_row.pending_config = None;
             }
             if p.table_active && p.confirmed {
                 if let Some(ref agent_cfg) = p.active_config {
@@ -4528,28 +4677,24 @@ pub async fn node_firewall_confirm(
 }
 
 /// Panel-row write-back after a successful agent rollback:
-/// clear the pending candidate, and — for a never-confirmed
-/// candidate (first enable) — also clear warning
-/// acknowledgements made against it (FW-45). The config
-/// never went live, so re-applying the same dangerous
-/// config later must prompt again instead of silently
-/// reviving the ack. A previously confirmed config's acks
-/// stay: they bind its live slices.
+/// clear the pending candidate and prune warning
+/// acknowledgements made against it (FW-45, R-12). The
+/// candidate never went live, so re-applying the same
+/// dangerous config later must prompt again instead of
+/// silently reviving the ack: a never-confirmed candidate
+/// (first enable) loses every ack, while a previously
+/// confirmed config keeps only the acks bound to its
+/// stored warning snapshot.
 fn apply_rollback_to_row(conn: &Connection, node_id: i64, now: i64) {
-    let confirmed = load_firewall_row(conn, node_id)
-        .map(|r| r.confirmed)
-        .unwrap_or(false);
-    if confirmed {
-        let _ = conn.execute(
-            "UPDATE node_firewall SET pending_config_json = '', pending_expires_at = 0, updated_time = ?1 WHERE node_id = ?2",
-            params![now, node_id],
-        );
-    } else {
-        let _ = conn.execute(
-            "UPDATE node_firewall SET pending_config_json = '', pending_expires_at = 0, warning_acks_json = '[]', updated_time = ?1 WHERE node_id = ?2",
-            params![now, node_id],
-        );
-    }
+    let row = load_firewall_row(conn, node_id).ok();
+    let acks = row.as_ref().map_or_else(Vec::new, |r| {
+        pruned_acks_after_pending_rollback(r.confirmed, &r.warning_acks, &r.last_warnings)
+    });
+    let acks_json = serde_json::to_string(&acks).unwrap_or_else(|_| "[]".into());
+    let _ = conn.execute(
+        "UPDATE node_firewall SET pending_config_json = '', pending_expires_at = 0, warning_acks_json = ?3, updated_time = ?1 WHERE node_id = ?2",
+        params![now, node_id, acks_json],
+    );
 }
 
 pub async fn node_firewall_rollback(
@@ -6625,7 +6770,60 @@ mod tests {
             "nftables 规则预检失败: x",
             now - 6 * 60 * 1000,
         );
-        assert_eq!(reconcile_candidate_ids(&conn, now), vec![1, 4, 6]);
+        assert_eq!(
+            reconcile_candidate_ids(&conn, now, &[1, 2, 3, 4, 5, 6]),
+            vec![1, 4, 6]
+        );
+        // Offline nodes are excluded before the LIMIT:
+        // only node 4 is online here.
+        assert_eq!(reconcile_candidate_ids(&conn, now, &[4]), vec![4]);
+        assert!(reconcile_candidate_ids(&conn, now, &[]).is_empty());
+    }
+
+    #[test]
+    fn reconcile_candidates_not_starved_by_healthy_or_offline() {
+        // R-05: the due/online filtering happens in SQL
+        // before LIMIT 200. 200 healthy nodes updated
+        // 29 minutes ago (past the old 5-minute prefilter,
+        // not yet stale) must not starve a failing node's
+        // 5-minute retry, and 200 offline stale nodes must
+        // not starve the online stale node behind them.
+        let (pool, _) = init_memory_pool("test-jwt-secret").unwrap();
+        let conn = pool.get().unwrap();
+        let now = 1_800_000_000_000i64;
+        let insert = |id: i64, last_error: &str, updated: i64| {
+            conn.execute(
+                "INSERT INTO node (id, name, secret, server_ip, port, created_time)
+                 VALUES (?1, 'n', ?2, '192.0.2.1', '1-65535', 0)",
+                params![id, format!("s{id}")],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json,
+                                            pending_config_json, pending_expires_at,
+                                            last_error, updated_time)
+                 VALUES (?1, 1, 1, '{}', '', 0, ?2, ?3)",
+                params![id, last_error, updated],
+            )
+            .unwrap();
+        };
+        // 200 healthy, online, 29m old: not due.
+        for id in 1..=200 {
+            insert(id, "", now - 29 * 60 * 1000);
+        }
+        // Failing, online, past the 5m retry pace: due.
+        insert(201, "后台同步防火墙失败：x", now - 6 * 60 * 1000);
+        // 200 stale but offline: excluded before the LIMIT.
+        for id in 301..=500 {
+            insert(id, "", now - 60 * 60 * 1000);
+        }
+        // Stale and online: due, oldest first.
+        insert(501, "", now - 31 * 60 * 1000);
+        let online: Vec<i64> = (1..=201).chain([501]).collect();
+        assert_eq!(
+            reconcile_candidate_ids(&conn, now, &online),
+            vec![501, 201]
+        );
     }
 
     #[test]
@@ -6733,6 +6931,70 @@ mod tests {
         let big_notice = format!("已采纳 agent 已确认的防火墙配置{}", "注".repeat(500));
         let capped = cap_last_error(&format!("{failure}；{big_notice}"));
         assert_eq!(capped, failure, "{capped}");
+    }
+
+    #[test]
+    fn cap_last_error_oversize_failure_beside_short_error() {
+        // R-01: a >512-char failure segment beside a short
+        // non-marker error segment. The short segment packs
+        // whole, which used to suppress the truncated
+        // fallback and drop the real failure entirely
+        // (is_failure false -> missed badge / 30m retry).
+        let failure = format!("后台同步防火墙失败：{}", "错".repeat(600));
+        let short_error = "规则「x」来源节点/IP 解析为空，该放行规则未生效";
+        for stored in [
+            format!("{failure}；{short_error}"),
+            format!("{short_error}；{failure}"),
+        ] {
+            let capped = cap_last_error(&stored);
+            assert!(capped.chars().count() <= 512, "{capped}");
+            assert!(
+                capped.contains("后台同步防火墙失败"),
+                "full failure marker kept: {capped}"
+            );
+            assert!(firewall_last_error_is_failure(&capped), "{capped}");
+            assert!(capped.contains(short_error), "{capped}");
+        }
+        // A longer non-marker error must not eat the
+        // reserve either: it is dropped whole rather than
+        // slicing the failure marker.
+        let long_error = format!("规则「x」来源节点/IP 解析为空{}", "误".repeat(400));
+        let capped = cap_last_error(&format!("{long_error}；{failure}"));
+        assert!(capped.chars().count() <= 512, "{capped}");
+        assert!(capped.contains("后台同步防火墙失败"), "{capped}");
+        assert!(firewall_last_error_is_failure(&capped), "{capped}");
+    }
+
+    #[test]
+    fn cap_last_error_warnings_do_not_eat_failure_reserve() {
+        // R-02: two 255-char legacy warnings + a >512-char
+        // failure segment. The warnings used to re-pack up
+        // to the full 512 cap after the reserve was set
+        // aside, leaving the truncated failure 0-6 chars
+        // and slicing the marker.
+        let warn = |name: &str, port: u16, pad: char| {
+            let base =
+                format!("规则「{name}」将 SSH 端口 {port} 对任意来源放行且未配置限流");
+            let fill = 255 - base.chars().count();
+            format!("{base}{}", pad.to_string().repeat(fill))
+        };
+        let warn_a = warn("a", 22, '甲');
+        let warn_b = warn("b", 2202, '乙');
+        assert_eq!(warn_a.chars().count(), 255);
+        assert_eq!(warn_b.chars().count(), 255);
+        let failure = format!("后台同步防火墙失败：{}", "错".repeat(600));
+        let capped = cap_last_error(&format!("{warn_a}；{warn_b}；{failure}"));
+        assert!(capped.chars().count() <= 512, "{capped}");
+        assert!(
+            capped.starts_with("后台同步防火墙失败"),
+            "full failure marker kept: {capped}"
+        );
+        assert!(firewall_last_error_is_failure(&capped), "{capped}");
+        // Neither 255-char warning fits outside the reserve
+        // (192 chars), so both drop whole instead of
+        // crowding the failure segment.
+        assert!(!capped.contains("规则「a」"), "{capped}");
+        assert!(!capped.contains("规则「b」"), "{capped}");
     }
 
     #[test]
@@ -7012,15 +7274,34 @@ mod tests {
 
     #[test]
     fn rollback_clears_acks_only_when_never_confirmed() {
-        // FW-45(1).
+        // FW-45(1) + R-12: manual rollback of a live
+        // candidate clears every ack on a never-confirmed
+        // node, and on a confirmed node keeps only acks
+        // bound to the confirmed config's warning snapshot
+        // — the candidate-period ack is pruned.
         let (pool, _) = init_memory_pool("test-jwt-secret").unwrap();
         let conn = pool.get().unwrap();
-        let acks = serde_json::to_string(&vec![WarningAck {
+        // `ackable` hashes the fingerprint material, so
+        // bind the ack to the warning's actual fingerprint.
+        let snapshot_warning = FirewallWarning::ackable(
+            "acme_http_80",
+            "ACME HTTP-01 需要 80/tcp 对任意来源永久放行".into(),
+            "x",
+        );
+        let snapshot_ack = WarningAck {
             kind: "acme_http_80".into(),
-            fingerprint: "x".into(),
+            fingerprint: snapshot_warning.fingerprint.clone(),
             acked_at: 1,
-        }])
-        .unwrap();
+        };
+        let candidate_ack = WarningAck {
+            kind: "acme_http_80".into(),
+            fingerprint: "candidate-y".into(),
+            acked_at: 2,
+        };
+        let acks =
+            serde_json::to_string(&vec![snapshot_ack.clone(), candidate_ack]).unwrap();
+        let snapshot = serde_json::to_string(&vec![snapshot_warning]).unwrap();
+        let live_expires = Utc::now().timestamp_millis() + 60_000;
         for (id, confirmed) in [(1, 0), (2, 1)] {
             conn.execute(
                 "INSERT INTO node (id, name, secret, server_ip, port, created_time)
@@ -7031,9 +7312,10 @@ mod tests {
             conn.execute(
                 "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json,
                                             pending_config_json, pending_expires_at,
-                                            last_error, updated_time, warning_acks_json)
-                 VALUES (?1, 1, ?2, '{}', '{\"enabled\":true}', 999, '', 0, ?3)",
-                params![id, confirmed, acks],
+                                            last_error, updated_time, warning_acks_json,
+                                            last_warnings_json)
+                 VALUES (?1, 1, ?2, '{}', '{\"enabled\":true}', ?5, '', 0, ?3, ?4)",
+                params![id, confirmed, acks, snapshot, live_expires],
             )
             .unwrap();
             apply_rollback_to_row(&conn, id, 12345);
@@ -7042,9 +7324,85 @@ mod tests {
             if confirmed == 0 {
                 assert!(row.warning_acks.is_empty(), "never-confirmed acks cleared");
             } else {
-                assert_eq!(row.warning_acks.len(), 1, "confirmed acks kept");
+                assert_eq!(
+                    row.warning_acks,
+                    vec![snapshot_ack.clone()],
+                    "snapshot ack kept, candidate ack pruned"
+                );
             }
         }
+    }
+
+    #[test]
+    fn expired_pending_prunes_candidate_acks() {
+        // R-12: the 60s auto-rollback expiry cleanup in
+        // `load_firewall_row` prunes candidate-period acks
+        // exactly like a manual rollback; a still-live
+        // candidate keeps them.
+        let (pool, _) = init_memory_pool("test-jwt-secret").unwrap();
+        let conn = pool.get().unwrap();
+        // `ackable` hashes the fingerprint material, so
+        // bind the ack to the warning's actual fingerprint.
+        let snapshot_warning = FirewallWarning::ackable(
+            "acme_http_80",
+            "ACME HTTP-01 需要 80/tcp 对任意来源永久放行".into(),
+            "x",
+        );
+        let snapshot_ack = WarningAck {
+            kind: "acme_http_80".into(),
+            fingerprint: snapshot_warning.fingerprint.clone(),
+            acked_at: 1,
+        };
+        let candidate_ack = WarningAck {
+            kind: "ssh_any_source".into(),
+            fingerprint: "candidate-ssh".into(),
+            acked_at: 2,
+        };
+        let acks = serde_json::to_string(&vec![
+            snapshot_ack.clone(),
+            candidate_ack.clone(),
+        ])
+        .unwrap();
+        let snapshot = serde_json::to_string(&vec![snapshot_warning]).unwrap();
+        let now = Utc::now().timestamp_millis();
+        // 1: never confirmed + expired -> all acks cleared.
+        // 2: confirmed + expired -> snapshot ack only.
+        // 3: confirmed + live pending -> acks untouched.
+        for (id, confirmed, expires) in [
+            (1, 0, now - 60_000),
+            (2, 1, now - 60_000),
+            (3, 1, now + 60_000),
+        ] {
+            conn.execute(
+                "INSERT INTO node (id, name, secret, server_ip, port, created_time)
+                 VALUES (?1, 'n', ?2, '192.0.2.1', '1-65535', 0)",
+                params![id, format!("s{id}")],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json,
+                                            pending_config_json, pending_expires_at,
+                                            last_error, updated_time, warning_acks_json,
+                                            last_warnings_json)
+                 VALUES (?1, 1, ?2, '{}', '{\"enabled\":true}', ?5, '', 0, ?3, ?4)",
+                params![id, confirmed, acks, snapshot, expires],
+            )
+            .unwrap();
+        }
+        let row = load_firewall_row(&conn, 1).unwrap();
+        assert!(row.pending_config.is_none());
+        assert!(row.warning_acks.is_empty(), "never-confirmed acks cleared");
+        let row = load_firewall_row(&conn, 2).unwrap();
+        assert!(row.pending_config.is_none());
+        assert_eq!(row.warning_acks, vec![snapshot_ack.clone()]);
+        // Pruning is persisted, not just returned.
+        assert_eq!(
+            load_firewall_row(&conn, 2).unwrap().warning_acks,
+            vec![snapshot_ack]
+        );
+        let row = load_firewall_row(&conn, 3).unwrap();
+        assert!(row.pending_config.is_some());
+        assert_eq!(row.warning_acks.len(), 2, "live candidate acks kept");
     }
 
     #[test]
@@ -7235,6 +7593,7 @@ mod tests {
              VALUES (999, 1, 1, '{}', ?1)",
             params![now - 60 * 60 * 1000],
         ).unwrap();
-        assert_eq!(reconcile_candidate_ids(&conn, now), vec![999]);
+        let online: Vec<i64> = (100..=310).chain([999]).collect();
+        assert_eq!(reconcile_candidate_ids(&conn, now, &online), vec![999]);
     }
 }

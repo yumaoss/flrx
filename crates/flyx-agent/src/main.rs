@@ -33,6 +33,14 @@ async fn main() -> anyhow::Result<()> {
     let cfg = AgentConfig::load(cli)?;
     cfg.save_if_writable();
 
+    // R-03: the upgrade-time early-unit install runs in the
+    // old process with the old embedded unit text, so the
+    // new process re-checks its own unit once at startup.
+    // Detached and best-effort: never blocks startup, the
+    // firewall restore below, or the upgrade watchdog.
+    upgrade::set_data_dir(cfg.data_dir.clone());
+    upgrade::ensure_fw_early_unit_on_startup();
+
     // Migrate the persisted tune conf to its new name and
     // reapply tuned sysctl values that boot-time loading may
     // have overridden (procps reads /etc/sysctl.conf last, a

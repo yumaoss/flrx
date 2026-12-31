@@ -204,7 +204,12 @@ export function firewallBadgeAriaLabel(node: Node): string {
 
 /** Tooltip for the node-list firewall badge (FW-48): an
  * offline node whose firewall is enabled+confirmed must not
- * read as 未开启 — its state is the last confirmed one. */
+ * read as 未开启 — its state is the last confirmed one.
+ * Priority mirrors firewallBadgeKind (R-15②): unconfigured
+ * is panel-DB truth known even while offline, so it wins
+ * over the offline branch instead of the badge reading
+ * 未配置 while the tooltip claimed 状态未知; a confirmed
+ * disabled firewall is 已关闭, not 未确认开启. */
 export function firewallBadgeTitle(
   node: Node,
   t: (s: string) => string,
@@ -216,17 +221,20 @@ export function firewallBadgeTitle(
   if (node.firewallUnackedWarnings) {
     return t("有未已知悉的防火墙风险警告 · 点击查看");
   }
+  if (node.firewallConfigured === false) {
+    return t("宿主机防火墙未配置，宿主机端口未受保护 · 点击配置");
+  }
   if (node.connectionStatus !== "online") {
     if (node.firewallEnabled && node.firewallConfirmed) {
       return t("宿主机防火墙已开启（节点离线，状态为上次确认）· 点击查看");
+    }
+    if (!node.firewallEnabled && node.firewallConfirmed) {
+      return t("宿主机防火墙已关闭（节点离线，状态为上次确认）· 点击查看");
     }
     if (node.firewallConfigured) {
       return t("宿主机防火墙已配置但未确认开启（节点离线）· 点击查看");
     }
     return t("宿主机防火墙状态未知（节点离线）· 点击查看");
-  }
-  if (node.firewallConfigured === false) {
-    return t("宿主机防火墙未配置，宿主机端口未受保护 · 点击配置");
   }
   return t("宿主机防火墙未开启，宿主机端口未受保护 · 点击配置");
 }

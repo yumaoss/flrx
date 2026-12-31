@@ -98,6 +98,14 @@ export interface FirewallStatusPatch {
   hasError?: boolean;
   unackedWarnings?: number;
   lastError?: string;
+  /** A server-side mutation succeeded (or may have landed,
+   * mid-flight disconnect): the list must silently reload
+   * on modal close even when every patched field already
+   * equals the list value, because fields the modal cannot
+   * know yet (hasError/badge/lastError after confirm /
+   * apply / rollback / takeover) may have changed and the
+   * trailing fetchStatus is cancelled by closing (R-11). */
+  mutated?: boolean;
 }
 
 /** Badge fields mirroring the panel's
@@ -247,6 +255,15 @@ export function NodeFirewallModal({
   // warnings collapse to a one-line weak hint.
   const [warningSummaryOpen, setWarningSummaryOpen] = useState(false);
   const [warningsExpanded, setWarningsExpanded] = useState(false);
+  // R-04: held while a manual rollback refetches. Clearing
+  // pendingToken before fetchStatus returns would render
+  // one frame where the rolled-back candidate's warnings
+  // look like standing warnings: the summary would flash
+  // for a config that no longer exists and its keys would
+  // poison promptedWarningKeysRef, silently suppressing
+  // the prompt if the same config is later really
+  // confirmed in this session.
+  const [warningPromptHold, setWarningPromptHold] = useState(false);
   const promptedWarningKeysRef = useRef<Set<string>>(new Set());
 
   // Takeover confirmation guard
@@ -410,6 +427,7 @@ export function NodeFirewallModal({
     setTakeoverArm(null);
     setWarningSummaryOpen(false);
     setWarningsExpanded(false);
+    setWarningPromptHold(false);
     promptedWarningKeysRef.current.clear();
     expiredTokenRef.current = null;
     if (!node) return;
@@ -471,6 +489,17 @@ export function NodeFirewallModal({
   }, [rollbackDeadlineMs, nowMs]);
 
   const probe = data?.probe ?? null;
+  // A candidate config is inside its 60s confirmation
+  // window (R-15): data.warnings then describes the
+  // unconfirmed candidate, so ack / SSH-confirm must not
+  // push its badge fields onto the node list — the panel
+  // snapshots only the confirmed warning set. pendingToken
+  // covers a just-applied candidate (data.pendingConfig is
+  // not refreshed in place); the data fields cover opening
+  // the modal onto an already-pending candidate.
+  const candidatePending = Boolean(
+    pendingToken || data?.pendingConfig || probe?.pendingConfirm,
+  );
   const sshPorts = probe?.sshPorts?.length ? probe.sshPorts : [22];
   // Panel-resolved SSH auth state (detected key-only /
   // manually confirmed / password enabled / unknown). Older
@@ -585,7 +614,11 @@ export function NodeFirewallModal({
   // confirmation window is never covered by the summary.
   // Reopening the modal re-prompts.
   useEffect(() => {
-    if (!node || !data || pendingToken) return;
+    // warningPromptHold is deliberately not a dependency:
+    // releasing the hold after the rollback refetch must
+    // not by itself re-prompt for the restored confirmed
+    // warnings; the next warning-key change prompts again.
+    if (!node || !data || pendingToken || warningPromptHold) return;
     for (const w of firewallWarnings) {
       if (w.acked) promptedWarningKeysRef.current.add(warningKey(w));
     }
@@ -869,6 +902,10 @@ export function NodeFirewallModal({
           payload.enabled &&
           /中断|超时|timeout|502|503|504|离线|network|connection/i.test(msg);
         if (mayBeMidFlightDisconnect) {
+          // The candidate may have landed despite the
+          // error: mark the list for reload on close in
+          // case the re-probe timers are cancelled by it.
+          syncStatus(nodeId, { mutated: true });
           toast(
             `${msg}；规则可能已在节点临时生效，正在自动重新探测以拉起确认倒计时…`,
           );
@@ -919,6 +956,7 @@ export function NodeFirewallModal({
           enabled: data.enabled,
           confirmed: data.confirmed,
           configured: true,
+          mutated: true,
         });
         toast.success("规则已临时生效，请在 60 秒内确认保留！");
       } else {
@@ -928,6 +966,7 @@ export function NodeFirewallModal({
           enabled: Boolean(payload.enabled),
           confirmed: true,
           configured: true,
+          mutated: true,
           ...(res.data.structuredWarnings
             ? {
                 unackedWarnings: res.data.structuredWarnings.filter(
@@ -944,6 +983,7 @@ export function NodeFirewallModal({
     } catch {
       if (stale()) return;
       if (payload.enabled) {
+        syncStatus(nodeId, { mutated: true });
         toast("下发连接中断，规则可能已在节点临时生效，正在自动重新探测…");
         scheduleReprobeAfterInterrupt();
       } else {
@@ -973,6 +1013,7 @@ export function NodeFirewallModal({
         enabled: true,
         confirmed: true,
         configured: true,
+        mutated: true,
         ...(res.data?.structuredWarnings
           ? {
               unackedWarnings: res.data.structuredWarnings.filter(
@@ -1004,10 +1045,21 @@ export function NodeFirewallModal({
         toast.error(res.msg || "回滚失败");
         return;
       }
+      // R-04: hold the warning summary while refetching
+      // so the rolled-back candidate's warnings neither
+      // flash the popup nor poison the prompted-key set.
+      // R-11: mark the list dirty now, before the refetch
+      // that closing the modal would cancel.
+      setWarningPromptHold(true);
       setPendingToken(null);
       setRollbackDeadlineMs(null);
+      syncStatus(nodeId, { mutated: true });
       toast.success("已回滚至上一次确认状态");
-      await fetchStatus(nodeId, true);
+      try {
+        await fetchStatus(nodeId, true);
+      } finally {
+        if (!stale()) setWarningPromptHold(false);
+      }
     } catch {
       if (!stale()) toast.error("回滚请求失败");
     } finally {
@@ -1059,6 +1111,19 @@ export function NodeFirewallModal({
             )
             .join("；")
         : data.lastError;
+      if (!confirmed) {
+        // R-12②: revoking the confirmation brings the
+        // ssh_any_source warning back in this very
+        // response; the admin just caused that knowingly,
+        // so seed its key as prompted instead of letting
+        // the summary popup steal focus (mirrors revoking
+        // a 已知悉 ack, which never re-pops).
+        for (const w of nextWarnings) {
+          if (w.kind === "ssh_any_source") {
+            promptedWarningKeysRef.current.add(warningKey(w));
+          }
+        }
+      }
       setData((d) =>
         d
           ? {
@@ -1075,8 +1140,21 @@ export function NodeFirewallModal({
       syncStatus(nodeId, {
         enabled: data.enabled,
         confirmed: data.confirmed,
-        configured: true,
-        ...badgePatchFields(data.enabled, nextWarnings, nextLastError),
+        mutated: true,
+        // R-15①: key_only_detected returns success
+        // without creating/updating a firewall row
+        // (nothing to store), so it must not flip an
+        // unconfigured node to configured on the list;
+        // every other success path writes the row.
+        ...(res.data.sshAuthState === "key_only_detected"
+          ? {}
+          : { configured: true }),
+        // R-15①: during the pending window nextWarnings
+        // describes the unconfirmed candidate; keep its
+        // badge fields off the list.
+        ...(candidatePending
+          ? {}
+          : badgePatchFields(data.enabled, nextWarnings, nextLastError)),
       });
       toast.success(
         confirmed
@@ -1129,13 +1207,24 @@ export function NodeFirewallModal({
     syncStatus(nodeId, {
       enabled: data.enabled,
       confirmed: data.confirmed,
+      // Acking writes the firewall row, so configured is
+      // real here; badge fields are not during the
+      // pending window (R-15①: warnings then describe
+      // the unconfirmed candidate).
       configured: true,
-      ...badgePatchFields(data.enabled, warnings, data.lastError),
+      mutated: true,
+      ...(candidatePending
+        ? {}
+        : badgePatchFields(data.enabled, warnings, data.lastError)),
     });
   };
 
   const handleWarningAck = async (warning: FirewallWarning, acked: boolean) => {
-    if (!node || ackAllBusy || sshKeyLoginBusy) return;
+    // R-10: a single ack in flight blocks every other
+    // ack — concurrent acks race the warning snapshot,
+    // and the first to return would clear warningAckBusy
+    // and prematurely unlock 全部已知悉.
+    if (!node || ackAllBusy || sshKeyLoginBusy || warningAckBusy) return;
     const gen = generation.current;
     const nodeId = node.id;
     const stale = () => generation.current !== gen;
@@ -1224,6 +1313,10 @@ export function NodeFirewallModal({
         return;
       }
       setTakeoverArm(null);
+      // R-11: same dirty marking as rollback — closing
+      // before the refetch returns must not leave the
+      // pre-takeover badge/error on the list.
+      syncStatus(nodeId, { mutated: true });
       toast.success(res.data?.message || `已停用 ${target}`);
       await fetchStatus(nodeId, true);
     } catch {
@@ -1290,7 +1383,9 @@ export function NodeFirewallModal({
           )}
         {w.ackable ? (
           <Button
-            isDisabled={ackAllBusy || sshKeyLoginBusy}
+            isDisabled={
+              ackAllBusy || sshKeyLoginBusy || Boolean(warningAckBusy)
+            }
             isLoading={warningAckBusy === `${w.kind}:${w.fingerprint}`}
             size="sm"
             variant="flat"
@@ -1463,7 +1558,11 @@ export function NodeFirewallModal({
                 />
               )}
 
-              {probe?.nftPermissionOk === false && (
+              {/* R-09: nft not installed also reports
+                  nftPermissionOk=false; that case already
+                  shows 未检测到 nftables above and must not
+                  additionally claim a permission problem. */}
+              {probe?.nftAvailable && probe?.nftPermissionOk === false && (
                 <Alert
                   color="danger"
                   description="agent 无 nftables 权限（需要 CAP_NET_ADMIN），无法读取/应用宿主机防火墙规则，「应用规则」已禁用。请以 root 或带 CAP_NET_ADMIN 的方式运行 agent 后刷新检测。"

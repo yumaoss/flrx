@@ -10,8 +10,8 @@ use flyx_common::firewall::{
     classify_sshd_t_failure, config_uncovered_ssh_ports, firewall_risk_warnings,
     parse_cidr_or_ip, parse_port_expr, parse_sshd_t_ssh_auth, partition_firewall_segments,
     render_firewall_script, resolve_sshd_config_auth, rollback_in_secs_from,
-    sanitize_stderr_excerpt,
-    scan_sshd_config_match_password, split_sshd_arguments, sshd_t_fallback_allowed,
+    sanitize_stderr_excerpt, scan_sshd_config_match_password, split_firewall_segments,
+    split_sshd_arguments, sshd_t_fallback_allowed,
     sshd_t_failure_allows_config_fallback, ssh_auth_key_only, unresolved_source_warnings,
     validate_firewall_plan, FirewallApplyResult, FirewallConfig, FirewallHostProbe,
     FirewallPlan, SshAuthProbe, SshAuthProbeError, SshdConfigSegment,
@@ -47,6 +47,14 @@ struct FirewallRuntime {
     confirmed_plan: Option<FirewallPlan>,
     pending: Option<PendingConfirm>,
     last_error: String,
+    /// R-13: the confirmed plan changed in memory (expired
+    /// temporary openings reclaimed) but persisting it
+    /// failed, so the state file / early fragment may not
+    /// match `confirmed_plan`. The next reclaim pass
+    /// retries the persist even though no expired opening
+    /// remains to trigger it; cleared by any successful
+    /// persist of the confirmed state.
+    persist_dirty: bool,
     /// (generation, expiry) a temporary-port reaper is already
     /// armed for, so heartbeat background syncs do not spawn a
     /// sleeper task per sync.
@@ -81,6 +89,7 @@ impl FirewallManager {
                 confirmed_plan: persisted.confirmed_plan,
                 pending: None,
                 last_error: String::new(),
+                persist_dirty: false,
                 reaper_armed: None,
             })),
             apply_mu: Arc::new(Mutex::new(())),
@@ -129,7 +138,10 @@ impl FirewallManager {
                     let warning = self.cleanup_confirmed_flows(&plan).await;
                     let text = error_and_notice_text(&warning.unwrap_or_default());
                     let mut rt = self.runtime.lock().await;
-                    rt.last_error = merge_last_error_notices(&rt.last_error, &text);
+                    // Startup restore may retain a rollback
+                    // notice from before the restart (R-07).
+                    rt.last_error =
+                        merge_last_error_notices(&rt.last_error, &text, false);
                 }
             }
             Err(e) => {
@@ -556,7 +568,7 @@ impl FirewallManager {
                 let heal_text = error_and_notice_text(&heal_text);
                 {
                     let mut rt = self.runtime.lock().await;
-                    rt.last_error = merge_last_error_notices(&rt.last_error, &heal_text);
+                    rt.last_error = merge_last_error_notices(&rt.last_error, &heal_text, true);
                 }
                 self.arm_reaper_for_confirmed().await;
                 (true, None)
@@ -839,6 +851,7 @@ impl FirewallManager {
                 old.abort_handle.abort();
             }
             rt.confirmed_plan = Some(plan);
+            rt.persist_dirty = false;
             rt.reaper_armed = None;
             rt.last_error.clear();
             drop(rt);
@@ -928,8 +941,11 @@ impl FirewallManager {
             {
                 let mut rt = self.runtime.lock().await;
                 rt.confirmed_plan = Some(plan);
+                rt.persist_dirty = false;
                 let text = error_and_notice_text(&warning.clone().unwrap_or_default());
-                rt.last_error = merge_last_error_notices(&rt.last_error, &text);
+                // Clean re-apply supersedes a stale rollback
+                // notice even with nothing new to report (R-07).
+                rt.last_error = merge_last_error_notices(&rt.last_error, &text, true);
             }
             // Temporary (iperf) openings must be reclaimed at
             // expiry even if the panel never syncs again — arm
@@ -993,7 +1009,10 @@ impl FirewallManager {
         });
         let warning = join_warnings_opt(&[source_warning, cleanup_warning]);
         let text = error_and_notice_text(&warning.clone().unwrap_or_default());
-        rt.last_error = merge_last_error_notices(&rt.last_error, &text);
+        // A fresh candidate applied cleanly supersedes the
+        // previous rollback notice (R-07); if this candidate
+        // itself rolls back, that records a new one.
+        rt.last_error = merge_last_error_notices(&rt.last_error, &text, true);
 
         Ok(FirewallApplyResult {
             applied: true,
@@ -1088,15 +1107,69 @@ impl FirewallManager {
     /// no expired entries, a newer generation superseded it, or
     /// an interactive change is pending (confirm re-arms the
     /// reaper, rollback restores a plan without the candidate's
-    /// temporary ports). False only on an actual reclaim failure
-    /// (surfaced in last_error), so callers may retry.
+    /// temporary ports). False only on an actual reclaim or
+    /// persist failure (surfaced in last_error), so callers
+    /// may retry: a persist failure after the kernel/runtime
+    /// reclaim sets `persist_dirty` (R-13), and the retry
+    /// below re-attempts the persist even though the expired
+    /// entries are already gone — previously the retry saw
+    /// nothing expired, returned true, and never persisted
+    /// or re-armed the reaper for remaining openings.
     async fn reclaim_expired_temporary(&self, generation: Option<&str>) -> bool {
         let _guard = self.apply_mu.lock().await;
-        let (old_plan, stripped) = {
+        let dirty_snapshot = {
             let rt = self.runtime.lock().await;
             if rt.pending.is_some() {
+                // Confirm persists the candidate (clearing
+                // dirty); rollback leaves dirty set for the
+                // next reclaim pass.
                 return true;
             }
+            if rt.persist_dirty {
+                Some(PersistedFirewallState {
+                    confirmed_plan: rt.confirmed_plan.clone(),
+                })
+            } else {
+                None
+            }
+        };
+        if let Some(snapshot) = dirty_snapshot {
+            match persist_state(&self.state_path, &snapshot) {
+                Ok(()) => {
+                    let mut rt = self.runtime.lock().await;
+                    rt.persist_dirty = false;
+                    // Only a successful persist clears the
+                    // persist-failure segment (R-13); other
+                    // segments survive.
+                    rt.last_error = without_segments_containing(
+                        &rt.last_error,
+                        RECLAIM_PERSIST_FAILURE_MARKER,
+                    );
+                }
+                Err(e) => {
+                    warn!(%e, "retrying firewall state persist after expiry reclaim failed again");
+                    {
+                        let mut rt = self.runtime.lock().await;
+                        rt.last_error = with_segment_replaced(
+                            &rt.last_error,
+                            RECLAIM_PERSIST_FAILURE_MARKER,
+                            &format!(
+                                "{RECLAIM_PERSIST_FAILURE_MARKER}（临时放行已回收，重启不会恢复）: {e}"
+                            ),
+                        );
+                    }
+                    // Remaining unexpired openings keep their
+                    // reaper even while persisting keeps
+                    // failing (R-13).
+                    self.arm_reaper_for_confirmed().await;
+                    return false;
+                }
+            }
+            // Fall through: newly expired openings may also
+            // need reclaiming in the same pass.
+        }
+        let (old_plan, stripped) = {
+            let rt = self.runtime.lock().await;
             match &rt.confirmed_plan {
                 Some(plan)
                     if plan.config.enabled
@@ -1138,7 +1211,12 @@ impl FirewallManager {
         let cleanup_warning = self
             .cleanup_new_drop_flows(Some(&old_plan), &stripped)
             .await;
-        let snapshot = {
+        // Commit the stripped plan to the runtime before
+        // persisting: reverting it on a persist failure would
+        // let the table heal resurrect the expired opening.
+        // The cleaned last_error is only committed once the
+        // persist outcome is known (R-13).
+        let (snapshot, cleaned_last_error) = {
             let mut rt = self.runtime.lock().await;
             rt.confirmed_plan = Some(stripped);
             // A successful reclaim clears its own earlier
@@ -1152,26 +1230,46 @@ impl FirewallManager {
                 .collect();
             if let Some(w) = cleanup_warning {
                 let text = error_and_notice_text(&w);
-                for seg in flyx_common::firewall::split_firewall_segments(&text) {
+                for seg in split_firewall_segments(&text) {
                     if !parts.contains(&seg) {
                         parts.push(seg);
                     }
                 }
             }
-            rt.last_error = parts.join("；");
-            PersistedFirewallState {
-                confirmed_plan: rt.confirmed_plan.clone(),
-            }
+            (
+                PersistedFirewallState {
+                    confirmed_plan: rt.confirmed_plan.clone(),
+                },
+                parts.join("；"),
+            )
         };
         if let Err(e) = persist_state(&self.state_path, &snapshot) {
             // Kernel + runtime are already stripped and the
             // persisted plan never carried temporary ports, so a
             // restart cannot resurrect them; still surface the
-            // persist failure instead of logging it away.
+            // persist failure instead of logging it away, mark
+            // the state dirty so the retry actually re-persists
+            // (R-13), and keep the reaper armed for any
+            // remaining unexpired openings.
             warn!(%e, "failed to persist firewall state after expiry reclaim");
-            self.runtime.lock().await.last_error =
-                format!("回收过期临时放行后持久化失败（临时放行已回收，重启不会恢复）: {e}");
+            {
+                let mut rt = self.runtime.lock().await;
+                rt.persist_dirty = true;
+                rt.last_error = with_segment_replaced(
+                    &cleaned_last_error,
+                    RECLAIM_PERSIST_FAILURE_MARKER,
+                    &format!(
+                        "{RECLAIM_PERSIST_FAILURE_MARKER}（临时放行已回收，重启不会恢复）: {e}"
+                    ),
+                );
+            }
+            self.arm_reaper_for_confirmed().await;
             return false;
+        }
+        {
+            let mut rt = self.runtime.lock().await;
+            rt.persist_dirty = false;
+            rt.last_error = cleaned_last_error;
         }
         info!("reclaimed expired temporary firewall managed ports");
         // Remaining unexpired openings keep their reaper.
@@ -1252,9 +1350,12 @@ impl FirewallManager {
             // Errors + notices (unresolved sources, conntrack
             // cleanup/tightening) stay in last_error; risk
             // warnings are the panel's structured warning set.
-            // Prior notices survive a confirm with nothing new.
+            // Prior notices survive a confirm with nothing
+            // new, except a stale rollback notice, which a
+            // clean confirm supersedes (R-07).
+            rt.persist_dirty = false;
             let text = error_and_notice_text(&warning.unwrap_or_default());
-            rt.last_error = merge_last_error_notices(&rt.last_error, &text);
+            rt.last_error = merge_last_error_notices(&rt.last_error, &text, true);
         }
         drop(rt);
         // A candidate carrying temporary (iperf) openings only
@@ -1305,7 +1406,7 @@ impl FirewallManager {
         ])
         .unwrap_or_default();
         let rollback_text = error_and_notice_text(&rollback_text);
-        rt.last_error = merge_last_error_notices(&rt.last_error, &rollback_text);
+        rt.last_error = merge_last_error_notices(&rt.last_error, &rollback_text, false);
         drop(rt);
         self.arm_reaper_for_confirmed().await;
         info!("host firewall rolled back to previous confirmed state");
@@ -1365,7 +1466,7 @@ impl FirewallManager {
                         .unwrap_or_default();
                         let rollback_text = error_and_notice_text(&rollback_text);
                         rt.last_error =
-                            merge_last_error_notices(&rt.last_error, &rollback_text);
+                            merge_last_error_notices(&rt.last_error, &rollback_text, false);
                         drop(rt);
                         self.arm_reaper_for_confirmed().await;
                         return;
@@ -1535,7 +1636,7 @@ esac
         let takeover_text = error_and_notice_text(&takeover_text);
         {
             let mut rt = self.runtime.lock().await;
-            rt.last_error = merge_last_error_notices(&rt.last_error, &takeover_text);
+            rt.last_error = merge_last_error_notices(&rt.last_error, &takeover_text, true);
         }
 
         drop(_guard);
@@ -1743,6 +1844,7 @@ esac
             old.abort_handle.abort();
         }
         rt.confirmed_plan = None;
+        rt.persist_dirty = false;
         rt.reaper_armed = None;
         rt.last_error.clear();
         Ok(())
@@ -1759,6 +1861,32 @@ esac
 /// must keep a channel to the panel's error/notice tiers
 /// instead of being silently dropped on the agent. The full
 /// warning text still returns in the apply result.
+/// Marker segment for a failed persist after expiry
+/// reclaim (R-13); kept as a constant so the failure, its
+/// retry, and its clearing all match on the same text.
+const RECLAIM_PERSIST_FAILURE_MARKER: &str = "回收过期临时放行后持久化失败";
+
+/// `text` with every segment containing `needle` removed,
+/// other segments preserved in order.
+fn without_segments_containing(text: &str, needle: &str) -> String {
+    split_firewall_segments(text)
+        .into_iter()
+        .filter(|seg| !seg.contains(needle))
+        .collect::<Vec<_>>()
+        .join("；")
+}
+
+/// `text` with any segment containing `needle` replaced by
+/// `segment` (appended when none was present).
+fn with_segment_replaced(text: &str, needle: &str, segment: &str) -> String {
+    let base = without_segments_containing(text, needle);
+    if base.is_empty() {
+        segment.to_string()
+    } else {
+        format!("{base}；{segment}")
+    }
+}
+
 fn error_and_notice_text(warning: &str) -> String {
     let (errors, _warnings, notices) = partition_firewall_segments(warning);
     errors.into_iter().chain(notices).collect::<Vec<_>>().join("；")
@@ -1768,16 +1896,26 @@ fn error_and_notice_text(warning: &str) -> String {
 /// without dropping notices already there (an auto-rollback
 /// or tightening notice must survive a later confirm/heal
 /// that has nothing new to report). Errors from the new text
-/// replace old errors; old notices are preserved.
-fn merge_last_error_notices(existing: &str, new_text: &str) -> String {
+/// replace old errors; old notices are preserved, except
+/// the historical rollback notice once superseded (below).
+///
+/// `supersede_rollback` is explicit (R-07): a successful
+/// apply/confirm/heal/takeover with nothing new to report
+/// (`new_text` empty) must still clear a stale "已自动回滚"
+/// notice instead of leaving it resident forever — the old
+/// `!new_text.is_empty()` heuristic only cleared it when
+/// the clean success happened to carry some other segment.
+/// Callers that merely restore state at startup, or that
+/// are themselves recording a fresh rollback, pass `false`;
+/// any non-empty new text supersedes regardless, as before.
+fn merge_last_error_notices(
+    existing: &str,
+    new_text: &str,
+    supersede_rollback: bool,
+) -> String {
     let (new_errors, _w, new_notices) = partition_firewall_segments(new_text);
     let (_e, _w2, old_notices) = partition_firewall_segments(existing);
-    // A later successful operation supersedes the historical
-    // auto-rollback notice (FW-38): preserving it forever
-    // kept a stale "已自动回滚" hint after heal/confirm/
-    // takeover had long since restored service. With no new
-    // text (confirm with nothing to report) notices survive.
-    let supersede_rollback = !new_text.trim().is_empty();
+    let supersede_rollback = supersede_rollback || !new_text.trim().is_empty();
     let mut parts: Vec<String> = Vec::new();
     for part in new_errors
         .into_iter()
@@ -1810,18 +1948,31 @@ fn join_warnings_opt(parts: &[Option<String>]) -> Option<String> {
     let (errors, warnings, notices) =
         partition_firewall_segments(&joined.join("；"));
     let mut out = String::new();
-    for seg in errors.iter().chain(notices.iter()).chain(warnings.iter()) {
+    let ordered = errors
+        .iter()
+        .map(|seg| (true, seg))
+        .chain(notices.iter().map(|seg| (false, seg)))
+        .chain(warnings.iter().map(|seg| (false, seg)));
+    for (is_error, seg) in ordered {
         let extra = if out.is_empty() {
             seg.chars().count()
         } else {
             seg.chars().count() + 1
         };
         if out.chars().count() + extra > 1024 {
-            if out.is_empty() {
+            if out.is_empty() && is_error {
                 // A single oversized error segment is kept
                 // truncated rather than dropped entirely.
                 return Some(seg.chars().take(1024).collect());
             }
+            // R-08: an oversized warning/notice is dropped
+            // whole, never truncated. Truncating it cut the
+            // classifying tail predicate (e.g. "对任意来源
+            // 放行" behind a long rule name), so the fragment
+            // reclassified as an Error and rode `last_error`
+            // as a red failure. Standing warnings are
+            // recomputed by the panel as structured warnings,
+            // so dropping the oversized text loses no signal.
             continue;
         }
         if !out.is_empty() {
@@ -3731,7 +3882,7 @@ fn early_unit_missing_warning(
     early_unit_failed: bool,
 ) -> Option<&'static str> {
     if confirmed_enabled && systemd_present && !early_unit_enabled && !early_unit_failed {
-        Some("已确认开启宿主机防火墙，但开机早期恢复单元 flyx-fw-early 未安装/未启用，开机至 agent 启动窗口无早期规则保护（当前表由 agent 恢复/对账兜底；升级 agent 会自动补装，或重跑安装脚本）")
+        Some("已确认开启宿主机防火墙，但开机早期恢复单元 flyx-fw-early 未安装/未启用，开机至 agent 启动窗口无早期规则保护（当前表由 agent 恢复/对账兜底；重启 agent 会自动补装，若 agent 无权限安装请以 root 重跑安装脚本）")
     } else {
         None
     }
@@ -4534,14 +4685,26 @@ mod tests {
         assert!(text.contains("无可用 IP"), "{text}");
         // Prior notices survive a later merge with nothing new
         // (confirm/heal after auto-rollback).
+        // R-07: retained when not superseded (startup
+        // restore), cleared by a clean apply/confirm even
+        // with no new text, other notices preserved.
         let merged = merge_last_error_notices(
             "防火墙变更超时未确认，已自动回滚至上一次确认状态",
             "",
+            false,
         );
         assert!(merged.contains("已自动回滚"), "{merged}");
         let merged = merge_last_error_notices(
+            "已接管外部防火墙（ufw 已停用，flyx_fw 保持生效）；防火墙变更超时未确认，已自动回滚至上一次确认状态",
+            "",
+            true,
+        );
+        assert!(!merged.contains("已自动回滚"), "{merged}");
+        assert!(merged.contains("已接管外部防火墙"), "{merged}");
+        let merged = merge_last_error_notices(
             "已接管外部防火墙（ufw 已停用，flyx_fw 保持生效）；旧错误",
             "已回滚至上一次确认状态",
+            false,
         );
         assert!(merged.contains("已接管外部防火墙"), "{merged}");
         assert!(merged.contains("已回滚"), "{merged}");
@@ -5241,6 +5404,7 @@ Match User backup
         let merged = merge_last_error_notices(
             "旧错误；防火墙变更超时未确认，已自动回滚至上一次确认状态",
             "检测到 flyx_fw 表缺失/为空，已自动重新应用已确认防火墙规则",
+            true,
         );
         assert!(!merged.contains("旧错误"), "{merged}");
         assert!(!merged.contains("已自动回滚"), "{merged}");
@@ -5315,5 +5479,153 @@ Match User backup
                 .all(|e| !e.file_name().to_string_lossy().contains(".tmp-")));
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[tokio::test]
+    async fn r07_clean_apply_confirm_clears_rollback_notice() {
+        let dir = temp_dir("r07-clean-confirm");
+        let fake = Arc::new(FakeNft::new());
+        let mgr = FirewallManager::with_executor(&dir, fake.clone());
+        mgr.runtime.lock().await.last_error =
+            "防火墙变更超时未确认，已自动回滚至上一次确认状态".into();
+        // Normal re-apply + clean confirm with nothing new
+        // to report must not leave the rollback notice
+        // resident.
+        apply_and_confirm(&mgr, enabled_plan(52021, true)).await;
+        let last_error = mgr.runtime.lock().await.last_error.clone();
+        assert!(!last_error.contains("已自动回滚"), "{last_error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r08_oversized_warning_not_truncated_into_error() {
+        // Single warning over the 1024 cap: the classifying
+        // tail predicate sits past the cut, so truncating
+        // reclassified it as a red Error in last_error.
+        let long_warning = format!(
+            "规则「{}」将 SSH 端口 22 对任意来源放行",
+            "x".repeat(1100)
+        );
+        assert!(long_warning.chars().count() > 1024);
+        let joined = join_warnings_opt(&[Some(long_warning.clone())]);
+        assert!(joined.is_none(), "{joined:?}");
+        assert_eq!(
+            error_and_notice_text(&joined.unwrap_or_default()),
+            ""
+        );
+        // With a real error beside it, the error survives
+        // whole and the warning is dropped, not truncated.
+        let joined = join_warnings_opt(&[
+            Some(long_warning),
+            Some("后台同步防火墙失败：超时".into()),
+        ])
+        .unwrap();
+        assert_eq!(joined, "后台同步防火墙失败：超时");
+        let (errors, warnings, _notices) = partition_firewall_segments(&joined);
+        assert_eq!(errors.len(), 1, "{joined}");
+        assert!(warnings.is_empty(), "{joined}");
+        // An oversized notice is likewise dropped whole; a
+        // smaller warning behind it still fits.
+        let long_notice = format!(
+            "已接管外部防火墙（{} 已停用，flyx_fw 保持生效）",
+            "y".repeat(1100)
+        );
+        let joined = join_warnings_opt(&[
+            Some(long_notice),
+            Some("规则「a」将 SSH 端口 22 对任意来源放行".into()),
+        ])
+        .unwrap();
+        assert_eq!(joined, "规则「a」将 SSH 端口 22 对任意来源放行");
+        // An oversized error is still kept truncated rather
+        // than dropped entirely.
+        let long_error = format!("后台同步防火墙失败：{}", "z".repeat(1100));
+        let joined = join_warnings_opt(&[Some(long_error)]).unwrap();
+        assert_eq!(joined.chars().count(), 1024);
+        assert!(joined.contains("后台同步防火墙失败"), "{joined}");
+    }
+
+    #[tokio::test]
+    async fn r13_reclaim_persist_failure_retries_and_rearms() {
+        use flyx_common::firewall::FirewallManagedPort;
+        let dir = temp_dir("r13-reclaim-persist");
+        let fake = Arc::new(FakeNft::new());
+        let mgr = FirewallManager::with_executor(&dir, fake.clone());
+        let now = Utc::now().timestamp_millis();
+        let mut plan = enabled_plan(52021, false);
+        plan.config.auto_allow_inbounds = false;
+        plan.managed_ports = vec![
+            FirewallManagedPort {
+                protocol: "both".into(), port: "5201".into(),
+                source: "iperf".into(), allow_sources: vec!["203.0.113.7".into()],
+                expires_at_ms: now - 1000, ..Default::default()
+            },
+            FirewallManagedPort {
+                protocol: "both".into(), port: "5202".into(),
+                source: "iperf".into(), allow_sources: vec!["203.0.113.8".into()],
+                expires_at_ms: now + 3_600_000, ..Default::default()
+            },
+        ];
+        {
+            let mut rt = mgr.runtime.lock().await;
+            rt.confirmed_plan = Some(plan);
+            rt.last_error =
+                "回收过期临时防火墙放行失败: boom；已接管外部防火墙（ufw 已停用，flyx_fw 保持生效）"
+                    .into();
+        }
+        // Persist fails: the state path is a directory.
+        std::fs::create_dir(dir.join("firewall-state.json")).unwrap();
+        assert!(!mgr.reclaim_expired_temporary(None).await);
+        {
+            let rt = mgr.runtime.lock().await;
+            let ports: Vec<&str> = rt.confirmed_plan.as_ref().unwrap()
+                .managed_ports.iter().map(|m| m.port.as_str()).collect();
+            assert_eq!(ports, vec!["5202"], "expired reclaimed, unexpired kept");
+            assert!(rt.persist_dirty, "persist failure must mark dirty");
+            assert!(
+                rt.reaper_armed.is_some(),
+                "remaining opening re-armed despite persist failure"
+            );
+            assert!(
+                rt.last_error.contains(RECLAIM_PERSIST_FAILURE_MARKER),
+                "{}",
+                rt.last_error
+            );
+            assert!(
+                !rt.last_error.contains("boom"),
+                "stale reclaim failure cleared: {}",
+                rt.last_error
+            );
+            assert!(
+                rt.last_error.contains("已接管外部防火墙"),
+                "other notices preserved: {}",
+                rt.last_error
+            );
+        }
+        // Retry while persist still fails: must not early-
+        // return true just because nothing is expired now.
+        assert!(!mgr.reclaim_expired_temporary(None).await);
+        assert!(mgr.runtime.lock().await.persist_dirty);
+        // Persist recovers: the retry lands it, clears dirty
+        // and only the persist-failure segment.
+        std::fs::remove_dir(dir.join("firewall-state.json")).unwrap();
+        assert!(mgr.reclaim_expired_temporary(None).await);
+        {
+            let rt = mgr.runtime.lock().await;
+            assert!(!rt.persist_dirty);
+            assert!(
+                !rt.last_error.contains(RECLAIM_PERSIST_FAILURE_MARKER),
+                "{}",
+                rt.last_error
+            );
+            assert!(rt.last_error.contains("已接管外部防火墙"), "{}", rt.last_error);
+            assert!(rt.reaper_armed.is_some(), "remaining opening still armed");
+        }
+        let persisted = std::fs::read_to_string(dir.join("firewall-state.json")).unwrap();
+        assert!(persisted.contains("52021"), "{persisted}");
+        assert!(
+            !persisted.contains("\"5202\""),
+            "temporary ports never persisted: {persisted}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

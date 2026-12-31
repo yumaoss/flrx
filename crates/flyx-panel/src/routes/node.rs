@@ -1667,6 +1667,10 @@ UNIT_PATH="/etc/systemd/system/flyx-agent.service"
 # string, so shell/sed/systemd-specifier/JSON metacharacters
 # stay rejected), no . or .. or empty components, not a
 # system root/dangerous dir or the config dir, not a symlink.
+# /home/* and /root/* are refused too: the unit's
+# ProtectHome=yes is meant to keep the agent out of home
+# dirs, so a data dir there would rely on ReadWritePaths
+# punching through that hardening.
 # An existing dir must also be dedicated — empty or holding
 # only flyx's own entries: the installer recursively chowns
 # the data dir and chmods it 700, so a shared dir (e.g. /data
@@ -1674,9 +1678,31 @@ UNIT_PATH="/etc/systemd/system/flyx-agent.service"
 # taking ownership of foreign files and locking their owners
 # out. Invalid aborts instead of silently installing against
 # the default.
+# Refuse a symlinked config dir/file before sed reads
+# through it (R-06; the panel script's general symlink loop
+# runs only after this block, so the check lives here too).
+if [ -L "$CFG_DIR" ] || [ -L "$CFG_DIR/config.json" ]; then
+  echo "拒绝安装: $CFG_DIR 或 $CFG_DIR/config.json 是符号链接，请先移除后重试" >&2
+  exit 1
+fi
 if [ -f "$CFG_DIR/config.json" ]; then
-  _custom_data_dir="$(sed -n 's/.*"data_dir"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CFG_DIR/config.json" | head -n 1)"
-  _custom_data_dir="${{_custom_data_dir%/}}"
+  _raw_data_dir="$(sed -n 's/.*"data_dir"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CFG_DIR/config.json" | head -n 1)"
+  # Judge the raw value before normalizing (R-06): "/"
+  # used to strip to "" and silently fall back to the
+  # default while a kept config still pointed the agent at
+  # "/", and "//" stripped to "/" past the blacklist. An
+  # absent/empty value is the agent's own default too, so
+  # only a non-empty raw value that normalizes away (all
+  # slashes) is rejected outright; other values get every
+  # trailing slash stripped before validation.
+  _custom_data_dir="$_raw_data_dir"
+  while [ "$_custom_data_dir" != "${{_custom_data_dir%/}}" ]; do
+    _custom_data_dir="${{_custom_data_dir%/}}"
+  done
+  if [ -n "$_raw_data_dir" ] && [ -z "$_custom_data_dir" ]; then
+    echo "拒绝安装: 现有 config.json 的 data_dir 不合法或不安全: $_raw_data_dir（不能为 /），请修正后重试" >&2
+    exit 1
+  fi
   if [ -n "$_custom_data_dir" ] && [ "$_custom_data_dir" != "$DATA_DIR" ]; then
     _bad_data_dir=0
     case "$_custom_data_dir" in
@@ -1687,7 +1713,7 @@ if [ -f "$CFG_DIR/config.json" ]; then
       *[!A-Za-z0-9._/+@,=:~-]*|*/../*|*/..|*/./*|*/.|*//*) _bad_data_dir=1 ;;
     esac
     case "$_custom_data_dir" in
-      /etc|/usr|/usr/local|/var|/var/lib|/var/log|/var/cache|/var/tmp|/home|/root|/bin|/sbin|/lib|/lib64|/proc|/sys|/dev|/run|/boot|/opt|/tmp|/lost+found|"$CFG_DIR"|"$CFG_DIR"/*) _bad_data_dir=1 ;;
+      /|/etc|/usr|/usr/local|/var|/var/lib|/var/log|/var/cache|/var/tmp|/home|/home/*|/root|/root/*|/bin|/sbin|/lib|/lib64|/proc|/sys|/dev|/run|/boot|/opt|/tmp|/lost+found|"$CFG_DIR"|"$CFG_DIR"/*) _bad_data_dir=1 ;;
     esac
     if [ -L "$_custom_data_dir" ]; then _bad_data_dir=1; fi
     if [ -e "$_custom_data_dir" ] && [ ! -d "$_custom_data_dir" ]; then _bad_data_dir=1; fi
@@ -4101,7 +4127,14 @@ mod upgrade_tests {
             // custom dir holding non-flyx files aborts before
             // any recursive chown/chmod (dedicated dir only).
             "*[!A-Za-z0-9._/+@,=:~-]*",
-            "/usr/local|/var|/var/lib|/var/log|/var/cache|/var/tmp|/home|/root|/bin|/sbin|/lib|/lib64|/proc|/sys|/dev|/run|/boot|/opt|/tmp|/lost+found|",
+            // R-06: raw "/" / "//" rejected before trailing-
+            // slash normalization can hide them, "/" and
+            // ProtectHome-covered /home/* + /root/* on the
+            // blacklist, config symlink refused before sed.
+            "_raw_data_dir=",
+            "不能为 /",
+            "/|/etc|/usr|/usr/local|/var|/var/lib|/var/log|/var/cache|/var/tmp|/home|/home/*|/root|/root/*|/bin|/sbin|/lib|/lib64|/proc|/sys|/dev|/run|/boot|/opt|/tmp|/lost+found|",
+            "if [ -L \"$CFG_DIR\" ] || [ -L \"$CFG_DIR/config.json\" ]; then",
             "_foreign_count=0",
             "含非 flyx 文件",
             "不能接管共享目录",
@@ -4131,6 +4164,13 @@ mod upgrade_tests {
         assert!(foreign < script.find("# download block").unwrap());
         assert!(foreign < script.find("chown_tree_excluding_acme flyx-agent").unwrap());
         assert!(!script.contains("/*/*) ;;"), "single-segment data_dir must be allowed");
+        // R-06: the config.json symlink refusal precedes the
+        // sed that reads data_dir through it (the general
+        // symlink loop further down runs too late).
+        let cfg_symlink = script
+            .find("if [ -L \"$CFG_DIR\" ] || [ -L \"$CFG_DIR/config.json\" ]")
+            .unwrap();
+        assert!(cfg_symlink < script.find("_raw_data_dir=").unwrap());
         // The embedded script must at least parse as bash
         // (format!-brace escaping mistakes only surface here).
         if let Ok(mut child) = std::process::Command::new("bash")
@@ -4154,6 +4194,127 @@ mod upgrade_tests {
         let download = script.find("# download block").unwrap();
         let trap = script.find("trap on_exit EXIT").unwrap();
         assert!(backup < download && download < trap);
+    }
+
+    #[test]
+    fn agent_install_data_dir_block_rejects_root_home_and_symlink() {
+        // R-06 executable coverage: extract the custom
+        // data_dir block from BOTH installers (panel
+        // one-click script and scripts/install-agent.sh —
+        // they must stay byte-identical) and run it in bash
+        // against a scratch config dir. "/" / "//" must be
+        // rejected outright instead of normalizing into a
+        // silent default fallback the kept config disagrees
+        // with, /home/* and /root/* are ProtectHome-covered,
+        // and a symlinked config.json is refused before sed
+        // reads through it.
+        let panel_script = build_agent_install_script(
+            "panel.example.com:6365",
+            "wss",
+            "test-secret",
+            "# download block\n",
+            "",
+            "",
+        );
+        let repo_script = include_str!("../../../../scripts/install-agent.sh");
+        let block_of = |script: &str, end_marker: &str| -> String {
+            let start = script.find("# Custom data_dir").unwrap();
+            let end = start + script[start..].find(end_marker).unwrap();
+            script[start..end].to_string()
+        };
+        let panel_block = block_of(&panel_script, "\n# 99-zz- sorts after");
+        let repo_block = block_of(repo_script, "\nUNIT_PATH=");
+        assert_eq!(panel_block, repo_block, "data_dir blocks drifted");
+        if std::process::Command::new("bash")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        // (label, expect_ok); config built per label below.
+        let cases: &[(&str, bool)] = &[
+            ("root", false),
+            ("double-root", false),
+            ("triple-root", false),
+            ("home", false),
+            ("home-sub", false),
+            ("root-home", false),
+            ("root-sub", false),
+            ("relative", false),
+            ("symlink-config", false),
+            ("empty", true),
+            ("missing-field", true),
+            ("default-trailing", true),
+            ("custom-trailing", true),
+        ];
+        for (idx, (label, expect_ok)) in cases.iter().enumerate() {
+            let cfg_dir = std::env::temp_dir()
+                .join(format!("flyx-r06-{}-{idx}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&cfg_dir);
+            std::fs::create_dir_all(&cfg_dir).unwrap();
+            // Sibling of cfg_dir, not under it: "$CFG_DIR"/*
+            // is itself blacklisted as a data dir.
+            let custom_dir = std::env::temp_dir()
+                .join(format!("flyx-r06-custom-{}-{idx}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&custom_dir);
+            let custom = custom_dir.display().to_string();
+            let config = match *label {
+                "root" => r#"{"data_dir": "/"}"#.to_string(),
+                "double-root" => r#"{"data_dir": "//"}"#.to_string(),
+                "triple-root" => r#"{"data_dir": "///"}"#.to_string(),
+                "home" => r#"{"data_dir": "/home"}"#.to_string(),
+                "home-sub" => r#"{"data_dir": "/home/alice/flyx-agent"}"#.to_string(),
+                "root-home" => r#"{"data_dir": "/root"}"#.to_string(),
+                "root-sub" => r#"{"data_dir": "/root/flyx-agent"}"#.to_string(),
+                "relative" => r#"{"data_dir": "data/flyx-agent"}"#.to_string(),
+                "empty" => r#"{"data_dir": ""}"#.to_string(),
+                "missing-field" => r#"{"addr": "panel.example.com:6365"}"#.to_string(),
+                "default-trailing" => {
+                    r#"{"data_dir": "/var/lib/flyx-agent//"}"#.to_string()
+                }
+                "custom-trailing" | "symlink-config" => {
+                    format!(r#"{{"data_dir": "{custom}//"}}"#)
+                }
+                other => unreachable!("{other}"),
+            };
+            if *label == "symlink-config" {
+                let real = cfg_dir.join("real.json");
+                std::fs::write(&real, &config).unwrap();
+                std::os::unix::fs::symlink(&real, cfg_dir.join("config.json")).unwrap();
+            } else {
+                std::fs::write(cfg_dir.join("config.json"), &config).unwrap();
+            }
+            let out = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(format!("{panel_block}\necho \"RESULT:$DATA_DIR\"\n"))
+                .env("CFG_DIR", &cfg_dir)
+                .env("DATA_DIR", "/var/lib/flyx-agent")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+            let _ = std::fs::remove_dir_all(&cfg_dir);
+            assert_eq!(
+                out.status.success(),
+                *expect_ok,
+                "{label}: stdout={stdout} stderr={stderr}"
+            );
+            if *expect_ok {
+                let want = if *label == "custom-trailing" {
+                    custom.as_str()
+                } else {
+                    "/var/lib/flyx-agent"
+                };
+                assert!(
+                    stdout.contains(&format!("RESULT:{want}")),
+                    "{label}: stdout={stdout} stderr={stderr}"
+                );
+            } else {
+                assert!(stderr.contains("拒绝安装"), "{label}: stderr={stderr}");
+                assert!(!stdout.contains("RESULT:"), "{label}: stdout={stdout}");
+            }
+        }
     }
 
     fn delete_test_state() -> AppState {

@@ -2463,24 +2463,69 @@ fn is_warning_continuation(seg: &str) -> bool {
         || seg.starts_with("请升级 agent")
 }
 
+/// Display label for a user-named rule/forward/inbound inside
+/// a `「…」`-quoted warning (R-14): corner brackets in the
+/// name itself are escaped to `『`/`』`, so a name carrying an
+/// unclosed `「` (or a stray `」`) cannot unbalance the quote
+/// pairing `split_firewall_segments` relies on when the
+/// warning is later stored `；`-joined with other segments.
+/// Fingerprints keep using the raw name; only display text
+/// is escaped.
+fn warning_label(raw: &str) -> String {
+    raw.replace('「', "『").replace('」', "』")
+}
+
+/// Whether the `「` at `chars[i]` opens a quoted name at a
+/// segment head: at the start of the text or right after a
+/// `；`/`;` separator (spaces aside), optionally preceded by
+/// one of the known segment heads that quote a user name
+/// (`规则「…」`, `本机端口转发「…」`, `自动放行「…」`,
+/// `上一跳节点「…」`, or a bare `「…」引用的…`). A `「`
+/// anywhere else — inside a name, or in fixed phrases like
+/// `「严格」` that contain no `；` — never suppresses
+/// splitting.
+fn is_segment_head_quote(chars: &[char], i: usize) -> bool {
+    let mut head_start = i;
+    for head in ["规则", "本机端口转发", "自动放行", "上一跳节点"] {
+        let head_chars: Vec<char> = head.chars().collect();
+        if chars[..i].ends_with(&head_chars) {
+            head_start = i - head_chars.len();
+            break;
+        }
+    }
+    let mut k = head_start;
+    while k > 0 && matches!(chars[k - 1], ' ' | '\t' | '\n' | '\r') {
+        k -= 1;
+    }
+    k == 0 || matches!(chars[k - 1], '；' | ';')
+}
+
 /// Split a `；`-joined stored text into segments without
 /// splitting inside `「…」` quoted names: a rule/inbound name
 /// may itself contain `；` (`规则「a；b」将 SSH 端口…`), and
 /// cutting there turned the warning's fragments into errors.
 pub fn split_firewall_segments(text: &str) -> Vec<String> {
-    // Only *paired* `「…」` quotes suppress splitting (FW-37):
-    // a rule/inbound name containing an unclosed `「` used to
-    // keep quote_depth > 0 for the rest of the text, swallowing
-    // the tail (a real Error segment) into the warning segment
-    // where it was silently dropped. Precompute the paired
-    // quote positions with a stack; unpaired brackets are
-    // ordinary characters.
+    // Only *paired* segment-head `「…」` quotes suppress
+    // splitting (FW-37 + R-14): a name containing an unclosed
+    // `「` used to keep quote_depth > 0 for the rest of the
+    // text, swallowing the tail (a real Error segment) into
+    // the warning segment where it was silently dropped; and
+    // with two names carrying opposite stray brackets
+    // (`规则「a「」…；<Error>；规则「b」」…`) the cross-segment
+    // stack pairing still swallowed the Error between them
+    // into the first warning. Restricting honored opens to
+    // segment heads makes each quoted name pair with its own
+    // closing bracket (stray brackets inside a name are
+    // ordinary characters), which also covers legacy stored
+    // text generated before `warning_label` escaping.
+    // Precompute the paired quote positions with a stack;
+    // unpaired brackets are ordinary characters.
     let chars: Vec<char> = text.chars().collect();
     let mut paired = vec![false; chars.len()];
     let mut stack: Vec<usize> = Vec::new();
     for (i, c) in chars.iter().enumerate() {
         match c {
-            '「' => stack.push(i),
+            '「' if is_segment_head_quote(&chars, i) => stack.push(i),
             '」' => {
                 if let Some(open) = stack.pop() {
                     paired[open] = true;
@@ -2739,7 +2784,11 @@ pub fn firewall_risk_warnings_structured(
         if !rule.enabled || rule.action != "accept" || !rule_any_source(rule) {
             continue;
         }
-        let label = if rule.name.trim().is_empty() { "未命名规则" } else { rule.name.trim() };
+        let label = warning_label(if rule.name.trim().is_empty() {
+            "未命名规则"
+        } else {
+            rule.name.trim()
+        });
         let slice = rule_fingerprint_slice(rule);
         for &sp in &ssh {
             if !ssh_key_only && rule_covers_port(rule, "tcp", sp) {
@@ -2793,7 +2842,11 @@ pub fn firewall_risk_warnings_structured(
         if !lf.enabled {
             continue;
         }
-        let label = if lf.name.trim().is_empty() { "未命名转发" } else { lf.name.trim() };
+        let label = warning_label(if lf.name.trim().is_empty() {
+            "未命名转发"
+        } else {
+            lf.name.trim()
+        });
         let slice = local_forward_fingerprint_slice(lf);
         // Source-restricted forwards to either panel port
         // warn (recheck P2-4); any-source ones are rejected
@@ -2871,7 +2924,7 @@ pub fn firewall_risk_warnings_structured(
                 "relay_only_unprotected",
                 format!(
                     "自动放行「{}」({}/{}) 是仅中转入站但未开启中转白名单：宿主机防火墙对任意来源放行，知道落地地址即可绕过中转直连；请在入站设置开启「仅允许中转机访问」，或确认直连可接受",
-                    mp.source, mp.protocol, mp.port
+                    warning_label(&mp.source), mp.protocol, mp.port
                 ),
                 &managed_port_fingerprint_slice(mp),
             ));
@@ -2891,7 +2944,7 @@ pub fn firewall_risk_warnings_structured(
                     "managed_sensitive_collision",
                     format!(
                         "自动放行「{}」({}/{}) 与敏感端口 {} 碰撞，已从自动放行中剔除这些端口（SSH 仍由你的 SSH 规则决定，面板/stats 不经自动放行暴露）",
-                        mp.source, mp.protocol, mp.port, shown.join(", ")
+                        warning_label(&mp.source), mp.protocol, mp.port, shown.join(", ")
                     ),
                     &format!(
                         "{}|hit={}",
@@ -4861,6 +4914,93 @@ mod tests {
         );
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
+
+    #[test]
+    fn opposite_corner_brackets_do_not_swallow_error_segment() {
+        // R-14 legacy stored text: two rule names carrying
+        // opposite stray brackets used to pair across
+        // segments and swallow the Error between them into
+        // the first warning.
+        let legacy = "规则「a「」将 SSH 端口 22 对任意来源放行且未配置限流；建议限制来源 IP/节点；后台同步防火墙失败：超时；规则「b」」将 SSH 端口 2202 对任意来源放行且未配置限流；建议限制来源";
+        let (errors, warnings, notices) = partition_firewall_segments(legacy);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("后台同步防火墙失败"), "{errors:?}");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(notices.is_empty(), "{notices:?}");
+        assert!(warnings[0].contains("规则「a「」将 SSH 端口 22"), "{warnings:?}");
+        assert!(warnings[0].contains("建议限制来源"), "{warnings:?}");
+        assert!(warnings[1].contains("规则「b」」将 SSH 端口 2202"), "{warnings:?}");
+
+        // Generation escapes brackets in rule/forward/
+        // managed-port labels, so freshly produced warnings
+        // carry exactly their own quote pair.
+        let mut r1 = sample_ssh_rule(22);
+        r1.id = "a".into();
+        r1.name = "a「".into();
+        let mut r2 = sample_ssh_rule(2202);
+        r2.id = "b".into();
+        r2.name = "b」".into();
+        let plan = FirewallPlan {
+            config: FirewallConfig {
+                enabled: true,
+                auto_allow_inbounds: true,
+                rules: vec![r1, r2],
+                local_forwards: vec![FirewallLocalForward {
+                    id: "lf".into(),
+                    name: "x「y」".into(),
+                    enabled: true,
+                    protocol: "tcp".into(),
+                    in_port: 9000,
+                    to_port: 22,
+                    sources: vec!["203.0.113.1".into()],
+                    source_node_ids: vec![],
+                    resolved_sources: vec![],
+                }],
+                ..Default::default()
+            },
+            managed_ports: vec![FirewallManagedPort {
+                protocol: "tcp".into(),
+                port: "443".into(),
+                source: "入站:z「w」".into(),
+                relay_only: true,
+                relay_whitelist: false,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let messages = firewall_risk_warnings(&plan, &[22, 2202], false);
+        assert!(
+            messages.iter().any(|m| m.contains("规则「a『」将 SSH 端口 22")),
+            "{messages:?}"
+        );
+        assert!(
+            messages.iter().any(|m| m.contains("规则「b』」将 SSH 端口 2202")),
+            "{messages:?}"
+        );
+        assert!(
+            messages.iter().any(|m| m.contains("本机端口转发「x『y』」")),
+            "{messages:?}"
+        );
+        assert!(
+            messages.iter().any(|m| m.contains("自动放行「入站:z『w』」")),
+            "{messages:?}"
+        );
+        // Joined with an Error segment between the two SSH
+        // warnings, the Error stays an error.
+        let ssh_warnings: Vec<&String> = messages
+            .iter()
+            .filter(|m| m.starts_with("规则「"))
+            .collect();
+        assert_eq!(ssh_warnings.len(), 2, "{messages:?}");
+        let joined = format!(
+            "{}；后台同步防火墙失败：超时；{}",
+            ssh_warnings[0], ssh_warnings[1]
+        );
+        let (errors, warnings, _) = partition_firewall_segments(&joined);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("后台同步防火墙失败"), "{errors:?}");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
     }
 
     #[test]
