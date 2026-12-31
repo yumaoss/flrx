@@ -618,10 +618,19 @@ export function NodeFirewallModal({
     // releasing the hold after the rollback refetch must
     // not by itself re-prompt for the restored confirmed
     // warnings; the next warning-key change prompts again.
-    if (!node || !data || pendingToken || warningPromptHold) return;
+    if (!node || !data || pendingToken) return;
     for (const w of firewallWarnings) {
       if (w.acked) promptedWarningKeysRef.current.add(warningKey(w));
     }
+    // P3-1: during the hold (rollback refetch) seed the
+    // restored config's acked keys but never pop — the
+    // early return used to skip seeding too, so revoking
+    // one of those acks later looked like a fresh warning
+    // and popped the summary. Seeding acked keys from the
+    // pre-refetch candidate snapshot is harmless: an acked
+    // key only suppresses the pop for that exact
+    // fingerprint, which is the revoke-no-repop behavior.
+    if (warningPromptHold) return;
     const fresh = promptableWarnings.filter(
       (w) => !promptedWarningKeysRef.current.has(warningKey(w)),
     );
@@ -895,17 +904,23 @@ export function NodeFirewallModal({
       const res = await applyNodeFirewall(nodeId, payload, {
         confirmTimeoutSecs: 60,
       });
-      if (stale()) return;
       if (res.code !== 0 || !res.data) {
+        // P2-1: an error response is not proof nothing
+        // changed — the backend may already have written
+        // last_error, and the candidate (or, on the
+        // disable path, the teardown) may have landed.
+        // Mark the list dirty on every error branch,
+        // including when this session is already stale
+        // (modal closed/switched mid-flight): syncStatus
+        // only flags the parent list, it writes no panel
+        // state, so it is safe past the stale guard.
+        syncStatus(nodeId, { mutated: true });
+        if (stale()) return;
         const msg = res.msg || "应用防火墙规则失败";
         const mayBeMidFlightDisconnect =
           payload.enabled &&
           /中断|超时|timeout|502|503|504|离线|network|connection/i.test(msg);
         if (mayBeMidFlightDisconnect) {
-          // The candidate may have landed despite the
-          // error: mark the list for reload on close in
-          // case the re-probe timers are cancelled by it.
-          syncStatus(nodeId, { mutated: true });
           toast(
             `${msg}；规则可能已在节点临时生效，正在自动重新探测以拉起确认倒计时…`,
           );
@@ -915,6 +930,7 @@ export function NodeFirewallModal({
         }
         return;
       }
+      if (stale()) return;
       setPreviewScript(res.data.script ?? "");
       if (res.data.sshAuthState) {
         setData((d) =>
@@ -981,9 +997,12 @@ export function NodeFirewallModal({
         await fetchStatus(nodeId, true);
       }
     } catch {
+      // P2-1: same dirty marking as the error-response
+      // branch, disable path included — a thrown request
+      // may still have landed server-side.
+      syncStatus(nodeId, { mutated: true });
       if (stale()) return;
       if (payload.enabled) {
-        syncStatus(nodeId, { mutated: true });
         toast("下发连接中断，规则可能已在节点临时生效，正在自动重新探测…");
         scheduleReprobeAfterInterrupt();
       } else {
@@ -1002,11 +1021,15 @@ export function NodeFirewallModal({
     setBusy(true);
     try {
       const res = await confirmNodeFirewall(nodeId, pendingToken);
-      if (stale()) return;
       if (res.code !== 0) {
-        toast.error(res.msg || "确认失败");
+        // P2-1: backend may have written last_error (or
+        // confirmed) despite the error; dirty the list
+        // even if this session is already stale.
+        syncStatus(nodeId, { mutated: true });
+        if (!stale()) toast.error(res.msg || "确认失败");
         return;
       }
+      if (stale()) return;
       setPendingToken(null);
       setRollbackDeadlineMs(null);
       syncStatus(nodeId, {
@@ -1026,6 +1049,7 @@ export function NodeFirewallModal({
       showFirewallWarnings(res.data?.warnings);
       await fetchStatus(nodeId, true);
     } catch {
+      syncStatus(nodeId, { mutated: true });
       if (!stale()) toast.error("确认请求失败");
     } finally {
       if (!stale()) setBusy(false);
@@ -1040,11 +1064,15 @@ export function NodeFirewallModal({
     setBusy(true);
     try {
       const res = await rollbackNodeFirewall(nodeId, pendingToken ?? undefined);
-      if (stale()) return;
       if (res.code !== 0) {
-        toast.error(res.msg || "回滚失败");
+        // P2-1: backend may have written last_error (or
+        // rolled back) despite the error; dirty the list
+        // even if this session is already stale.
+        syncStatus(nodeId, { mutated: true });
+        if (!stale()) toast.error(res.msg || "回滚失败");
         return;
       }
+      if (stale()) return;
       // R-04: hold the warning summary while refetching
       // so the rolled-back candidate's warnings neither
       // flash the popup nor poison the prompted-key set.
@@ -1061,6 +1089,7 @@ export function NodeFirewallModal({
         if (!stale()) setWarningPromptHold(false);
       }
     } catch {
+      syncStatus(nodeId, { mutated: true });
       if (!stale()) toast.error("回滚请求失败");
     } finally {
       if (!stale()) setBusy(false);
@@ -1307,11 +1336,15 @@ export function NodeFirewallModal({
     setBusy(true);
     try {
       const res = await takeoverExternalFirewall(nodeId, target);
-      if (stale()) return;
       if (res.code !== 0) {
-        toast.error(res.msg || `停用 ${target} 失败`);
+        // P2-1: backend may have written last_error (or
+        // stopped the external firewall) despite the
+        // error; dirty the list even if already stale.
+        syncStatus(nodeId, { mutated: true });
+        if (!stale()) toast.error(res.msg || `停用 ${target} 失败`);
         return;
       }
+      if (stale()) return;
       setTakeoverArm(null);
       // R-11: same dirty marking as rollback — closing
       // before the refetch returns must not leave the
@@ -1320,6 +1353,7 @@ export function NodeFirewallModal({
       toast.success(res.data?.message || `已停用 ${target}`);
       await fetchStatus(nodeId, true);
     } catch {
+      syncStatus(nodeId, { mutated: true });
       if (!stale()) toast.error(`停用 ${target} 请求失败`);
     } finally {
       if (!stale()) setBusy(false);

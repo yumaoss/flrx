@@ -3972,6 +3972,31 @@ pub async fn node_firewall_apply(
 
     let pre_now = Utc::now().timestamp_millis();
     let cfg_json = serde_json::to_string(&cfg).unwrap_or_else(|_| "{}".into());
+    // Snapshot the pending candidate the agent currently
+    // holds, before the pre-dispatch write below overwrites
+    // it with the new candidate: an explicit agent rejection
+    // never replaces the agent's pending candidate (every
+    // apply_plan failure returns before the pending slot is
+    // taken/replaced), so the rejection write-back restores
+    // this snapshot instead of clearing pending state the
+    // agent still holds (R-12). `None` = snapshot unreadable
+    // (DB error): the write-back then touches neither
+    // pending nor acks rather than guessing. A missing row
+    // is a readable "no previous candidate".
+    let previous_pending: Option<(String, i64)> = state
+        .db
+        .get()
+        .ok()
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT COALESCE(pending_config_json, ''), COALESCE(pending_expires_at, 0) FROM node_firewall WHERE node_id = ?1",
+                params![node_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()
+            .ok()
+        })
+        .map(|row| row.unwrap_or_default());
     // Persist pending_config_json BEFORE dispatching FirewallApply when confirmation
     // is required: if enabling table inet flyx_fw transiently drops the pre-existing
     // agent WebSocket (e.g. cold nf_conntrack on first load), the panel DB still
@@ -4010,18 +4035,21 @@ pub async fn node_firewall_apply(
                         &existing,
                         ssh_key_only,
                     );
-                    let _ = conn.execute(
-                        "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, pending_config_json, pending_expires_at, last_error, updated_time)
-                         VALUES (?1, 0, 0, '{}', '', 0, ?2, ?3)
-                         ON CONFLICT(node_id) DO UPDATE SET
-                            pending_config_json = '',
-                            pending_expires_at = 0,
-                            last_error = excluded.last_error",
-                        params![
-                            node_id,
-                            cap_last_error(&failure),
-                            Utc::now().timestamp_millis()
-                        ],
+                    // The agent explicitly rejected the new
+                    // candidate, so it still holds whatever
+                    // pending candidate it had before dispatch
+                    // (see `apply_rejected_to_row`): restore
+                    // that pending state instead of clearing
+                    // it — clearing diverged panel/agent
+                    // pending and stranded the live
+                    // candidate's warning acks past its
+                    // auto-rollback (R-12).
+                    apply_rejected_to_row(
+                        &conn,
+                        node_id,
+                        previous_pending.as_ref(),
+                        &cap_last_error(&failure),
+                        Utc::now().timestamp_millis(),
                     );
                 }
                 return err_msg(resp.message);
@@ -4674,6 +4702,89 @@ pub async fn node_firewall_confirm(
         "warnings": confirm_warnings_outer,
         "structuredWarnings": warnings_json(&confirm_structured_outer, &confirm_acks_outer),
     }))
+}
+
+/// Panel-row write-back after the agent explicitly rejects
+/// a FirewallApply (R-12). Every agent-side apply failure —
+/// plan validation, SSH lockout guard, SSH port-set pause,
+/// script render, nft preflight, disable/background
+/// persist-or-kernel failure, interactive kernel failure —
+/// returns before the agent's pending slot is taken or
+/// replaced, so the agent still holds exactly the candidate
+/// it held before dispatch, with its rollback timer still
+/// running; the rejected candidate never became pending.
+/// The panel pre-dispatch write has already overwritten
+/// `pending_config_json` with the rejected candidate, so:
+///
+/// - a previous candidate existed: restore it (config +
+///   expiry) and keep its warning acks — they belong to the
+///   still-live candidate, and its expiry / manual rollback
+///   / GET reconcile will prune them when it actually rolls
+///   back. Clearing pending here (the old behavior) left
+///   panel/agent pending diverged and, because the expiry
+///   and GET prune paths key off a non-empty panel pending,
+///   stranded a never-confirmed candidate's acks past its
+///   auto-rollback to silently revive on re-apply.
+/// - no previous candidate: the rejected candidate is the
+///   only pending state there is, so clear it and prune
+///   acks exactly like a pending rollback — the config
+///   never went live, so re-applying it must prompt again.
+/// - snapshot unreadable (`None`): touch neither pending
+///   nor acks; only record the failure.
+///
+/// This differs from the transport-failure path, which
+/// keeps the pre-dispatched candidate: there the new
+/// candidate may genuinely be live on the agent.
+fn apply_rejected_to_row(
+    conn: &Connection,
+    node_id: i64,
+    previous_pending: Option<&(String, i64)>,
+    failure: &str,
+    now: i64,
+) {
+    match previous_pending {
+        Some((pending_json, pending_expires_at)) if !pending_json.trim().is_empty() => {
+            let _ = conn.execute(
+                "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, pending_config_json, pending_expires_at, last_error, updated_time)
+                 VALUES (?1, 0, 0, '{}', ?2, ?3, ?4, ?5)
+                 ON CONFLICT(node_id) DO UPDATE SET
+                    pending_config_json = excluded.pending_config_json,
+                    pending_expires_at = excluded.pending_expires_at,
+                    last_error = excluded.last_error",
+                params![node_id, pending_json, pending_expires_at, failure, now],
+            );
+        }
+        Some(_) => {
+            let row = load_firewall_row(conn, node_id).ok();
+            let acks = row.as_ref().map_or_else(Vec::new, |r| {
+                pruned_acks_after_pending_rollback(
+                    r.confirmed,
+                    &r.warning_acks,
+                    &r.last_warnings,
+                )
+            });
+            let acks_json = serde_json::to_string(&acks).unwrap_or_else(|_| "[]".into());
+            let _ = conn.execute(
+                "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, pending_config_json, pending_expires_at, last_error, updated_time, warning_acks_json)
+                 VALUES (?1, 0, 0, '{}', '', 0, ?2, ?3, ?4)
+                 ON CONFLICT(node_id) DO UPDATE SET
+                    pending_config_json = '',
+                    pending_expires_at = 0,
+                    last_error = excluded.last_error,
+                    warning_acks_json = excluded.warning_acks_json",
+                params![node_id, failure, now, acks_json],
+            );
+        }
+        None => {
+            let _ = conn.execute(
+                "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, pending_config_json, pending_expires_at, last_error, updated_time)
+                 VALUES (?1, 0, 0, '{}', '', 0, ?2, ?3)
+                 ON CONFLICT(node_id) DO UPDATE SET
+                    last_error = excluded.last_error",
+                params![node_id, failure, now],
+            );
+        }
+    }
 }
 
 /// Panel-row write-back after a successful agent rollback:
@@ -7403,6 +7514,126 @@ mod tests {
         let row = load_firewall_row(&conn, 3).unwrap();
         assert!(row.pending_config.is_some());
         assert_eq!(row.warning_acks.len(), 2, "live candidate acks kept");
+    }
+
+    #[test]
+    fn rejected_apply_restores_previous_pending_and_acks_do_not_revive() {
+        // R-12①: an explicit agent rejection never replaces
+        // the agent's pending candidate, so the write-back
+        // restores the pre-dispatch pending snapshot (the
+        // pre-dispatch write had overwritten it with the
+        // rejected candidate). The live candidate's acks are
+        // kept while it is pending and pruned when it later
+        // auto-rolls back — clearing pending on rejection
+        // stranded a never-confirmed candidate's acks past
+        // the rollback to silently revive on re-apply. With
+        // no previous candidate, the rejected candidate's
+        // pending state is cleared and acks pruned like a
+        // pending rollback.
+        let (pool, _) = init_memory_pool("test-jwt-secret").unwrap();
+        let conn = pool.get().unwrap();
+        let snapshot_warning = FirewallWarning::ackable(
+            "acme_http_80",
+            "ACME HTTP-01 需要 80/tcp 对任意来源永久放行".into(),
+            "x",
+        );
+        let snapshot_ack = WarningAck {
+            kind: "acme_http_80".into(),
+            fingerprint: snapshot_warning.fingerprint.clone(),
+            acked_at: 1,
+        };
+        let candidate_ack = WarningAck {
+            kind: "ssh_any_source".into(),
+            fingerprint: "candidate-ssh".into(),
+            acked_at: 2,
+        };
+        let acks = serde_json::to_string(&vec![
+            snapshot_ack.clone(),
+            candidate_ack.clone(),
+        ])
+        .unwrap();
+        let snapshot = serde_json::to_string(&vec![snapshot_warning]).unwrap();
+        let now = Utc::now().timestamp_millis();
+        let live_expires = now + 60_000;
+        // Candidate A (agent-held) vs rejected candidate B
+        // (what the pre-dispatch write stored).
+        let pending_a = "{\"enabled\":true,\"inputPolicy\":\"drop\"}";
+        let pending_b = "{\"enabled\":true,\"inputPolicy\":\"accept\"}";
+        // 1: never confirmed, A live, B rejected.
+        // 2: never confirmed, no previous candidate, B rejected.
+        // 3: confirmed, no previous candidate, B rejected.
+        for (id, confirmed) in [(1, 0), (2, 0), (3, 1)] {
+            conn.execute(
+                "INSERT INTO node (id, name, secret, server_ip, port, created_time)
+                 VALUES (?1, 'n', ?2, '192.0.2.1', '1-65535', 0)",
+                params![id, format!("s{id}")],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json,
+                                            pending_config_json, pending_expires_at,
+                                            last_error, updated_time, warning_acks_json,
+                                            last_warnings_json)
+                 VALUES (?1, 1, ?2, '{}', ?5, ?6, '', 0, ?3, ?4)",
+                params![id, confirmed, acks, snapshot, pending_b, live_expires],
+            )
+            .unwrap();
+        }
+        apply_rejected_to_row(
+            &conn,
+            1,
+            Some(&(pending_a.to_string(), live_expires)),
+            "安全拦截：已拒绝应用",
+            now,
+        );
+        apply_rejected_to_row(&conn, 2, Some(&(String::new(), 0)), "已拒绝应用", now);
+        apply_rejected_to_row(&conn, 3, Some(&(String::new(), 0)), "已拒绝应用", now);
+
+        // 1: A restored verbatim, its acks kept while live.
+        let raw_pending: String = conn
+            .query_row(
+                "SELECT pending_config_json FROM node_firewall WHERE node_id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(raw_pending, pending_a, "previous candidate restored");
+        let row = load_firewall_row(&conn, 1).unwrap();
+        assert!(row.pending_config.is_some());
+        assert_eq!(row.warning_acks.len(), 2, "live candidate acks kept");
+        assert_eq!(row.last_error, "安全拦截：已拒绝应用");
+        // A then auto-rolls back unconfirmed: expiry cleanup
+        // must clear every ack (never confirmed), so
+        // re-applying the same config prompts again.
+        conn.execute(
+            "UPDATE node_firewall SET pending_expires_at = ?1 WHERE node_id = 1",
+            params![now - 60_000],
+        )
+        .unwrap();
+        let row = load_firewall_row(&conn, 1).unwrap();
+        assert!(row.pending_config.is_none());
+        assert!(
+            row.warning_acks.is_empty(),
+            "never-confirmed candidate acks must not revive after rollback"
+        );
+        assert!(
+            load_firewall_row(&conn, 1)
+                .unwrap()
+                .warning_acks
+                .is_empty(),
+            "pruning is persisted"
+        );
+
+        // 2: no previous candidate on a never-confirmed node:
+        // pending cleared and every ack pruned immediately.
+        let row = load_firewall_row(&conn, 2).unwrap();
+        assert!(row.pending_config.is_none());
+        assert!(row.warning_acks.is_empty(), "never-confirmed acks cleared");
+
+        // 3: confirmed node keeps only the snapshot-bound ack.
+        let row = load_firewall_row(&conn, 3).unwrap();
+        assert!(row.pending_config.is_none());
+        assert_eq!(row.warning_acks, vec![snapshot_ack]);
     }
 
     #[test]
