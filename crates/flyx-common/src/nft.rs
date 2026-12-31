@@ -1,4 +1,5 @@
 use crate::crypto::sha256_hex;
+use crate::firewall::{dedup_non_overlapping_v4, dedup_non_overlapping_v6};
 use crate::protocol::{
     normalized_strategy, NftCounterSample, NftForwardPlan, NftForwardRule, STRATEGY_FIFO,
     STRATEGY_RAND, STRATEGY_ROUND,
@@ -288,6 +289,37 @@ pub fn validate_forward_plan(plan: &NftForwardPlan) -> Result<()> {
     Ok(())
 }
 
+/// Canonical allowed sources with entries subsumed by a
+/// broader CIDR removed (`10.0.0.0/24` + `10.0.0.5`): nft
+/// rejects overlapping intervals in one anonymous set
+/// (`conflicting intervals`), which used to fail the whole
+/// forward-table apply for a config validation accepted.
+/// Invalid entries keep their trimmed spelling (validation
+/// rejects them before rendering; the hash still changes).
+fn canonical_allowed_sources(rule: &NftForwardRule) -> Vec<String> {
+    let mut v4 = BTreeSet::new();
+    let mut v6 = BTreeSet::new();
+    let mut invalid = Vec::new();
+    for raw in &rule.allowed_sources {
+        match normalize_allowed_source(raw) {
+            Some(canon) => {
+                if canon.contains(':') {
+                    v6.insert(canon);
+                } else {
+                    v4.insert(canon);
+                }
+            }
+            None => invalid.push(raw.trim().to_string()),
+        }
+    }
+    let mut out = dedup_non_overlapping_v4(v4);
+    out.extend(dedup_non_overlapping_v6(v6));
+    out.extend(invalid);
+    out.sort();
+    out.dedup();
+    out
+}
+
 pub fn rule_hash(rule: &NftForwardRule) -> String {
     let protos = normalized_protocols(&rule.protocols);
     let targets = rule
@@ -296,15 +328,10 @@ pub fn rule_hash(rule: &NftForwardRule) -> String {
         .map(|t| format!("{}:{}", t.host.trim(), t.port))
         .collect::<Vec<_>>()
         .join(",");
-    // Canonical + sorted so entry order/spelling cannot churn the
-    // hash, but any real restriction change does.
-    let sources: Vec<String> = rule
-        .allowed_sources
-        .iter()
-        .map(|s| normalize_allowed_source(s).unwrap_or_else(|| s.trim().to_string()))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    // Canonical + sorted + overlap-merged so entry
+    // order/spelling/redundant subsumed entries cannot churn
+    // the hash, but any real restriction change does.
+    let sources = canonical_allowed_sources(rule);
     let raw = format!(
         "{}|{}|{}|{}|{}|{}|{}|{}",
         rule.forward_id,
@@ -478,7 +505,7 @@ fn saddr_match(rule: &NftForwardRule, target_v6: bool) -> Option<String> {
     if rule.allowed_sources.is_empty() {
         return Some(String::new());
     }
-    let entries: Vec<String> = rule
+    let entries: BTreeSet<String> = rule
         .allowed_sources
         .iter()
         .filter_map(|s| parse_allowed_source(s))
@@ -487,9 +514,14 @@ fn saddr_match(rule: &NftForwardRule, target_v6: bool) -> Option<String> {
             Some(p) => format!("{ip}/{p}"),
             None => ip.to_string(),
         })
-        .collect::<BTreeSet<_>>()
-        .into_iter()
         .collect();
+    // Overlapping CIDRs in one anonymous set are rejected by
+    // nft (`conflicting intervals`): drop subsumed entries.
+    let entries = if target_v6 {
+        dedup_non_overlapping_v6(entries)
+    } else {
+        dedup_non_overlapping_v4(entries)
+    };
     if entries.is_empty() {
         return None;
     }
@@ -1343,6 +1375,40 @@ mod tests {
         b.allowed_sources = vec!["10.0.0.0/24".into(), "::ffff:192.0.2.1".into()];
         assert_ne!(rule_hash(&base), rule_hash(&a));
         assert_eq!(rule_hash(&a), rule_hash(&b));
+    }
+
+    #[test]
+    fn overlapping_allowed_sources_merge_before_render() {
+        // FW-05: subsumed entries pass validation and must
+        // render merged, not as conflicting nft intervals.
+        let mut rule = valid_rule(1, 10000);
+        rule.target_host = "10.0.0.2".into();
+        rule.targets = vec![
+            crate::protocol::NftTarget { host: "10.0.0.2".into(), port: 443 },
+            crate::protocol::NftTarget { host: "2001:db8::2".into(), port: 443 },
+        ];
+        rule.allowed_sources = vec![
+            "10.0.0.0/24".into(),
+            "10.0.0.5".into(),
+            "10.0.0.128/25".into(),
+            "2001:db8::/64".into(),
+            "2001:db8::5".into(),
+        ];
+        let plan = NftForwardPlan {
+            generation: "g".into(),
+            node_id: 1,
+            rules: vec![rule.clone()],
+            ..Default::default()
+        };
+        assert!(validate_forward_plan(&plan).is_ok());
+        let rendered = render_forward_table(&plan);
+        assert!(rendered.contains("ip saddr { 10.0.0.0/24 }"), "{rendered}");
+        assert!(rendered.contains("ip6 saddr { 2001:db8::/64 }"), "{rendered}");
+        assert!(!rendered.contains("10.0.0.5"), "{rendered}");
+        // Hash ignores the redundant subsumed entries.
+        let mut bare = rule.clone();
+        bare.allowed_sources = vec!["10.0.0.0/24".into(), "2001:db8::/64".into()];
+        assert_eq!(rule_hash(&rule), rule_hash(&bare));
     }
 
     #[test]

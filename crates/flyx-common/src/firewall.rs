@@ -276,6 +276,13 @@ pub fn parse_sshd_t_ssh_auth(output: &str) -> Option<SshAuthProbe> {
     }
     let mut probe = SshAuthProbe::default();
     let mut seen = false;
+    // OpenSSH < 8.7 prints `challengeresponseauthentication`
+    // where newer sshd prints `kbdinteractiveauthentication`
+    // (same option, renamed). Track both spellings separately:
+    // a host printing both with conflicting values must not be
+    // judged key-only off the `no` one.
+    let mut kbd_direct: Option<Option<bool>> = None;
+    let mut challenge_direct: Option<Option<bool>> = None;
     for line in output.lines() {
         let mut parts = line.split_whitespace();
         let (Some(key), Some(value)) = (parts.next(), parts.next()) else {
@@ -287,7 +294,11 @@ pub fn parse_sshd_t_ssh_auth(output: &str) -> Option<SshAuthProbe> {
                 seen = true;
             }
             "kbdinteractiveauthentication" => {
-                probe.kbd_interactive_authentication = yes_no(value);
+                kbd_direct = Some(yes_no(value));
+                seen = true;
+            }
+            "challengeresponseauthentication" => {
+                challenge_direct = Some(yes_no(value));
                 seen = true;
             }
             "pubkeyauthentication" => {
@@ -306,6 +317,14 @@ pub fn parse_sshd_t_ssh_auth(output: &str) -> Option<SshAuthProbe> {
             _ => {}
         }
     }
+    probe.kbd_interactive_authentication = match (kbd_direct, challenge_direct) {
+        (Some(Some(a)), Some(Some(b))) => Some(a || b),
+        (Some(v), None) | (None, Some(v)) => v,
+        // One spelling unparseable, the other readable: the
+        // unparseable one might be the `yes` — stay unknown.
+        (Some(None), Some(_)) | (Some(_), Some(None)) => None,
+        (None, None) => None,
+    };
     seen.then_some(probe)
 }
 
@@ -514,14 +533,14 @@ pub enum SshdConfigSegment {
     Text {
         content: String,
         /// The chunk starts inside a `Match` block of its own
-        /// file (a later `Match all` in the same file returns
-        /// to that file's global context).
+        /// file. `Match all` counts as a Match block too: its
+        /// keywords override the global section (sshd_config(5)),
+        /// they do not return to global context.
         initial_in_match: bool,
         /// The file was included from inside a `Match` block
         /// of an outer file: every directive in it is
         /// conditional on that outer match, and a `Match all`
-        /// inside this file must NOT restore global判定 —
-        /// it only ends this file's own inner match. A
+        /// inside this file must NOT restore global判定. A
         /// conditional `no` never counts as the global first
         /// value; a conditional password `yes` forces
         /// password-enabled.
@@ -783,8 +802,21 @@ fn parse_sshd_match_line(value: &str) -> Option<bool> {
 /// - `Include` order is the segment order (agent expands
 ///   inline); for global directives the first obtained value
 ///   wins, later duplicates are ignored.
-/// - `ChallengeResponseAuthentication` is the alias of
-///   `KbdInteractiveAuthentication` and shares its slot.
+/// - `ChallengeResponseAuthentication` is the pre-8.7 name of
+///   `KbdInteractiveAuthentication`. The two spellings are
+///   tracked separately and a conflicting pair (one `no`, one
+///   `yes`) is judged password-enabled: on an old sshd the
+///   newer spelling is a config error, on a new one first
+///   obtained wins — the fallback cannot tell which sshd will
+///   serve the file, so it never guesses key-only off the
+///   `no` spelling.
+/// - `Match all` is a Match block whose keywords override the
+///   global section, not a return to it: a password `yes`
+///   under `Match all` forces password-enabled even after a
+///   global `no`, non-Match directives under it are illegal,
+///   and an `Include` under it is conditional. A `no` under
+///   `Match all` is not counted as a global first value
+///   (conservative: only a global `no` proves key-only).
 /// - Defaults are password=yes, kbd-interactive=yes,
 ///   pubkey=yes, so a readable config that never mentions
 ///   password login means password login is ON, not unknown.
@@ -807,7 +839,8 @@ fn parse_sshd_match_line(value: &str) -> Option<bool> {
 pub fn resolve_sshd_config_auth(segments: &[SshdConfigSegment]) -> SshdConfigAuthOutcome {
     let mut outcome = SshdConfigAuthOutcome::default();
     let mut password: Option<bool> = None;
-    let mut kbd: Option<bool> = None;
+    let mut kbd_direct: Option<bool> = None;
+    let mut challenge_direct: Option<bool> = None;
     let mut pubkey: Option<bool> = None;
     let mut permit_root: Option<String> = None;
     let mut unknown = segments.is_empty();
@@ -831,7 +864,9 @@ pub fn resolve_sshd_config_auth(segments: &[SshdConfigSegment]) -> SshdConfigAut
             let conditional = outer_conditional || in_match;
             if key == "match" {
                 match parse_sshd_match_line(&value) {
-                    Some(all) => in_match = !all,
+                    // `Match all` included: it overrides the
+                    // global section, never returns to it.
+                    Some(_) => in_match = true,
                     None => unknown = true,
                 }
                 continue;
@@ -889,7 +924,8 @@ pub fn resolve_sshd_config_auth(segments: &[SshdConfigSegment]) -> SshdConfigAut
                     let slot = match key.as_str() {
                         "passwordauthentication" => &mut password,
                         "pubkeyauthentication" => &mut pubkey,
-                        _ => &mut kbd,
+                        "challengeresponseauthentication" => &mut challenge_direct,
+                        _ => &mut kbd_direct,
                     };
                     if slot.is_none() {
                         *slot = Some(parsed);
@@ -948,6 +984,17 @@ pub fn resolve_sshd_config_auth(segments: &[SshdConfigSegment]) -> SshdConfigAut
             }
         }
     }
+    // Conflicting alias spellings: a password path may be on.
+    let kbd = match (kbd_direct, challenge_direct) {
+        (Some(a), Some(b)) => {
+            if a != b {
+                outcome.match_password_enabled = true;
+            }
+            Some(a || b)
+        }
+        (Some(v), None) | (None, Some(v)) => Some(v),
+        (None, None) => None,
+    };
     if unknown {
         return outcome;
     }
@@ -997,8 +1044,10 @@ pub struct SshdConfigMatchScan {
 /// and `Include` directives. `initial_in_match` is this file's
 /// own starting match context; `outer_conditional` means the
 /// file was included from inside an outer `Match`, so all its
-/// directives stay conditional even after an inner
-/// `Match all`. Global (non-`Match`) directives are
+/// directives stay conditional. `Match all` is a Match block
+/// (its keywords override the global section), so a password
+/// `yes` under it trips the scan and an `Include` under it is
+/// conditional. Global (non-`Match`) directives are
 /// deliberately not judged here: `sshd -T` settles those
 /// (first-obtained-value / `Include` ordering), and when it
 /// cannot run the state stays unknown for manual confirmation
@@ -1017,7 +1066,7 @@ pub fn scan_sshd_config_match_password(
         let conditional = outer_conditional || in_match;
         match key.as_str() {
             "match" => match parse_sshd_match_line(&value) {
-                Some(all) => in_match = !all,
+                Some(_) => in_match = true,
                 None => scan.incomplete = true,
             },
             "include" => match split_sshd_arguments(&value) {
@@ -1487,7 +1536,12 @@ pub fn parse_port_expr(raw: &str) -> Result<Vec<PortRange>> {
 }
 
 /// Validate and canonicalize a single IPv4/IPv6 address or CIDR prefix.
-/// Returns `(canonical_nft_string, is_ipv6)`.
+/// Returns `(canonical_nft_string, is_ipv6)`. A `/0` prefix is
+/// rejected: it means "any source", which must be spelled as an
+/// empty source list — as a listed source it silently bypassed
+/// every any-source guard (protocol-`any` source requirement,
+/// sensitive-port local-forward rejection, high-risk warnings,
+/// SSH drop-shadow lockout check).
 pub fn parse_cidr_or_ip(raw: &str) -> Result<(String, bool)> {
     let s = raw.trim().trim_start_matches('[').trim_end_matches(']');
     if s.is_empty() {
@@ -1502,6 +1556,11 @@ pub fn parse_cidr_or_ip(raw: &str) -> Result<(String, bool)> {
             .trim()
             .parse()
             .map_err(|_| anyhow!("无效的 CIDR 掩码: {raw:?}"))?;
+        if prefix == 0 {
+            bail!(
+                "来源 CIDR 不能为 /0（任意来源）: {raw:?}；任意来源请留空来源，全部协议（any）规则必须限制具体来源网段"
+            );
+        }
         match ip {
             IpAddr::V4(v4) => {
                 if prefix > 32 {
@@ -1532,6 +1591,29 @@ pub fn parse_cidr_or_ip(raw: &str) -> Result<(String, bool)> {
             .map_err(|_| anyhow!("无效的来源 IP/CIDR: {raw:?}"))?;
         Ok((ip.to_string(), ip.is_ipv6()))
     }
+}
+
+/// Whether one listed source is a `/0` (any source of its
+/// family). Validation rejects these, but the any-source
+/// guards below also treat them as any-source so a stock
+/// config carrying one still warns / still shadows SSH in the
+/// lockout check instead of slipping past on a technicality.
+fn source_is_anywhere(raw: &str) -> bool {
+    let s = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    match s.split_once('/') {
+        Some((ip_part, prefix_part)) => {
+            ip_part.trim().parse::<IpAddr>().is_ok()
+                && prefix_part.trim().parse::<u8>() == Ok(0)
+        }
+        None => false,
+    }
+}
+
+fn sources_contain_anywhere(sources: &[String], resolved: &[String]) -> bool {
+    sources
+        .iter()
+        .chain(resolved.iter())
+        .any(|s| source_is_anywhere(s))
 }
 
 fn mask_ipv4(ip: Ipv4Addr, prefix: u8) -> Ipv4Addr {
@@ -1603,7 +1685,7 @@ fn parse_v6_cidr_bounds(canon: &str) -> Option<(u128, u128)> {
 
 /// Remove CIDRs/IPs subsumed by a broader CIDR so anonymous nftables IP sets
 /// never fail with `Set member overlaps with previous one`.
-fn dedup_non_overlapping_v4(items: BTreeSet<String>) -> Vec<String> {
+pub(crate) fn dedup_non_overlapping_v4(items: BTreeSet<String>) -> Vec<String> {
     let mut parsed: Vec<(u32, u32, String)> = items
         .into_iter()
         .filter_map(|s| parse_v4_cidr_bounds(&s).map(|(lo, hi)| (lo, hi, s)))
@@ -1622,7 +1704,7 @@ fn dedup_non_overlapping_v4(items: BTreeSet<String>) -> Vec<String> {
     out.into_iter().map(|(_, _, s)| s).collect()
 }
 
-fn dedup_non_overlapping_v6(items: BTreeSet<String>) -> Vec<String> {
+pub(crate) fn dedup_non_overlapping_v6(items: BTreeSet<String>) -> Vec<String> {
     let mut parsed: Vec<(u128, u128, String)> = items
         .into_iter()
         .filter_map(|s| parse_v6_cidr_bounds(&s).map(|(lo, hi)| (lo, hi, s)))
@@ -1662,8 +1744,13 @@ fn split_v4_v6_sources(raw_sources: &[String]) -> Result<(Vec<String>, Vec<Strin
 }
 
 fn sanitize_comment(raw: &str) -> String {
+    // Braces are stripped too: a rule name like `a{b` in a
+    // comment would corrupt brace-depth accounting when the
+    // live listing is parsed back (chain_rule_counts).
     raw.chars()
-        .filter(|c| !c.is_control() && *c != '"' && *c != '\\' && *c != '\n' && *c != '\r')
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '"' | '\\' | '\n' | '\r' | '{' | '}')
+        })
         .take(64)
         .collect()
 }
@@ -1759,9 +1846,10 @@ pub fn validate_firewall_config(cfg: &FirewallConfig) -> Result<()> {
         // the whole internet. Default-reject the any-source form;
         // a source-restricted redirect stays possible and is
         // surfaced as a strong warning at apply/preview time.
-        let lf_any_source = lf.sources.iter().all(|x| x.trim().is_empty())
+        let lf_any_source = (lf.sources.iter().all(|x| x.trim().is_empty())
             && lf.resolved_sources.iter().all(|x| x.trim().is_empty())
-            && lf.source_node_ids.is_empty();
+            && lf.source_node_ids.is_empty())
+            || sources_contain_anywhere(&lf.sources, &lf.resolved_sources);
         if lf.enabled
             && lf_any_source
             && (lf.to_port == PANEL_PORT
@@ -1864,7 +1952,15 @@ pub fn config_uncovered_ssh_ports(cfg: &FirewallConfig, ssh_ports: &[u16]) -> Ve
             }
             let has_sources = !effective_sources(&rule.sources, &rule.resolved_sources).is_empty()
                 || !rule.source_node_ids.is_empty();
-            if rule.action == "drop" && !has_sources {
+            // A `/0` source is any-source: such a drop shadows
+            // the accept below exactly like an unrestricted
+            // drop (validation rejects `/0`, but the lockout
+            // guard must not be bypassable by a stock config).
+            let drop_anywhere = sources_contain_anywhere(
+                &rule.sources,
+                &rule.resolved_sources,
+            );
+            if rule.action == "drop" && (!has_sources || drop_anywhere) {
                 break;
             }
             if rule.action == "accept" {
@@ -2039,9 +2135,10 @@ fn rule_covers_port_any_action(rule: &FirewallRule, proto: &str, port: u16) -> b
 }
 
 fn rule_any_source(rule: &FirewallRule) -> bool {
-    rule.sources.iter().all(|x| x.trim().is_empty())
+    (rule.sources.iter().all(|x| x.trim().is_empty())
         && rule.resolved_sources.iter().all(|x| x.trim().is_empty())
-        && rule.source_node_ids.is_empty()
+        && rule.source_node_ids.is_empty())
+        || sources_contain_anywhere(&rule.sources, &rule.resolved_sources)
 }
 
 /// Well-known database / management service ports that must
@@ -2511,9 +2608,10 @@ pub fn firewall_risk_warnings_structured(
                 &format!("{slice}|target=sensitive"),
             ));
         }
-        let lf_any = lf.sources.iter().all(|x| x.trim().is_empty())
+        let lf_any = (lf.sources.iter().all(|x| x.trim().is_empty())
             && lf.resolved_sources.iter().all(|x| x.trim().is_empty())
-            && lf.source_node_ids.is_empty();
+            && lf.source_node_ids.is_empty())
+            || sources_contain_anywhere(&lf.sources, &lf.resolved_sources);
         if lf_any {
             for (port, svc) in SENSITIVE_SERVICE_PORTS {
                 if lf.to_port == *port {
@@ -2642,6 +2740,24 @@ fn format_addr_set(addrs: &[String]) -> String {
 /// meter name is reused on every line a rule renders (TCP/UDP,
 /// input chain, strict-Docker mirror) so the per-source budget is
 /// shared across them, not multiplied per line.
+// Idle lifetime of a per-source rate-limit set element. The
+// sets are size-capped (65535); without a timeout a spoofed-
+// source flood fills the set permanently and every new
+// source's `add @set` then fails, skipping the drop and
+// falling through to accept (permanent fail-open until the
+// next apply). With `flags dynamic, timeout` + `update @set`
+// idle buckets expire and the set self-heals; the timeout
+// comfortably exceeds the rate window so an active bucket's
+// token refill is never reset early. `timeout`/`update`
+// syntax is nft 1.0.9-era (dynamic set timeouts predate it).
+fn rate_limit_set_timeout(unit: &str) -> &'static str {
+    match unit {
+        "second" => "1m",
+        "hour" => "2h",
+        _ => "5m",
+    }
+}
+
 fn render_rate_limit_action(
     prefix: &str,
     action: &str,
@@ -2676,7 +2792,7 @@ fn render_rate_limit_action(
         .iter()
         .map(|(fam, key)| {
             format!(
-                "    {prefix}ct state new add @rl_fw_{rule_idx}_{fam} {{ {key} limit rate over {}/{}{burst_part} }} drop{comment_suffix}\n",
+                "    {prefix}ct state new update @rl_fw_{rule_idx}_{fam} {{ {key} limit rate over {}/{}{burst_part} }} drop{comment_suffix}\n",
                 rl.count, rl.unit
             )
         })
@@ -2833,7 +2949,7 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
     out.push_str("delete table inet flyx_fw\n");
     out.push_str("table inet flyx_fw {\n");
     // Per-source rate-limit buckets are declared as named dynamic
-    // sets and referenced with `add @set { ... }`, never the legacy
+    // sets and referenced with `update @set { ... }`, never the legacy
     // `meter name { ... }` statement: nftables 1.1.0 translated
     // meters into named dynamic sets but rejected re-adding a meter
     // whose set already existed ("meter 'icmp_echo_v4' overlaps an
@@ -2846,25 +2962,29 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
     // so tightened rates take effect and a spoof-filled set cannot
     // fail open forever. Set names/types match the meter form.
     if cfg.allow_icmp {
-        out.push_str("  set icmp_echo_v4 { type ipv4_addr; size 65535; flags dynamic; }\n");
-        out.push_str("  set icmp_echo_v6 { type ipv6_addr; size 65535; flags dynamic; }\n");
+        out.push_str("  set icmp_echo_v4 { type ipv4_addr; size 65535; flags dynamic, timeout; timeout 1m; }\n");
+        out.push_str("  set icmp_echo_v6 { type ipv6_addr; size 65535; flags dynamic, timeout; timeout 1m; }\n");
     }
     for (idx, rule) in cfg.rules.iter().enumerate() {
-        if rule.enabled && rule.rate_limit.is_some() {
+        if let (true, Some(rl)) = (rule.enabled, &rule.rate_limit) {
+            let timeout = rate_limit_set_timeout(&rl.unit);
             out.push_str(&format!(
-                "  set rl_fw_{idx}_v4 {{ type ipv4_addr; size 65535; flags dynamic; }}\n"
+                "  set rl_fw_{idx}_v4 {{ type ipv4_addr; size 65535; flags dynamic, timeout; timeout {timeout}; }}\n"
             ));
             out.push_str(&format!(
-                "  set rl_fw_{idx}_v6 {{ type ipv6_addr; size 65535; flags dynamic; }}\n"
+                "  set rl_fw_{idx}_v6 {{ type ipv6_addr; size 65535; flags dynamic, timeout; timeout {timeout}; }}\n"
             ));
         }
     }
-    // 1. Optional prerouting chain for local port redirects
+    // 1. Optional prerouting chain for local port redirects.
+    // Lines are pre-rendered: enabled forwards whose sources
+    // all resolved to nothing render no redirect, and then
+    // neither the (empty) prerouting chain nor the input
+    // mark-accept below may be emitted.
     let enabled_lfs: Vec<&FirewallLocalForward> =
         cfg.local_forwards.iter().filter(|lf| lf.enabled).collect();
-    if !enabled_lfs.is_empty() {
-        out.push_str("  chain prerouting {\n");
-        out.push_str("    type nat hook prerouting priority dstnat + 5; policy accept;\n");
+    let mut prerouting_lines: Vec<String> = Vec::new();
+    {
         for lf in &enabled_lfs {
             let srcs = effective_sources(&lf.sources, &lf.resolved_sources);
             let (v4_srcs, v6_srcs) = split_v4_v6_sources(srcs)?;
@@ -2899,12 +3019,20 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
             };
             for ap in &addr_prefixes {
                 for proto in protos {
-                    out.push_str(&format!(
+                    prerouting_lines.push(format!(
                         "    fib daddr type local {ap}{proto} dport {} ct mark set {FLYX_FW_REDIRECT_MARK} redirect to :{}{cs}\n",
                         lf.in_port, lf.to_port
                     ));
                 }
             }
+        }
+    }
+    let has_redirect = !prerouting_lines.is_empty();
+    if has_redirect {
+        out.push_str("  chain prerouting {\n");
+        out.push_str("    type nat hook prerouting priority dstnat + 5; policy accept;\n");
+        for line in &prerouting_lines {
+            out.push_str(line);
         }
         out.push_str("  }\n\n");
     }
@@ -2937,9 +3065,9 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
         // fires (verified in netns). Essential error/PMTUD types
         // below stay unmetered — dropping those blackholes real
         // traffic.
-        out.push_str("    ip protocol icmp icmp type { echo-request, echo-reply } add @icmp_echo_v4 { ip saddr limit rate over 5/second burst 10 packets } drop\n");
+        out.push_str("    ip protocol icmp icmp type { echo-request, echo-reply } update @icmp_echo_v4 { ip saddr limit rate over 5/second burst 10 packets } drop\n");
         out.push_str("    ip protocol icmp icmp type { echo-request, echo-reply } accept\n");
-        out.push_str("    ip6 nexthdr icmpv6 icmpv6 type { echo-request, echo-reply } add @icmp_echo_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 5/second burst 10 packets } drop\n");
+        out.push_str("    ip6 nexthdr icmpv6 icmpv6 type { echo-request, echo-reply } update @icmp_echo_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 5/second burst 10 packets } drop\n");
         out.push_str("    ip6 nexthdr icmpv6 icmpv6 type { echo-request, echo-reply } accept\n");
     }
     out.push_str("    ct state established,related accept\n");
@@ -2950,9 +3078,23 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
     out.push_str("    ip6 nexthdr icmpv6 icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, mld-listener-query, mld-listener-report, mld-listener-done } accept\n");
     out.push_str("    ip6 saddr fe80::/10 udp dport 546 accept\n");
     out.push_str("    ip protocol icmp icmp type { destination-unreachable, time-exceeded, parameter-problem } accept\n");
-    if !enabled_lfs.is_empty() {
+    // User custom rules in exact configured order. They render
+    // BEFORE the DNAT mark-accepts below (and the blanket
+    // Docker-standard / trusted-interface accepts further
+    // down): a redirected/forwarded packet arrives here with
+    // its post-DNAT destination port, so an explicit user
+    // drop blacklist or a rate-limited SSH accept must decide
+    // it — the mark-accepts used to shadow both, letting a
+    // local forward or same-node DNAT bypass the blacklist
+    // and the SSH per-source rate limit entirely.
+    for (idx, rule) in cfg.rules.iter().enumerate() {
+        for line in render_input_rule_lines(rule, idx)? {
+            out.push_str(&line);
+        }
+    }
+    if has_redirect {
         out.push_str(&format!(
-            "    ct mark {FLYX_FW_REDIRECT_MARK} ct status dnat accept\n"
+            "    ct mark {FLYX_FW_REDIRECT_MARK} ct status dnat ct state new accept\n"
         ));
     }
     if cfg.auto_allow_forwards {
@@ -2960,15 +3102,6 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
         out.push_str(&format!(
             "    ct mark {FLYX_DNAT_MARK} ct status dnat ct state new accept\n"
         ));
-    }
-    // User custom rules in exact configured order. They render
-    // BEFORE the blanket Docker-standard / trusted-interface
-    // accepts below so an explicit user drop rule also blocks
-    // bridge/trusted-interface sources instead of being shadowed.
-    for (idx, rule) in cfg.rules.iter().enumerate() {
-        for line in render_input_rule_lines(rule, idx)? {
-            out.push_str(&line);
-        }
     }
     if cfg.docker_mode == "standard" {
         // Standard Docker mode lets containers reach host
@@ -3323,7 +3456,7 @@ mod tests {
         assert!(script.contains("table inet flyx_fw {"));
         assert!(script.contains("priority dstnat + 5; policy accept;"));
         assert!(script.contains("tcp dport 8443 ct mark set 0x464c5957 redirect to :443"));
-        assert!(script.contains("ct mark 0x464c5957 ct status dnat accept"));
+        assert!(script.contains("ct mark 0x464c5957 ct status dnat ct state new accept"));
         assert!(script.contains("ct mark 0x464c5958 ct status dnat ct state new accept"));
         // Rate limit is per-source (meter keyed by saddr): one
         // abusive source cannot exhaust a shared bucket and
@@ -3331,16 +3464,16 @@ mod tests {
         // family meters; the same meter name is reused on the
         // strict-Docker mirrors.
         assert!(script.contains(
-            "tcp dport 52021 ct state new add @rl_fw_0_v4 { ip saddr limit rate over 10/minute burst 5 packets } drop"
+            "tcp dport 52021 ct state new update @rl_fw_0_v4 { ip saddr limit rate over 10/minute burst 5 packets } drop"
         ), "{script}");
         assert!(script.contains(
-            "tcp dport 52021 ct state new add @rl_fw_0_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 10/minute burst 5 packets } drop"
+            "tcp dport 52021 ct state new update @rl_fw_0_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 10/minute burst 5 packets } drop"
         ));
         assert!(script.contains("tcp dport 52021 ct state new accept"));
         assert!(!script.contains("limit name"));
         // input v4+v6 lines + both strict-Docker mirrors (v4+v6 each).
-        assert_eq!(script.matches("add @rl_fw_0_v4").count(), 3);
-        assert_eq!(script.matches("add @rl_fw_0_v6").count(), 3);
+        assert_eq!(script.matches("update @rl_fw_0_v4").count(), 3);
+        assert_eq!(script.matches("update @rl_fw_0_v6").count(), 3);
         assert!(script.contains("ip saddr 10.1.0.5 tcp dport { 31500, 50880 } accept"));
         assert!(script.contains("ip6 saddr 2001:db8::/64 udp dport { 31500, 50880 } accept"));
         assert!(script.contains("ip protocol icmp icmp type { destination-unreachable, time-exceeded, parameter-problem } accept"));
@@ -3445,24 +3578,24 @@ mod tests {
         // ICMP narrowed to echo + per-source meter; no blanket accept.
         assert!(!script.contains("ip protocol icmp accept"), "{script}");
         assert!(script.contains(
-            "icmp type { echo-request, echo-reply } add @icmp_echo_v4 { ip saddr limit rate over 5/second"
+            "icmp type { echo-request, echo-reply } update @icmp_echo_v4 { ip saddr limit rate over 5/second"
         ), "{script}");
-        assert!(script.contains("add @icmp_echo_v6 { ip6 saddr & ffff:ffff:ffff:ffff::"), "{script}");
+        assert!(script.contains("update @icmp_echo_v6 { ip6 saddr & ffff:ffff:ffff:ffff::"), "{script}");
         // SSH rate-limit v6 meter aggregates by /64.
         assert!(script.contains(
-            "add @rl_fw_0_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 10/minute"
+            "update @rl_fw_0_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 10/minute"
         ), "{script}");
         // Rate-limit buckets are explicit dynamic-set declarations
-        // referenced via `add @set`, never the legacy `meter name`
+        // referenced via `update @set`, never the legacy `meter name`
         // statement: nft 1.1.0 rejects re-adding a meter whose set
         // survived `flush table` ("overlaps an existing set"), so
         // every second apply failed precheck on such hosts.
         assert!(!script.contains(" meter "), "{script}");
         for decl in [
-            "set icmp_echo_v4 { type ipv4_addr; size 65535; flags dynamic; }",
-            "set icmp_echo_v6 { type ipv6_addr; size 65535; flags dynamic; }",
-            "set rl_fw_0_v4 { type ipv4_addr; size 65535; flags dynamic; }",
-            "set rl_fw_0_v6 { type ipv6_addr; size 65535; flags dynamic; }",
+            "set icmp_echo_v4 { type ipv4_addr; size 65535; flags dynamic, timeout; timeout 1m; }",
+            "set icmp_echo_v6 { type ipv6_addr; size 65535; flags dynamic, timeout; timeout 1m; }",
+            "set rl_fw_0_v4 { type ipv4_addr; size 65535; flags dynamic, timeout; timeout 5m; }",
+            "set rl_fw_0_v6 { type ipv6_addr; size 65535; flags dynamic, timeout; timeout 5m; }",
         ] {
             assert_eq!(script.matches(decl).count(), 1, "{decl}\n{script}");
         }
@@ -3526,6 +3659,145 @@ mod tests {
         .unwrap();
         assert_eq!(v4, vec!["10.0.0.0/24", "10.0.1.0/24"]);
         assert_eq!(v6, vec!["2001:db8::/64"]);
+    }
+
+    #[test]
+    fn slash_zero_sources_rejected_and_treated_as_anywhere() {
+        // FW-03: /0 in any spelling is rejected at parse time.
+        for raw in ["0.0.0.0/0", "::/0", "1.2.3.4/0", "2001:db8::1/0"] {
+            assert!(parse_cidr_or_ip(raw).is_err(), "{raw}");
+        }
+        assert!(parse_cidr_or_ip("0.0.0.0/1").is_ok());
+        // 1. protocol-any rule cannot use /0 as its "source".
+        let mut cfg = FirewallConfig {
+            enabled: true,
+            input_policy: "drop".into(),
+            rules: vec![FirewallRule {
+                id: "any".into(),
+                enabled: true,
+                action: "accept".into(),
+                protocol: "any".into(),
+                sources: vec!["0.0.0.0/0".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(validate_firewall_config(&cfg).is_err());
+        // 2. Local forward to the panel port cannot hide
+        // behind a /0 source list.
+        cfg.rules.clear();
+        cfg.local_forwards = vec![FirewallLocalForward {
+            id: "lf".into(),
+            enabled: true,
+            protocol: "tcp".into(),
+            in_port: 8443,
+            to_port: PANEL_PORT,
+            sources: vec!["::/0".into()],
+            ..Default::default()
+        }];
+        assert!(validate_firewall_config(&cfg).is_err());
+        // 3. High-risk warning: an SSH accept with /0 sources
+        // warns as any-source (and validation rejects it).
+        cfg.local_forwards.clear();
+        cfg.rules = vec![FirewallRule {
+            id: "ssh".into(),
+            name: "SSH".into(),
+            enabled: true,
+            action: "accept".into(),
+            protocol: "tcp".into(),
+            port: "22".into(),
+            sources: vec!["0.0.0.0/0".into()],
+            ..Default::default()
+        }];
+        assert!(validate_firewall_config(&cfg).is_err());
+        let plan = FirewallPlan { config: cfg.clone(), ..Default::default() };
+        let warned = firewall_risk_warnings(&plan, &[22], false);
+        assert!(warned.iter().any(|w| is_ssh_any_source_warning(w)), "{warned:?}");
+        // 4. SSH drop-shadow: a /0 drop before the SSH accept
+        // shadows it in the lockout guard.
+        cfg.rules.insert(
+            0,
+            FirewallRule {
+                id: "block".into(),
+                enabled: true,
+                action: "drop".into(),
+                protocol: "tcp".into(),
+                port: "22".into(),
+                sources: vec!["0.0.0.0/0".into(), "::/0".into()],
+                ..Default::default()
+            },
+        );
+        cfg.rules[1].sources.clear();
+        assert_eq!(config_uncovered_ssh_ports(&cfg, &[22]), vec![22]);
+    }
+
+    #[test]
+    fn user_rules_decide_redirected_and_forwarded_traffic() {
+        // FW-04: user drop/rate-limit rules render before the
+        // DNAT mark-accepts; redirect accept is ct-state-new
+        // and only emitted when a redirect actually renders.
+        let plan = FirewallPlan {
+            config: FirewallConfig {
+                enabled: true,
+                input_policy: "drop".into(),
+                auto_allow_forwards: true,
+                rules: vec![
+                    FirewallRule {
+                        id: "block".into(),
+                        name: "黑名单".into(),
+                        enabled: true,
+                        action: "drop".into(),
+                        protocol: "tcp".into(),
+                        port: "443".into(),
+                        sources: vec!["203.0.113.0/24".into()],
+                        ..Default::default()
+                    },
+                    sample_ssh_rule(22),
+                ],
+                local_forwards: vec![FirewallLocalForward {
+                    id: "lf".into(),
+                    enabled: true,
+                    protocol: "tcp".into(),
+                    in_port: 8443,
+                    to_port: 443,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let script = render_firewall_script(&plan).unwrap();
+        let drop_at = script.find("tcp dport 443 drop").unwrap();
+        let ssh_rl_at = script.find("update @rl_fw_1_v4").unwrap();
+        let redir_at = script
+            .find("ct mark 0x464c5957 ct status dnat ct state new accept")
+            .unwrap();
+        let dnat_at = script
+            .find("ct mark 0x464c5958 ct status dnat ct state new accept")
+            .unwrap();
+        assert!(drop_at < redir_at && drop_at < dnat_at, "{script}");
+        assert!(ssh_rl_at < redir_at && ssh_rl_at < dnat_at, "{script}");
+        // Enabled forward with unresolved sources renders no
+        // redirect: no empty prerouting chain, no mark accept.
+        let mut unresolved = plan.clone();
+        unresolved.config.local_forwards[0].source_node_ids = vec![99];
+        let script = render_firewall_script(&unresolved).unwrap();
+        assert!(!script.contains("chain prerouting"), "{script}");
+        assert!(!script.contains("0x464c5957 ct status dnat"), "{script}");
+        // Rate-limit set timeout follows the unit (FW-02).
+        let mut hourly = plan.clone();
+        hourly.config.rules[1].rate_limit = Some(FirewallRateLimit {
+            count: 5,
+            unit: "hour".into(),
+            burst: 0,
+        });
+        let script = render_firewall_script(&hourly).unwrap();
+        assert!(
+            script.contains("set rl_fw_1_v4 { type ipv4_addr; size 65535; flags dynamic, timeout; timeout 2h; }"),
+            "{script}"
+        );
+        // Braces in rule names never reach comments (FW-09).
+        assert_eq!(sanitize_comment("a{b}c"), "abc");
     }
 
     #[test]
@@ -3735,6 +4007,25 @@ mod tests {
         assert_eq!(auth.permit_root_login, "prohibit-password");
         assert!(ssh_auth_key_only(Some(&auth)));
         assert!(!ssh_auth_password_enabled(Some(&auth)));
+        // OpenSSH < 8.7 spelling (FW-06): challengeresponse
+        // is the kbd-interactive value, both directions.
+        let old = parse_sshd_t_ssh_auth(
+            "passwordauthentication no\nchallengeresponseauthentication no\npubkeyauthentication yes\n",
+        )
+        .unwrap();
+        assert!(ssh_auth_key_only(Some(&old)), "{old:?}");
+        let old_on = parse_sshd_t_ssh_auth(
+            "passwordauthentication no\nchallengeresponseauthentication yes\npubkeyauthentication yes\n",
+        )
+        .unwrap();
+        assert_eq!(old_on.kbd_interactive_authentication, Some(true));
+        assert!(ssh_auth_password_enabled(Some(&old_on)));
+        // Both spellings, conflicting: never key-only.
+        let both = parse_sshd_t_ssh_auth(
+            "passwordauthentication no\nkbdinteractiveauthentication no\nchallengeresponseauthentication yes\npubkeyauthentication yes\n",
+        )
+        .unwrap();
+        assert_eq!(both.kbd_interactive_authentication, Some(true));
         // Legacy spelling normalized; forced-commands-only kept.
         let legacy = parse_sshd_t_ssh_auth("permitrootlogin without-password\n").unwrap();
         assert_eq!(legacy.permit_root_login, "prohibit-password");
@@ -3828,13 +4119,22 @@ mod tests {
                 "{cfg}"
             );
         }
-        // Match all resets to global; a Match `no` does not trip.
-        assert!(!scan_sshd_config_match_password(
+        // Match all overrides the global section (it is not a
+        // return to global): a `yes` under it trips the scan
+        // even after a conditional Match, and an Include under
+        // it is conditional.
+        assert!(scan_sshd_config_match_password(
             "Match User admin\n  PasswordAuthentication no\nMatch all\n  PasswordAuthentication yes\n",
             false,
             false,
         )
         .match_password_enabled);
+        let scan = scan_sshd_config_match_password(
+            "Match all\nInclude extra.conf\n",
+            false,
+            false,
+        );
+        assert_eq!(scan.includes, vec![("extra.conf".to_string(), true)]);
         // Included from inside a Match: top-level directives in
         // the included file are conditional on that match.
         assert!(scan_sshd_config_match_password("PasswordAuthentication yes\n", false, true)
@@ -3987,10 +4287,42 @@ mod tests {
             assert!(out.match_password_enabled, "{cfg}");
             assert_eq!(out.auth.unwrap().password_authentication, Some(true), "{cfg}");
         }
-        // Match all returns to global; Match `no` does not
-        // disable a global yes.
+        // Match all overrides the global section: a `yes`
+        // under it forces password-enabled over a global `no`
+        // (the FW-30 hole), and a `no` under it does not prove
+        // key-only (defaults/global decide, conservatively).
+        let out = resolve_sshd_config_auth(&[seg(
+            "PasswordAuthentication no\nKbdInteractiveAuthentication no\nMatch all\nPasswordAuthentication yes\n",
+        )]);
+        assert!(out.match_password_enabled, "{out:?}");
+        assert_eq!(out.auth.unwrap().password_authentication, Some(true));
         let out = resolve_sshd_config_auth(&[seg(
             "Match User admin\n  PasswordAuthentication no\nMatch all\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n",
+        )]);
+        assert!(!ssh_auth_key_only(out.auth.as_ref()), "{out:?}");
+        assert_eq!(out.auth.unwrap().password_authentication, Some(true));
+        // Non-Match directives under Match all are illegal.
+        let out = resolve_sshd_config_auth(&[seg(
+            "PasswordAuthentication no\nKbdInteractiveAuthentication no\nMatch all\nPort 2222\n",
+        )]);
+        assert!(out.auth.is_none(), "{out:?}");
+        // Conflicting alias spellings (FW-31): never key-only
+        // off the `no` spelling, either order.
+        for cfg in [
+            "PasswordAuthentication no\nChallengeResponseAuthentication no\nKbdInteractiveAuthentication yes\n",
+            "PasswordAuthentication no\nKbdInteractiveAuthentication no\nChallengeResponseAuthentication yes\n",
+        ] {
+            let out = resolve_sshd_config_auth(&[seg(cfg)]);
+            assert!(out.match_password_enabled, "{cfg} -> {out:?}");
+            assert_eq!(
+                out.auth.unwrap().kbd_interactive_authentication,
+                Some(true),
+                "{cfg}"
+            );
+        }
+        // Agreeing spellings still determine key-only.
+        let out = resolve_sshd_config_auth(&[seg(
+            "PasswordAuthentication no\nChallengeResponseAuthentication no\nKbdInteractiveAuthentication no\n",
         )]);
         assert!(ssh_auth_key_only(out.auth.as_ref()), "{out:?}");
         let out = resolve_sshd_config_auth(&[seg(
