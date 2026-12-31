@@ -34,6 +34,22 @@ use tokio_tungstenite::{
 };
 use tracing::{debug, error, info, warn};
 
+/// Root script for the non-root uninstall path. Disables the
+/// early-boot firewall unit as well as the agent unit: the
+/// fragment is already deleted by `firewall.clear()`, but a
+/// still-enabled flyx-fw-early.service would resurrect any
+/// fragment a later install writes before the operator
+/// re-enables the firewall (FW-01).
+const UNINSTALL_ROOT_SCRIPT: &str = r#"set -eu
+u="$1"
+case "$u" in
+  *.service) ;;
+  *) exit 2 ;;
+esac
+systemctl disable flyx-fw-early.service 2>/dev/null || true
+systemctl disable --now "$u"
+"#;
+
 async fn collect_metrics_blocking(
     metrics: Arc<std::sync::Mutex<MetricsCollector>>,
     include_facts: bool,
@@ -1358,17 +1374,9 @@ async fn dispatch_command(
                     .unwrap_or_else(|| "flyx-agent.service".to_string());
                 let is_root = unsafe { libc::geteuid() } == 0;
                 if !is_root {
-                    const UNINSTALL_SCRIPT: &str = r#"set -eu
-u="$1"
-case "$u" in
-  *.service) ;;
-  *) exit 2 ;;
-esac
-systemctl disable --now "$u"
-"#;
                     if crate::root_helper::spawn_root_script(
                         "flyx-agent-uninstall",
-                        UNINSTALL_SCRIPT,
+                        UNINSTALL_ROOT_SCRIPT,
                         [unit.as_str()],
                     )
                     .is_ok()
@@ -1376,6 +1384,14 @@ systemctl disable --now "$u"
                         sleep(Duration::from_secs(2)).await;
                         std::process::exit(0);
                     }
+                }
+                if let Ok(mut c) =
+                    crate::privs::helper_tokio("systemctl", crate::privs::MASK_NONE)
+                {
+                    let _ = c
+                        .args(["disable", "flyx-fw-early.service"])
+                        .output()
+                        .await;
                 }
                 if let Ok(mut c) =
                     crate::privs::helper_tokio("systemctl", crate::privs::MASK_NONE)
@@ -1457,6 +1473,15 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn uninstall_script_disables_early_firewall_unit() {
+        assert!(
+            UNINSTALL_ROOT_SCRIPT
+                .contains("systemctl disable flyx-fw-early.service"),
+            "{UNINSTALL_ROOT_SCRIPT}"
+        );
+    }
 
     #[test]
     fn command_classification_isolates_control() {

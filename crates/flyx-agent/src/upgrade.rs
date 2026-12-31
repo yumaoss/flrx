@@ -100,11 +100,157 @@ pub fn set_data_dir(dir: PathBuf) {
 }
 
 fn staging_dir() -> PathBuf {
+    data_dir().join("upgrade")
+}
+
+fn data_dir() -> PathBuf {
     DATA_DIR
         .get()
         .cloned()
         .unwrap_or_else(|| PathBuf::from("/var/lib/flyx-agent"))
-        .join("upgrade")
+}
+
+/// Early-boot firewall unit, embedded verbatim from
+/// `scripts/flyx-fw-early.service` (same text the installers
+/// write). Stock nodes installed before the unit existed only
+/// ever replaced the binary on self-upgrade, so they never
+/// got early-boot protection and nothing told the operator
+/// (FW-08): every successful upgrade now (re)installs and
+/// enables it via the root helper, and the firewall probe
+/// warns while it is missing/disabled on a confirmed node.
+const FW_EARLY_UNIT: &str = include_str!("../../../scripts/flyx-fw-early.service");
+const FW_EARLY_UNIT_PATH: &str = "/etc/systemd/system/flyx-fw-early.service";
+
+/// Unit text with the agent data dir substituted, or `None`
+/// for a data dir we refuse to hand to a root script /
+/// systemd unit (relative, or characters outside the plain
+/// path charset — the same discipline as `persist_target`).
+fn fw_early_unit_content(dir: &Path) -> Option<String> {
+    if !dir.is_absolute() {
+        return None;
+    }
+    let text = dir.to_string_lossy();
+    if text.len() > 512
+        || !text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(FW_EARLY_UNIT.replace("/var/lib/flyx-agent", &text))
+}
+
+/// Root script installing/enabling the early unit. Args:
+/// data_dir unit_content (both derived by the agent itself,
+/// never panel input; re-validated here). An existing unit
+/// whose content differs (older shipped version) is replaced
+/// atomically — the installers overwrite it unconditionally
+/// too; a symlinked unit path is refused, never followed.
+const ENSURE_FW_EARLY_SCRIPT: &str = r#"
+data_dir="$1"; content="$2"
+case "$data_dir" in /*) ;; *) exit 2 ;; esac
+case "$data_dir" in *[!A-Za-z0-9/._-]*) exit 2 ;; esac
+unit=/etc/systemd/system/flyx-fw-early.service
+[ ! -L "$unit" ] || exit 3
+tmp=$(mktemp /etc/systemd/system/.flyx-fw-early.XXXXXX) || exit 4
+printf '%s' "$content" > "$tmp" || { rm -f "$tmp"; exit 4; }
+chmod 644 "$tmp" || { rm -f "$tmp"; exit 4; }
+if [ -f "$unit" ] && cmp -s "$tmp" "$unit"; then
+  rm -f "$tmp"
+else
+  mv -f "$tmp" "$unit" || { rm -f "$tmp"; exit 4; }
+fi
+systemctl daemon-reload || exit 5
+systemctl enable flyx-fw-early.service || exit 6
+exit 0
+"#;
+
+fn fw_early_unit_enabled() -> bool {
+    let Some(mut cmd) = crate::privs::helper_std("systemctl", crate::privs::MASK_NONE)
+    else {
+        return false;
+    };
+    match cmd.args(["is-enabled", "flyx-fw-early.service"]).output() {
+        Ok(out) => matches!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "enabled" | "enabled-runtime"
+        ),
+        Err(_) => false,
+    }
+}
+
+/// Direct unit install for a root agent. Refuses a symlinked
+/// unit path; writes only when content differs.
+fn ensure_fw_early_unit_direct(content: &str) -> bool {
+    if let Ok(meta) = std::fs::symlink_metadata(FW_EARLY_UNIT_PATH) {
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+    }
+    if !std::fs::read_to_string(FW_EARLY_UNIT_PATH).is_ok_and(|cur| cur == content) {
+        if std::fs::write(FW_EARLY_UNIT_PATH, content).is_err() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(
+                FW_EARLY_UNIT_PATH,
+                std::fs::Permissions::from_mode(0o644),
+            );
+        }
+    }
+    for args in [
+        ["daemon-reload"].as_slice(),
+        ["enable", "flyx-fw-early.service"].as_slice(),
+    ] {
+        let Some(mut cmd) = crate::privs::helper_std("systemctl", crate::privs::MASK_NONE)
+        else {
+            return false;
+        };
+        if !cmd.args(args).output().is_ok_and(|o| o.status.success()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Best-effort early-unit install/enable after a successful
+/// upgrade install (in-place, persisted, or staged). Failure
+/// never fails the upgrade — the binary is already replaced —
+/// but is logged, and the firewall probe keeps warning until
+/// the unit is present and enabled.
+fn ensure_fw_early_unit_best_effort() {
+    if systemd_unit().is_none() {
+        return;
+    }
+    let dir = data_dir();
+    let Some(content) = fw_early_unit_content(&dir) else {
+        warn!(data_dir = %dir.display(), "data dir not usable for flyx-fw-early unit; skipping early-unit install");
+        return;
+    };
+    // Already current and enabled: no root helper round-trip.
+    if std::fs::read_to_string(FW_EARLY_UNIT_PATH).is_ok_and(|cur| cur == content)
+        && fw_early_unit_enabled()
+    {
+        return;
+    }
+    // Root-form agent: write directly. Its capability-restricted
+    // unit may lack the CAP_SETUID the root helper needs, but
+    // euid 0 can still write the unit and talk to PID 1.
+    if unsafe { libc::geteuid() } == 0 && ensure_fw_early_unit_direct(&content) {
+        info!("flyx-fw-early.service installed/enabled");
+        return;
+    }
+    match run_root_script_wait(
+        "flyx-fw-early-install",
+        ENSURE_FW_EARLY_SCRIPT,
+        [dir.as_os_str(), std::ffi::OsStr::new(&content)],
+        Duration::from_secs(30),
+    ) {
+        Ok(()) => info!("flyx-fw-early.service installed/enabled"),
+        Err(e) => warn!(%e, "failed to install/enable flyx-fw-early.service; early-boot firewall restore may be missing (probe will warn)"),
+    }
 }
 
 /// Validate and normalize a release version: `v4.1.0` / `4.1.0` /
@@ -1450,6 +1596,7 @@ fn install_binary_file(
     match in_place {
         Ok(bak) => {
             info!(%version, exe = %exe.display(), "agent upgraded in place");
+            ensure_fw_early_unit_best_effort();
             schedule_restart(exe, true, bak);
             Ok(UpgradeOutcome {
                 version: version.to_string(),
@@ -1485,6 +1632,7 @@ fn install_binary_file(
                 match persist_staged_install(&staged, &target) {
                     Ok(bak) => {
                         info!(%version, target = %target.display(), "agent upgrade persisted via systemd-run");
+                        ensure_fw_early_unit_best_effort();
                         schedule_restart(target, true, bak);
                         return Ok(UpgradeOutcome {
                             version: version.to_string(),
@@ -1497,6 +1645,7 @@ fn install_binary_file(
                     }
                 }
             }
+            ensure_fw_early_unit_best_effort();
             schedule_restart(staged.clone(), false, staged_bak);
             Ok(UpgradeOutcome {
                 version: version.to_string(),
@@ -1927,6 +2076,41 @@ mod tests {
         // Failure exits keep their codes and clean up their temp.
         assert!(PERSIST_SCRIPT.contains("rm -f \"$bak_tmp\"; exit 13"));
         assert!(PERSIST_SCRIPT.contains("rm -f \"$tmp\"; exit 14"));
+    }
+
+    #[test]
+    fn fw_early_unit_content_and_ensure_script() {
+        // Default data dir: verbatim embedded unit, carrying
+        // the FW-07 mount ordering.
+        let content = fw_early_unit_content(Path::new("/var/lib/flyx-agent")).unwrap();
+        assert_eq!(content, FW_EARLY_UNIT);
+        for needle in [
+            "After=local-fs.target",
+            "RequiresMountsFor=/var/lib/flyx-agent",
+            "Conflicts=shutdown.target",
+            "Before=network-pre.target shutdown.target",
+            "ConditionPathExists=/var/lib/flyx-agent/firewall-early.nft",
+        ] {
+            assert!(content.contains(needle), "missing {needle}");
+        }
+        // Custom data dir substitutes everywhere, mount
+        // requirement included.
+        let content = fw_early_unit_content(Path::new("/data/flyx")).unwrap();
+        assert!(content.contains("RequiresMountsFor=/data/flyx"), "{content}");
+        assert!(content.contains("ConditionPathExists=/data/flyx/firewall-early.nft"));
+        assert!(!content.contains("/var/lib/flyx-agent"), "{content}");
+        // Hostile / relative data dirs refused.
+        for bad in ["relative/dir", "/data/flyx agent", "/data/$(reboot)", "/data/a;b"] {
+            assert!(fw_early_unit_content(Path::new(bad)).is_none(), "{bad}");
+        }
+        // Ensure script contract: symlink refusal, mktemp
+        // atomic replace, daemon-reload + enable, no $$ temps.
+        assert!(ENSURE_FW_EARLY_SCRIPT.contains("[ ! -L \"$unit\" ]"));
+        assert!(ENSURE_FW_EARLY_SCRIPT
+            .contains("mktemp /etc/systemd/system/.flyx-fw-early.XXXXXX"));
+        assert!(ENSURE_FW_EARLY_SCRIPT.contains("systemctl daemon-reload"));
+        assert!(ENSURE_FW_EARLY_SCRIPT.contains("systemctl enable flyx-fw-early.service"));
+        assert!(!ENSURE_FW_EARLY_SCRIPT.contains("$$"));
     }
 
     #[test]

@@ -1122,12 +1122,37 @@ pub(crate) fn nft_table_absent(msg: &str) -> bool {
 /// not rules; set/limit/counter objects outside chains are ignored.
 /// Live listings print one rule per line, matching the rendered
 /// scripts, so counts are comparable across the two.
+// Remove double-quoted strings from one listing line so
+// braces inside a rule comment (`comment "flyx_fw: a{b"`)
+// cannot corrupt chain brace-depth accounting — an
+// unbalanced `{` in a name used to keep the parser inside
+// the chain forever (self-heal loop / blinded tamper
+// checks), an unbalanced `}` closed it early. Backslash
+// escapes inside quotes are honored.
+fn strip_quoted_strings(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    let mut in_quote = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if in_quote => {
+                let _ = chars.next();
+            }
+            '"' => in_quote = !in_quote,
+            _ if !in_quote => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
 pub(crate) fn chain_rule_counts(text: &str) -> BTreeMap<String, usize> {
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut current: Option<String> = None;
     let mut depth: i32 = 0;
     for raw in text.lines() {
-        let line = raw.trim();
+        let stripped = strip_quoted_strings(raw);
+        let line = stripped.trim();
         if current.is_none() {
             if let Some(rest) = line.strip_prefix("chain ") {
                 let name = rest
@@ -3010,6 +3035,13 @@ mod tests {
         // Forward chain flushed empty beside a healthy input chain.
         let flushed = script.replace("  ct state established,related accept\n }\n}", " }\n}");
         assert!(!listing_matches_expected_script(&flushed, script));
+        // FW-09: braces inside quoted comments (rule names)
+        // must not corrupt depth accounting either way.
+        let braced = "table inet flyx_fw {\n chain input {\n  type filter hook input priority filter + 5; policy drop;\n  tcp dport 22 accept comment \"flyx_fw: a{b\"\n  tcp dport 443 accept comment \"flyx_fw: c}d\"\n  ip saddr { 10.0.0.0/24, 192.168.0.0/24 } tcp dport 8443 accept\n }\n chain forward {\n  type filter hook forward priority filter + 5; policy drop;\n  ct state established,related accept\n }\n}\n";
+        let counts = chain_rule_counts(braced);
+        assert_eq!(counts.get("input"), Some(&3), "{counts:?}");
+        assert_eq!(counts.get("forward"), Some(&1), "{counts:?}");
+        assert!(listing_matches_expected_script_exact(braced, braced));
         assert!(nft_table_absent("Error: No such file or directory"));
         assert!(!nft_table_absent("Error: Operation not permitted"));
     }

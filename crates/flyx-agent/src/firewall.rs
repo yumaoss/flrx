@@ -239,6 +239,8 @@ impl FirewallManager {
             firewalld_active,
             can_takeover_external,
             early_unit_failed,
+            early_unit_enabled,
+            systemd_present,
         ) = tokio::task::spawn_blocking({
             let probe_dir = self.ssh_probe_dir();
             move || {
@@ -272,6 +274,8 @@ impl FirewallManager {
             // before the agent started was fail-open; surface it
             // until the operator resets the unit state.
             let early_unit_failed = systemd_unit_failed("flyx-fw-early");
+            let early_unit_enabled = systemd_unit_enabled("flyx-fw-early");
+            let systemd_present = Path::new("/run/systemd/system").exists();
 
             (
                 ssh_ports,
@@ -289,6 +293,8 @@ impl FirewallManager {
                 firewalld_active,
                 can_takeover,
                 early_unit_failed,
+                early_unit_enabled,
+                systemd_present,
                 )
             }
         })
@@ -304,6 +310,8 @@ impl FirewallManager {
                 false,
                 Vec::new(),
                 Vec::new(),
+                false,
+                false,
                 false,
                 false,
                 false,
@@ -358,6 +366,26 @@ impl FirewallManager {
                 .is_some_and(|p| p.config.enabled)
             && rt.pending.is_none();
         let has_confirmed_state = rt.confirmed_plan.is_some();
+        // FW-08: a confirmed enabled firewall without the
+        // early-boot unit (stock node upgraded in place before
+        // the unit existed, or unit disabled/removed) must be
+        // visible, not silently unprotected at every boot
+        // until the agent starts. Non-systemd hosts are exempt
+        // (no unit could run there).
+        if let Some(msg) = early_unit_missing_warning(
+            rt.confirmed_plan
+                .as_ref()
+                .is_some_and(|p| p.config.enabled),
+            systemd_present,
+            early_unit_enabled,
+            early_unit_failed,
+        ) {
+            if probe_error.is_empty() {
+                probe_error = msg.to_string();
+            } else if !probe_error.contains(msg) {
+                probe_error = format!("{probe_error}; {msg}");
+            }
+        }
         let (pending_confirm, confirm_token, rollback_at_ms, active_config) = match &rt.pending {
             Some(p) => (
                 true,
@@ -1586,22 +1614,39 @@ esac
             self.runtime.lock().await.last_error = msg.clone();
             bail!("{msg}");
         }
-        match std::fs::remove_file(&self.state_path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                let msg = format!(
-                    "flyx_fw 表已删除，但删除持久化状态失败，重启后可能恢复旧规则: {e}"
-                );
-                self.runtime.lock().await.last_error = msg.clone();
-                bail!("{msg}");
+        // Both persisted artifacts must go: the state file
+        // (agent startup restore) AND the early-boot fragment
+        // (flyx-fw-early.service applies it before the agent
+        // starts). Deleting only the state file left a
+        // confirmed drop policy resurrecting at every reboot
+        // after clear/uninstall — with no agent state left to
+        // explain or remove it. Attempt both even if the
+        // first removal fails, then report.
+        let mut remove_error: Option<String> = None;
+        for path in [early_fragment_path(&self.state_path), self.state_path.clone()] {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    if remove_error.is_none() {
+                        remove_error = Some(format!("{}: {e}", path.display()));
+                    }
+                }
             }
+        }
+        if let Some(e) = remove_error {
+            let msg = format!(
+                "flyx_fw 表已删除，但删除持久化状态/开机早期片段失败，重启后可能恢复旧规则: {e}"
+            );
+            self.runtime.lock().await.last_error = msg.clone();
+            bail!("{msg}");
         }
         let mut rt = self.runtime.lock().await;
         if let Some(old) = rt.pending.take() {
             old.abort_handle.abort();
         }
         rt.confirmed_plan = None;
+        rt.reaper_armed = None;
         rt.last_error.clear();
         Ok(())
     }
@@ -2811,8 +2856,9 @@ fn walk_sshd_config_file(
     // segment order is exact inline order. `chunk_in_match`
     // is the Match context at the chunk's first line; an
     // included file inherits conditionality from the include
-    // point as `outer_conditional` (its inner `Match all`
-    // must not restore global判定), and its own Match blocks
+    // point as `outer_conditional` (`Match all` is a Match
+    // block overriding the global section, so an Include
+    // under it is conditional too), and its own Match blocks
     // do not leak back to the parent.
     let mut chunk = String::new();
     let mut chunk_in_match = initial_in_match;
@@ -2849,12 +2895,14 @@ fn walk_sshd_config_file(
                 }
                 chunk_in_match = in_match;
             }
-            Some(("match", value)) => {
+            Some(("match", _value)) => {
                 // Mirror the parser's Match handling for the
-                // include-point context; an invalid Match line
-                // stays in the chunk and the parser marks the
-                // verdict unknown.
-                in_match = !value.trim().trim_matches('"').eq_ignore_ascii_case("all");
+                // include-point context: every Match line,
+                // `Match all` included, opens a Match block
+                // (its keywords override the global section);
+                // an invalid Match line stays in the chunk and
+                // the parser marks the verdict unknown.
+                in_match = true;
                 chunk.push_str(line);
                 chunk.push('\n');
             }
@@ -3385,6 +3433,37 @@ fn systemd_unit_failed(unit: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+fn systemd_unit_enabled(unit: &str) -> bool {
+    let Some(mut cmd) = crate::privs::helper_std("systemctl", crate::privs::MASK_NONE)
+    else {
+        return false;
+    };
+    match cmd.args(["is-enabled", unit]).output() {
+        Ok(out) => matches!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "enabled" | "enabled-runtime"
+        ),
+        Err(_) => false,
+    }
+}
+
+/// FW-08 probe warning for a confirmed enabled firewall
+/// whose early-boot unit is not enabled (missing, disabled,
+/// or masked) on a systemd host. A failed unit already has
+/// its own, more specific warning.
+fn early_unit_missing_warning(
+    confirmed_enabled: bool,
+    systemd_present: bool,
+    early_unit_enabled: bool,
+    early_unit_failed: bool,
+) -> Option<&'static str> {
+    if confirmed_enabled && systemd_present && !early_unit_enabled && !early_unit_failed {
+        Some("已确认开启宿主机防火墙，但开机早期恢复单元 flyx-fw-early 未安装/未启用，开机至 agent 启动窗口无早期规则保护（当前表由 agent 恢复/对账兜底；升级 agent 会自动补装，或重跑安装脚本）")
+    } else {
+        None
+    }
+}
+
 fn systemd_unit_active(unit: &str) -> bool {
     let Some(mut cmd) = crate::privs::helper_std("systemctl", crate::privs::MASK_NONE) else {
         return false;
@@ -3891,6 +3970,26 @@ mod tests {
             Some(true),
             "{out:?}"
         );
+        // Include under `Match all` in the main file (FW-30):
+        // Match all overrides the global section, so the
+        // included password enable must not be discarded as
+        // a later global duplicate.
+        std::fs::write(
+            drop.join("match-all.conf"),
+            "PasswordAuthentication yes\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &main,
+            format!(
+                "PasswordAuthentication no\nKbdInteractiveAuthentication no\nMatch all\nInclude {}\n",
+                drop.join("match-all.conf").display()
+            ),
+        )
+        .unwrap();
+        let out = walk(&main);
+        assert!(out.match_password_enabled, "{out:?}");
+        assert_eq!(out.auth.unwrap().password_authentication, Some(true));
         // Malformed glob / unbalanced quote: undeterminable.
         for include in [
             format!("Include {}/[0-9.conf\n", drop.display()),
@@ -4324,6 +4423,7 @@ Match User backup
         let mgr = FirewallManager::with_executor(&dir, fake.clone());
         apply_and_confirm(&mgr, enabled_plan(52021, true)).await;
         assert!(dir.join("firewall-state.json").exists());
+        assert!(dir.join("firewall-early.nft").exists());
 
         *fake.fail_next.lock().unwrap() = Some("nft: Operation not permitted".into());
         assert!(mgr.clear().await.is_err(), "delete failure must surface");
@@ -4331,13 +4431,34 @@ Match User backup
             dir.join("firewall-state.json").exists(),
             "state must survive a failed clear so the table is not forgotten"
         );
+        assert!(dir.join("firewall-early.nft").exists());
         let probe = mgr.probe_host().await;
         assert!(probe.confirmed && probe.table_active);
         assert!(probe.last_error.contains("删除 flyx_fw"));
 
+        // FW-01: a successful clear removes BOTH persisted
+        // artifacts (state + early-boot fragment) and disarms
+        // the temporary-port reaper, so nothing resurrects
+        // the deleted drop policy at reboot.
+        mgr.runtime.lock().await.reaper_armed =
+            Some(("gen".to_string(), i64::MAX));
         mgr.clear().await.unwrap();
         assert!(!dir.join("firewall-state.json").exists());
+        assert!(!dir.join("firewall-early.nft").exists());
+        assert!(mgr.runtime.lock().await.reaper_armed.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn early_unit_missing_warning_matrix() {
+        // Confirmed + systemd + not enabled -> warn.
+        assert!(early_unit_missing_warning(true, true, false, false).is_some());
+        // Enabled, failed (own warning), unconfirmed, and
+        // non-systemd hosts stay quiet.
+        assert!(early_unit_missing_warning(true, true, true, false).is_none());
+        assert!(early_unit_missing_warning(true, true, false, true).is_none());
+        assert!(early_unit_missing_warning(false, true, false, false).is_none());
+        assert!(early_unit_missing_warning(true, false, false, false).is_none());
     }
 
     #[tokio::test]
