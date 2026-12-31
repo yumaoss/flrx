@@ -73,6 +73,14 @@ fn kernel_control_action_valid(action: &str) -> bool {
     matches!(action, "start" | "stop" | "restart" | "remove" | "uninstall")
 }
 
+/// Kernel start/stop/restart/remove changes the managed-port
+/// set (collect joins enabled kernels only), so the confirmed
+/// firewall must re-sync or stopped/removed inbounds stay
+/// auto-allowed and started ones stay dropped (FW-24).
+fn kernel_action_triggers_firewall_sync(action: &str) -> bool {
+    matches!(action, "start" | "stop" | "restart" | "remove" | "uninstall")
+}
+
 /// inboundCount comes from one GROUP BY subquery joined in, not a
 /// COUNT(*) per kernel row (N+1 on the kernel page).
 const KERNEL_LIST_SQL_ALL: &str =
@@ -1147,6 +1155,13 @@ pub async fn kernel_control(
         if let Err(e) = delete_result {
             return err_code(-2, e);
         }
+        // Panel records are gone: managed ports of this kernel
+        // must leave the firewall even if agent-side removal
+        // reported an error (FW-24).
+        crate::routes::firewall::spawn_sync_node_firewall_if_confirmed(
+            state.clone(),
+            node_id,
+        );
         return ok_with_sync_error(json!({ "id": id, "removed": true }), sync_error);
     }
 
@@ -1204,7 +1219,15 @@ pub async fn kernel_control(
                 }
             })();
             match persisted {
-                Ok(()) => ok(data),
+                Ok(()) => {
+                    if kernel_action_triggers_firewall_sync(&action) {
+                        crate::routes::firewall::spawn_sync_node_firewall_if_confirmed(
+                            state.clone(),
+                            node_id,
+                        );
+                    }
+                    ok(data)
+                }
                 Err(e) => ok_with_sync_error(
                     data,
                     Some(format!("节点已执行 {action}，但{e}（重启后状态可能回退）")),
@@ -6899,9 +6922,11 @@ mod tests {
     fn kernel_control_params_and_admin_guard() {
         for ok in ["start", "stop", "restart", "remove", "uninstall"] {
             assert!(kernel_control_action_valid(ok), "{ok}");
+            assert!(kernel_action_triggers_firewall_sync(ok), "{ok}");
         }
         for bad in ["", "kill", "logs", "start;rm", "START"] {
             assert!(!kernel_control_action_valid(bad), "{bad}");
+            assert!(!kernel_action_triggers_firewall_sync(bad), "{bad}");
         }
         let admin = Some(Extension(AuthUser {
             user_id: 1,

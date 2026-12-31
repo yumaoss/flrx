@@ -24,6 +24,8 @@ use tracing::warn;
 
 #[derive(Debug, Clone)]
 struct StoredFirewallRow {
+    /// False when no node_firewall row exists yet (defaults).
+    exists: bool,
     enabled: bool,
     confirmed: bool,
     config: FirewallConfig,
@@ -68,6 +70,18 @@ fn parse_warning_acks(raw: &str) -> Vec<WarningAck> {
 
 fn parse_warning_snapshot(raw: &str) -> Vec<FirewallWarning> {
     serde_json::from_str(raw).unwrap_or_default()
+}
+
+/// `None` = no snapshot stored (legacy row, empty/invalid);
+/// `Some(vec)` = snapshot taken, possibly explicitly empty
+/// (`"[]"`) — an explicit empty snapshot supersedes legacy
+/// warning segments and must not fall back to counting them
+/// (FW-48).
+fn parse_warning_snapshot_opt(raw: &str) -> Option<Vec<FirewallWarning>> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    serde_json::from_str(raw).ok()
 }
 
 fn warning_is_acked(warning: &FirewallWarning, acks: &[WarningAck]) -> bool {
@@ -704,15 +718,14 @@ pub fn firewall_badge_state(
     warning_acks_json: &str,
 ) -> (bool, bool, usize, String) {
     let (errors, legacy_warnings, _notices) = partition_firewall_segments(last_error);
-    let snapshot = parse_warning_snapshot(last_warnings_json);
+    let snapshot = parse_warning_snapshot_opt(last_warnings_json);
     let acks = parse_warning_acks(warning_acks_json);
-    let unacked = if snapshot.is_empty() {
-        legacy_warnings.len()
-    } else {
-        snapshot
+    let unacked = match &snapshot {
+        None => legacy_warnings.len(),
+        Some(snapshot) => snapshot
             .iter()
             .filter(|w| !warning_is_acked(w, &acks))
-            .count()
+            .count(),
     };
     let has_error = !errors.is_empty();
     (
@@ -762,8 +775,8 @@ pub fn firewall_badge_state_for_enabled(
     // the snapshot had already superseded. Only pass the
     // cleaned last_error through when the original row had
     // no snapshot at all (true legacy row).
-    if parse_warning_snapshot(last_warnings_json).is_empty() {
-        firewall_badge_state(&cleaned_error, &snapshot_json, warning_acks_json)
+    if parse_warning_snapshot_opt(last_warnings_json).is_none() {
+        firewall_badge_state(&cleaned_error, "", warning_acks_json)
     } else {
         let (badge, has_error, unacked, _) =
             firewall_badge_state("", &snapshot_json, warning_acks_json);
@@ -861,6 +874,7 @@ fn load_firewall_row(conn: &Connection, node_id: i64) -> Result<StoredFirewallRo
     )) = row
     else {
         return Ok(StoredFirewallRow {
+            exists: false,
             enabled: false,
             confirmed: false,
             config: FirewallConfig::default(),
@@ -887,6 +901,7 @@ fn load_firewall_row(conn: &Connection, node_id: i64) -> Result<StoredFirewallRo
         serde_json::from_str::<FirewallConfig>(&pending_json).ok()
     };
     Ok(StoredFirewallRow {
+        exists: true,
         enabled: enabled != 0,
         confirmed: confirmed != 0,
         config,
@@ -1351,10 +1366,43 @@ fn merge_preserved_notices(warning: String, existing_last_error: &str) -> String
 /// auto-allow (unknown protocol or invalid Mieru transport type:
 /// render would fail the sync, opening a guessed protocol would
 /// only widen the surface).
+/// ShadowTLS wrapper detection for a Shadowsocks inbound:
+/// `security.type = shadowtls|shadow-tls`, or a SIP003 plugin
+/// spelling in settings (`plugin` / `pluginOpts` /
+/// `pluginRaw` naming shadow-tls).
+fn shadowsocks_shadowtls_wrapped(settings: &Value, security_json: &str) -> bool {
+    let security = serde_json::from_str::<Value>(security_json).unwrap_or(Value::Null);
+    let sec_type = security
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(sec_type.as_str(), "shadowtls" | "shadow-tls") {
+        return true;
+    }
+    for key in ["plugin", "pluginOpts", "pluginRaw", "plugin_opts", "plugin_raw"] {
+        if let Some(raw) = settings.get(key).and_then(|v| v.as_str()) {
+            let raw = raw.trim().to_ascii_lowercase();
+            // plugin name is the first token before ';'/'='/' '
+            let name = raw
+                .split([';', '=', ' ', '\t'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            if matches!(name, "shadowtls" | "shadow-tls") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn inbound_protocol_transport_kind(
     protocol: &str,
     transport_json: &str,
     settings_json: &str,
+    security_json: &str,
 ) -> Option<&'static str> {
     let proto = protocol.trim().to_ascii_lowercase();
     let proto = match proto.as_str() {
@@ -1391,6 +1439,13 @@ fn inbound_protocol_transport_kind(
             }
         }
         "shadowsocks" | "socks" | "snell" => {
+            // ShadowTLS-wrapped Shadowsocks (FW-29): the outer
+            // ShadowTLS listener is TCP only, so auto-allowing
+            // UDP beside it is pure extra surface regardless of
+            // settings.udp (UDP relay rides inside the tunnel).
+            if proto == "shadowsocks" && shadowsocks_shadowtls_wrapped(&settings, security_json) {
+                return Some("tcp");
+            }
             // These really do listen on UDP beside TCP for UDP
             // relay (same port), gated by settings.udp.
             if setting_bool_value(settings.get("udp")).unwrap_or(true) {
@@ -1750,7 +1805,7 @@ pub fn collect_managed_ports_for_node(
             // (direct clients cannot speak it), same口径 as
             // subscriptions.
             let relay_only = relay_only_flag || accept_pp;
-            let kind = inbound_protocol_transport_kind(&proto, &transport, &settings);
+            let kind = inbound_protocol_transport_kind(&proto, &transport, &settings, &security);
             let public_listen = inbound_listen_is_public(&proto, &listen, &settings);
             let listen_addrs = managed_listen_addrs(&proto, &listen, &settings);
             if public_listen && mux_port == 0 && (1..=65535).contains(&port) {
@@ -2016,6 +2071,24 @@ fn merge_firewall_last_errors(parts: &[&str]) -> String {
     out.join("；")
 }
 
+/// Actual panel listen port from `SERVER_ADDR` (FW-25): the
+/// sensitive-port subtraction/warnings must cover the port the
+/// panel really listens on, not only the 6365 default. Handles
+/// `127.0.0.1:7000`, `[::1]:7000`, `:7000`, `host:7000`;
+/// unparseable falls back to the default.
+fn panel_port_of(addr: &str) -> u16 {
+    let addr = addr.trim();
+    let port_part = if let Some(rest) = addr.strip_prefix('[') {
+        rest.split_once("]:").map(|(_, p)| p)
+    } else {
+        addr.rsplit_once(':').map(|(_, p)| p)
+    };
+    port_part
+        .and_then(|p| p.trim().parse::<u16>().ok())
+        .filter(|p| *p != 0)
+        .unwrap_or(flyx_common::firewall::PANEL_PORT)
+}
+
 fn build_plan_from_config(
     conn: &Connection,
     node_id: i64,
@@ -2023,6 +2096,7 @@ fn build_plan_from_config(
     require_confirm: bool,
     confirm_timeout_secs: u64,
     allow_ssh_lockout: bool,
+    panel_port: u16,
 ) -> Result<(
     FirewallPlan,
     Vec<FirewallManagedPort>,
@@ -2047,6 +2121,7 @@ fn build_plan_from_config(
             .clamp(MIN_CONFIRM_TIMEOUT_SECS, MAX_CONFIRM_TIMEOUT_SECS),
         allow_ssh_lockout,
         ssh_ports: Vec::new(),
+        panel_port,
     };
     // Standing risk warnings (accept policies, Docker
     // standard, ACME permanent 80, ...) are NOT merged into
@@ -2102,7 +2177,25 @@ fn old_agent_firewall_gate(
         .managed_ports
         .iter()
         .any(|mp| !mp.listen_addrs.is_empty());
-    if !restricted_temp && !narrowed {
+    // FW-25: an old agent also lacks sensitive-port
+    // subtraction, so a managed TCP range overlapping SSH /
+    // panel / stats ports degrades even with empty
+    // listen_addrs (the range would reopen those services).
+    let sensitive = flyx_common::firewall::sensitive_tcp_ports_with_panel(
+        &plan.ssh_ports,
+        plan.panel_port(),
+    );
+    let sensitive_overlap = plan.managed_ports.iter().any(|mp| {
+        matches!(mp.protocol.as_str(), "tcp" | "both")
+            && flyx_common::firewall::parse_port_expr(&mp.port)
+                .map(|ranges| {
+                    ranges.iter().any(|r| {
+                        sensitive.iter().any(|p| r.start <= *p && *p <= r.end)
+                    })
+                })
+                .unwrap_or(false)
+    });
+    if !restricted_temp && !narrowed && !sensitive_overlap {
         return (None, None);
     }
     let agent_version: String = conn
@@ -2144,7 +2237,7 @@ fn old_agent_firewall_gate(
     (
         None,
         Some(format!(
-            "{who}，入站监听地址收窄（listenAddrs）与 SSH 端口自动剔除不生效，自动放行将按全部接口/未剔除形态下发；请升级 agent 到 {panel_label}"
+            "{who}，入站监听地址收窄（listenAddrs）与敏感端口（SSH/面板/stats）自动剔除不生效，自动放行将按全部接口/未剔除形态下发，可能重新放行敏感服务；请升级 agent 到 {panel_label}"
         )),
     )
 }
@@ -2375,7 +2468,7 @@ pub async fn sync_node_firewall_if_confirmed(
                     "有待确认的防火墙变更，后台同步跳过（不覆盖交互变更）".into(),
                 ));
             }
-            let (plan, _, _, _, source_warnings) = build_plan_from_config(
+            let (mut plan, _, _, _, source_warnings) = build_plan_from_config(
                 &conn,
                 node_id,
                 &row.config,
@@ -2383,6 +2476,7 @@ pub async fn sync_node_firewall_if_confirmed(
                 DEFAULT_CONFIRM_TIMEOUT_SECS,
                 // Background sync never carries the SSH-lockout waiver.
                 false,
+                panel_port_of(&state.cfg.addr),
             )?;
             Ok(Ok((
                 plan,
@@ -2476,6 +2570,7 @@ pub async fn sync_node_firewall_if_confirmed(
                                     false,
                                     DEFAULT_CONFIRM_TIMEOUT_SECS,
                                     false,
+                                    panel_port_of(&state.cfg.addr),
                                 )
                             {
                                 plan = adopted_plan;
@@ -2495,6 +2590,12 @@ pub async fn sync_node_firewall_if_confirmed(
                 resolve_ssh_auth_state(&ssh_confirmation, probe.as_ref(), &plan.config);
             ssh_key_only = ssh_state.is_key_only();
             ssh_probe_known = probe.is_some();
+            // FW-29: panel-side render/warnings/gate must use
+            // the probed SSH ports the agent will subtract,
+            // not the empty build-time placeholder.
+            if let Some(p) = &probe {
+                plan.ssh_ports = p.ssh_ports.clone();
+            }
             if ssh_key_only {
                 source_warnings = filter_ssh_any_source_warnings(source_warnings);
             }
@@ -2891,12 +2992,18 @@ pub fn firewall_last_error_is_failure(last_error: &str) -> bool {
 /// `pending_expires_at + 5s` grace.
 fn reconcile_candidate_ids(conn: &Connection, now: i64) -> Vec<i64> {
     let Ok(mut stmt) = conn.prepare(
+        // FW-26: prefilter to rows that can be due (failing
+        // retry needs updated_time < now-5min, stale needs
+        // < now-30min; the 5-minute bound is the superset)
+        // and take the oldest first, so >200 recent rows can
+        // never starve the oldest due node out of the window.
         "SELECT node_id, COALESCE(last_error, ''), updated_time FROM node_firewall
          WHERE enabled = 1 AND confirmed = 1
+           AND updated_time < ?1 - 300000
            AND (COALESCE(pending_config_json, '') = ''
                 OR (COALESCE(pending_expires_at, 0) > 0
                     AND pending_expires_at + 5000 < ?1))
-         ORDER BY node_id ASC LIMIT 200",
+         ORDER BY updated_time ASC, node_id ASC LIMIT 200",
     ) else {
         return Vec::new();
     };
@@ -2926,6 +3033,29 @@ fn reconcile_candidate_ids(conn: &Connection, now: i64) -> Vec<i64> {
 /// skipped inside the sync; pending interactive changes are
 /// never trampled.
 pub async fn reconcile_confirmed_firewalls(state: &AppState) {
+    // Single-flight (FW-26): a slow round (offline nodes
+    // burning probe timeouts) must not stack overlapping
+    // rounds from the periodic job.
+    static RUNNING: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if RUNNING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return;
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let _guard = Guard;
     let now = Utc::now().timestamp_millis();
     let ids: Vec<i64> = {
         let Ok(conn) = state.db.get() else { return };
@@ -2979,6 +3109,7 @@ pub async fn node_firewall_get(
                 false,
                 DEFAULT_CONFIRM_TIMEOUT_SECS,
                 true,
+                panel_port_of(&state.cfg.addr),
             ) {
                 Ok(v) => v,
                 Err(e) => return err_code(-2, format!("构建防火墙计划失败: {e}")),
@@ -3066,8 +3197,10 @@ pub async fn node_firewall_get(
                                 false,
                                 DEFAULT_CONFIRM_TIMEOUT_SECS,
                                 true,
+                                panel_port_of(&state.cfg.addr),
                             )
-                            .and_then(|(plan, _, _, _, _)| {
+                            .and_then(|(mut plan, _, _, _, _)| {
+                                plan.ssh_ports = p.ssh_ports.clone();
                                 render_firewall_script(&plan).map_err(anyhow::Error::msg)
                             })
                             .map(|s| (sha256_hex(s.as_bytes()), s))
@@ -3150,17 +3283,26 @@ pub async fn node_firewall_get(
             ssh_state,
             &ssh_confirmation,
         );
-        if let Ok((plan, _, _, _, source_warnings)) = build_plan_from_config(
+        if let Ok((mut plan, _, _, _, source_warnings)) = build_plan_from_config(
             &conn,
             node_id,
             &cfg_for_ssh_state,
             false,
             DEFAULT_CONFIRM_TIMEOUT_SECS,
             true,
+            panel_port_of(&state.cfg.addr),
         ) {
             unresolved_errors = source_warnings;
             let ssh_ports: Vec<u16> =
                 probe.as_ref().map(|p| p.ssh_ports.clone()).unwrap_or_default();
+            plan.ssh_ports = ssh_ports.clone();
+            // Preview script rebuilt with probed SSH ports so
+            // it matches what the agent renders (FW-29).
+            if probe.is_some() {
+                if let Ok(script) = render_firewall_script(&plan) {
+                    effective_preview = script;
+                }
+            }
             let mut computed =
                 compute_structured_warnings(&conn, node_id, &plan, &ssh_ports, ssh_state);
             // Recompute old-agent degradation here too: a GET
@@ -3332,6 +3474,7 @@ pub async fn node_firewall_preview(
             return err_msg("服务器不存在");
         }
         let row = load_firewall_row(&conn, node_id).unwrap_or(StoredFirewallRow {
+            exists: false,
             enabled: false,
             confirmed: false,
             config: FirewallConfig::default(),
@@ -3351,6 +3494,7 @@ pub async fn node_firewall_preview(
             true,
             DEFAULT_CONFIRM_TIMEOUT_SECS,
             false,
+            panel_port_of(&state.cfg.addr),
         ) {
             Ok((plan, managed, forwards, nodes, warnings)) => {
                 (plan, managed, forwards, nodes, warnings, confirmation, warning_acks)
@@ -3489,17 +3633,21 @@ pub async fn node_firewall_apply(
         if !node_exists(&conn, node_id) {
             return err_msg("服务器不存在");
         }
-        let (plan, _, _, _, source_warnings) = match build_plan_from_config(
+        let (mut plan, _, _, _, source_warnings) = match build_plan_from_config(
             &conn,
             node_id,
             &cfg,
             require_confirm,
             timeout_secs,
             allow_ssh_lockout,
+            panel_port_of(&state.cfg.addr),
         ) {
             Ok(v) => v,
             Err(e) => return err_code(-2, format!("构建防火墙计划失败: {e}")),
         };
+        if let Some(p) = &ssh_probe {
+            plan.ssh_ports = p.ssh_ports.clone();
+        }
         // Old-agent gate before dispatch: a restricted temporary
         // opening must never reach an agent that would widen it.
         let (refuse, degrade) =
@@ -4052,8 +4200,11 @@ pub async fn node_firewall_confirm(
             let confirm_ssh_key_only = confirm_ssh_state.is_key_only();
             let mut confirm_warnings_computed = false;
             let (hash, confirm_warning) =
-                match build_plan_from_config(&conn, node_id, &confirmed_cfg, false, 60, false) {
-                    Ok((plan, _, _, _, source_warnings)) => {
+                match build_plan_from_config(&conn, node_id, &confirmed_cfg, false, 60, false, panel_port_of(&state.cfg.addr)) {
+                    Ok((mut plan, _, _, _, source_warnings)) => {
+                        if let Some(p) = &confirm_probe {
+                            plan.ssh_ports = p.ssh_ports.clone();
+                        }
                         let hash = flyx_common::firewall::render_firewall_script(&plan)
                             .map(|script| sha256_hex(script.as_bytes()))
                             .unwrap_or_default();
@@ -4400,6 +4551,7 @@ fn refresh_warning_snapshot_after_ssh_state_change(
     conn: &Connection,
     node_id: i64,
     panel_version: &str,
+    panel_port: u16,
     row: &StoredFirewallRow,
     cfg: &FirewallConfig,
     probe: Option<&FirewallHostProbe>,
@@ -4411,16 +4563,18 @@ fn refresh_warning_snapshot_after_ssh_state_change(
     if !firewall_configs_match(cfg, &row.config) {
         return None;
     }
-    let (plan, _, _, _, _) = build_plan_from_config(
+    let (mut plan, _, _, _, _) = build_plan_from_config(
         conn,
         node_id,
         &row.config,
         false,
         DEFAULT_CONFIRM_TIMEOUT_SECS,
         true,
+        panel_port,
     )
     .ok()?;
     let ssh_ports: Vec<u16> = probe.map(|p| p.ssh_ports.clone()).unwrap_or_default();
+    plan.ssh_ports = ssh_ports.clone();
     let mut computed =
         compute_structured_warnings(conn, node_id, &plan, &ssh_ports, ssh_state);
     let (_refuse, degrade) = old_agent_firewall_gate(conn, node_id, panel_version, &plan);
@@ -4518,6 +4672,7 @@ pub async fn node_firewall_ssh_key_login_confirm(
                 &conn,
                 node_id,
                 &state.cfg.version,
+                panel_port_of(&state.cfg.addr),
                 &row,
                 &cfg,
                 probe.as_ref(),
@@ -4554,6 +4709,7 @@ pub async fn node_firewall_ssh_key_login_confirm(
                     &conn,
                     node_id,
                     &state.cfg.version,
+                    panel_port_of(&state.cfg.addr),
                     &row,
                     &cfg,
                     Some(&probe),
@@ -4579,6 +4735,7 @@ pub async fn node_firewall_ssh_key_login_confirm(
                     &conn,
                     node_id,
                     &state.cfg.version,
+                    panel_port_of(&state.cfg.addr),
                     &row,
                     &cfg,
                     Some(&probe),
@@ -4595,6 +4752,7 @@ pub async fn node_firewall_ssh_key_login_confirm(
                     &conn,
                     node_id,
                     &state.cfg.version,
+                    panel_port_of(&state.cfg.addr),
                     &row,
                     &cfg,
                     Some(&probe),
@@ -4640,7 +4798,6 @@ pub async fn node_firewall_ssh_key_login_confirm(
          VALUES (?1, 0, 0, '{}', '', 0, '', ?2, ?3, 1, ?4, ?5, ?3)
          ON CONFLICT(node_id) DO UPDATE SET
             last_error = excluded.last_error,
-            updated_time = excluded.updated_time,
             ssh_key_login_confirmed = 1,
             ssh_key_login_confirmed_ports = excluded.ssh_key_login_confirmed_ports,
             ssh_key_login_confirmed_fingerprint = excluded.ssh_key_login_confirmed_fingerprint,
@@ -4664,6 +4821,7 @@ pub async fn node_firewall_ssh_key_login_confirm(
         &conn,
         node_id,
         &state.cfg.version,
+        panel_port_of(&state.cfg.addr),
         &row,
         &cfg,
         Some(&probe),
@@ -4744,10 +4902,12 @@ pub async fn node_firewall_warning_ack(
             false,
             DEFAULT_CONFIRM_TIMEOUT_SECS,
             true,
+            panel_port_of(&state.cfg.addr),
         ) {
-            Ok((plan, _, _, _, _)) => {
+            Ok((mut plan, _, _, _, _)) => {
                 let ssh_ports: Vec<u16> =
                     probe.as_ref().map(|p| p.ssh_ports.clone()).unwrap_or_default();
+                plan.ssh_ports = ssh_ports.clone();
                 let mut computed =
                     compute_structured_warnings(&conn, node_id, &plan, &ssh_ports, ssh_state);
                 let (_refuse, degrade) =
@@ -4799,6 +4959,13 @@ pub async fn node_firewall_warning_ack(
         acks.retain(|a| !(a.kind == kind && a.fingerprint == fingerprint));
     }
 
+    // Un-acknowledging on a node with no firewall row is a
+    // no-op: do not insert an empty unconfigured row (FW-48).
+    if !acked && !row.exists {
+        return ok(json!({
+            "warnings": warnings_json(&structured_warnings, &acks),
+        }));
+    }
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
     };
@@ -4809,8 +4976,7 @@ pub async fn node_firewall_warning_ack(
         "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, pending_config_json, pending_expires_at, last_applied_hash, last_error, updated_time, warning_acks_json)
          VALUES (?1, 0, 0, '{}', '', 0, '', '', ?3, ?2)
          ON CONFLICT(node_id) DO UPDATE SET
-            warning_acks_json = excluded.warning_acks_json,
-            updated_time = excluded.updated_time",
+            warning_acks_json = excluded.warning_acks_json",
         params![node_id, acks_json, Utc::now().timestamp_millis()],
     ) {
         return err_code(-2, format!("保存已知悉确认失败: {e}"));
@@ -4900,7 +5066,7 @@ mod tests {
             ..Default::default()
         };
         let (plan, managed, _, _, _) =
-            build_plan_from_config(&conn, 2, &cfg, true, 60, false).unwrap();
+            build_plan_from_config(&conn, 2, &cfg, true, 60, false, 6365).unwrap();
         assert_eq!(
             plan.config.rules[0].resolved_sources,
             vec!["1.2.3.4", "2001:db8::1", "5.6.7.8"]
@@ -5309,7 +5475,7 @@ mod tests {
             ..Default::default()
         };
         let (plan, _, _, _, source_warnings) =
-            build_plan_from_config(&conn, 2, &cfg, true, 60, false).unwrap();
+            build_plan_from_config(&conn, 2, &cfg, true, 60, false, 6365).unwrap();
         // Risk warnings no longer ride source_warnings.
         assert!(source_warnings.is_empty(), "{source_warnings:?}");
         let warnings =
@@ -5339,7 +5505,7 @@ mod tests {
         )
         .unwrap();
         let (plan2, _, _, _, _) =
-            build_plan_from_config(&conn, 2, &cfg, true, 60, false).unwrap();
+            build_plan_from_config(&conn, 2, &cfg, true, 60, false, 6365).unwrap();
         let warnings2 =
             compute_structured_warnings(&conn, 2, &plan2, &[52021], SshAuthState::Unknown);
         assert_ne!(
@@ -5424,51 +5590,51 @@ mod tests {
     fn inbound_protocol_transport_kind_respects_udp_mieru_and_naive_quic() {
         // TCP+UDP protocols respect settings.udp spellings (render
         // setting_bool: bool / 0/1 / yes/no/on/off strings).
-        assert_eq!(inbound_protocol_transport_kind("shadowsocks", "{}", "{}"), Some("both"));
-        assert_eq!(inbound_protocol_transport_kind("shadowsocks", "{}", r#"{"udp":true}"#), Some("both"));
-        assert_eq!(inbound_protocol_transport_kind("shadowsocks", "{}", r#"{"udp":false}"#), Some("tcp"));
-        assert_eq!(inbound_protocol_transport_kind("socks", "{}", r#"{"udp":"false"}"#), Some("tcp"));
-        assert_eq!(inbound_protocol_transport_kind("socks", "{}", r#"{"udp":"no"}"#), Some("tcp"));
-        assert_eq!(inbound_protocol_transport_kind("socks", "{}", r#"{"udp":"off"}"#), Some("tcp"));
-        assert_eq!(inbound_protocol_transport_kind("socks", "{}", r#"{"udp":0}"#), Some("tcp"));
+        assert_eq!(inbound_protocol_transport_kind("shadowsocks", "{}", "{}", "{}"), Some("both"));
+        assert_eq!(inbound_protocol_transport_kind("shadowsocks", "{}", r#"{"udp":true}"#, "{}"), Some("both"));
+        assert_eq!(inbound_protocol_transport_kind("shadowsocks", "{}", r#"{"udp":false}"#, "{}"), Some("tcp"));
+        assert_eq!(inbound_protocol_transport_kind("socks", "{}", r#"{"udp":"false"}"#, "{}"), Some("tcp"));
+        assert_eq!(inbound_protocol_transport_kind("socks", "{}", r#"{"udp":"no"}"#, "{}"), Some("tcp"));
+        assert_eq!(inbound_protocol_transport_kind("socks", "{}", r#"{"udp":"off"}"#, "{}"), Some("tcp"));
+        assert_eq!(inbound_protocol_transport_kind("socks", "{}", r#"{"udp":0}"#, "{}"), Some("tcp"));
         // vless/vmess/trojan precise by transport: stream
         // transports are TCP-only regardless of settings.udp
         // (UDP relay inside the tunnel), kcp/quic UDP-only,
         // unknown transport fails closed.
-        assert_eq!(inbound_protocol_transport_kind("vless", "{}", "{}"), Some("tcp"));
-        assert_eq!(inbound_protocol_transport_kind("vless", r#"{"type":"ws"}"#, r#"{"udp":true}"#), Some("tcp"));
-        assert_eq!(inbound_protocol_transport_kind("vmess", r#"{"type":"grpc"}"#, "{}"), Some("tcp"));
-        assert_eq!(inbound_protocol_transport_kind("trojan", r#"{"type":"xhttp"}"#, "{}"), Some("tcp"));
-        assert_eq!(inbound_protocol_transport_kind("vless", r#"{"type":"kcp"}"#, "{}"), Some("udp"));
-        assert_eq!(inbound_protocol_transport_kind("trojan", r#"{"type":"quic"}"#, "{}"), Some("udp"));
-        assert_eq!(inbound_protocol_transport_kind("vless", r#"{"type":"sctp"}"#, "{}"), None);
-        assert_eq!(inbound_protocol_transport_kind("snell", "{}", "{}"), Some("both"));
-        assert_eq!(inbound_protocol_transport_kind("snell", "{}", r#"{"udp":false}"#), Some("tcp"));
+        assert_eq!(inbound_protocol_transport_kind("vless", "{}", "{}", "{}"), Some("tcp"));
+        assert_eq!(inbound_protocol_transport_kind("vless", r#"{"type":"ws"}"#, r#"{"udp":true}"#, "{}"), Some("tcp"));
+        assert_eq!(inbound_protocol_transport_kind("vmess", r#"{"type":"grpc"}"#, "{}", "{}"), Some("tcp"));
+        assert_eq!(inbound_protocol_transport_kind("trojan", r#"{"type":"xhttp"}"#, "{}", "{}"), Some("tcp"));
+        assert_eq!(inbound_protocol_transport_kind("vless", r#"{"type":"kcp"}"#, "{}", "{}"), Some("udp"));
+        assert_eq!(inbound_protocol_transport_kind("trojan", r#"{"type":"quic"}"#, "{}", "{}"), Some("udp"));
+        assert_eq!(inbound_protocol_transport_kind("vless", r#"{"type":"sctp"}"#, "{}", "{}"), None);
+        assert_eq!(inbound_protocol_transport_kind("snell", "{}", "{}", "{}"), Some("both"));
+        assert_eq!(inbound_protocol_transport_kind("snell", "{}", r#"{"udp":false}"#, "{}"), Some("tcp"));
         // mixed is TCP in render's inbound_network.
-        assert_eq!(inbound_protocol_transport_kind("mixed", "{}", "{}"), Some("tcp"));
-        assert_eq!(inbound_protocol_transport_kind("anytls", "{}", "{}"), Some("tcp"));
-        assert_eq!(inbound_protocol_transport_kind("hy2", "{}", "{}"), Some("udp"));
-        assert_eq!(inbound_protocol_transport_kind("unknownproto", "{}", "{}"), None);
+        assert_eq!(inbound_protocol_transport_kind("mixed", "{}", "{}", "{}"), Some("tcp"));
+        assert_eq!(inbound_protocol_transport_kind("anytls", "{}", "{}", "{}"), Some("tcp"));
+        assert_eq!(inbound_protocol_transport_kind("hy2", "{}", "{}", "{}"), Some("udp"));
+        assert_eq!(inbound_protocol_transport_kind("unknownproto", "{}", "{}", "{}"), None);
 
         // mieru: transport.type wins, blank falls back to settings
         // aliases, invalid type fails closed.
-        assert_eq!(inbound_protocol_transport_kind("mieru", r#"{"type":"TCP"}"#, "{}"), Some("tcp"));
-        assert_eq!(inbound_protocol_transport_kind("mieru", r#"{"type":"udp"}"#, r#"{"transport":"TCP"}"#), Some("udp"));
-        assert_eq!(inbound_protocol_transport_kind("mieru", "{}", r#"{"transport":"TCP"}"#), Some("tcp"));
-        assert_eq!(inbound_protocol_transport_kind("mieru", "{}", r#"{"transport":"UDP"}"#), Some("udp"));
-        assert_eq!(inbound_protocol_transport_kind("mieru", r#"{"type":""}"#, r#"{"mieruTransport":"UDP"}"#), Some("udp"));
-        assert_eq!(inbound_protocol_transport_kind("mieru", r#"{"type":"sctp"}"#, r#"{"transport":"UDP"}"#), None);
-        assert_eq!(inbound_protocol_transport_kind("mieru", "{}", "{}"), Some("tcp"));
+        assert_eq!(inbound_protocol_transport_kind("mieru", r#"{"type":"TCP"}"#, "{}", "{}"), Some("tcp"));
+        assert_eq!(inbound_protocol_transport_kind("mieru", r#"{"type":"udp"}"#, r#"{"transport":"TCP"}"#, "{}"), Some("udp"));
+        assert_eq!(inbound_protocol_transport_kind("mieru", "{}", r#"{"transport":"TCP"}"#, "{}"), Some("tcp"));
+        assert_eq!(inbound_protocol_transport_kind("mieru", "{}", r#"{"transport":"UDP"}"#, "{}"), Some("udp"));
+        assert_eq!(inbound_protocol_transport_kind("mieru", r#"{"type":""}"#, r#"{"mieruTransport":"UDP"}"#, "{}"), Some("udp"));
+        assert_eq!(inbound_protocol_transport_kind("mieru", r#"{"type":"sctp"}"#, r#"{"transport":"UDP"}"#, "{}"), None);
+        assert_eq!(inbound_protocol_transport_kind("mieru", "{}", "{}", "{}"), Some("tcp"));
 
         // naive opens UDP alongside TCP only when settings.quic is
         // enabled (all boolean spellings).
-        assert_eq!(inbound_protocol_transport_kind("naive", "{}", "{}"), Some("tcp"));
-        assert_eq!(inbound_protocol_transport_kind("naive", "{}", r#"{"quic":false}"#), Some("tcp"));
-        assert_eq!(inbound_protocol_transport_kind("naive", "{}", r#"{"quic":true}"#), Some("both"));
-        assert_eq!(inbound_protocol_transport_kind("naive", "{}", r#"{"quic":"true"}"#), Some("both"));
-        assert_eq!(inbound_protocol_transport_kind("naive", "{}", r#"{"quic":"1"}"#), Some("both"));
-        assert_eq!(inbound_protocol_transport_kind("naive", "{}", r#"{"quic":"yes"}"#), Some("both"));
-        assert_eq!(inbound_protocol_transport_kind("naive", "{}", r#"{"quic":1}"#), Some("both"));
+        assert_eq!(inbound_protocol_transport_kind("naive", "{}", "{}", "{}"), Some("tcp"));
+        assert_eq!(inbound_protocol_transport_kind("naive", "{}", r#"{"quic":false}"#, "{}"), Some("tcp"));
+        assert_eq!(inbound_protocol_transport_kind("naive", "{}", r#"{"quic":true}"#, "{}"), Some("both"));
+        assert_eq!(inbound_protocol_transport_kind("naive", "{}", r#"{"quic":"true"}"#, "{}"), Some("both"));
+        assert_eq!(inbound_protocol_transport_kind("naive", "{}", r#"{"quic":"1"}"#, "{}"), Some("both"));
+        assert_eq!(inbound_protocol_transport_kind("naive", "{}", r#"{"quic":"yes"}"#, "{}"), Some("both"));
+        assert_eq!(inbound_protocol_transport_kind("naive", "{}", r#"{"quic":1}"#, "{}"), Some("both"));
     }
 
     #[test]
@@ -6737,6 +6903,7 @@ mod tests {
             &conn,
             1,
             "4.0.0-test",
+            6365,
             &row,
             &cfg,
             Some(&probe),
@@ -6755,6 +6922,7 @@ mod tests {
             &conn,
             1,
             "4.0.0-test",
+            6365,
             &row,
             &cfg,
             Some(&probe),
@@ -6773,6 +6941,7 @@ mod tests {
             &conn,
             1,
             "4.0.0-test",
+            6365,
             &row,
             &cfg,
             Some(&probe),
@@ -6788,11 +6957,96 @@ mod tests {
             &conn,
             1,
             "4.0.0-test",
+            6365,
             &pending_row,
             &cfg,
             Some(&probe),
             SshAuthState::KeyOnlyConfirmed,
         )
         .is_none());
+    }
+
+    #[test]
+    fn batch4_panel_fixes() {
+        // FW-25(2) panel port parsing.
+        assert_eq!(panel_port_of("127.0.0.1:7000"), 7000);
+        assert_eq!(panel_port_of("[::1]:7001"), 7001);
+        assert_eq!(panel_port_of(":7002"), 7002);
+        assert_eq!(panel_port_of("localhost:7003"), 7003);
+        assert_eq!(panel_port_of("garbage"), 6365);
+        assert_eq!(panel_port_of("127.0.0.1:0"), 6365);
+
+        // FW-29(2) ShadowTLS-wrapped SS is TCP-only.
+        assert_eq!(inbound_protocol_transport_kind(
+            "shadowsocks", "{}", r#"{"udp":true}"#, r#"{"type":"shadowtls"}"#), Some("tcp"));
+        assert_eq!(inbound_protocol_transport_kind(
+            "shadowsocks", "{}", r#"{"udp":true,"plugin":"shadow-tls;host=x"}"#, "{}"), Some("tcp"));
+        assert_eq!(inbound_protocol_transport_kind(
+            "shadowsocks", "{}", r#"{"udp":true}"#, r#"{"type":"tls"}"#), Some("both"));
+
+        // FW-48(6) explicit empty snapshot supersedes legacy.
+        let legacy = "规则「x」将 SSH 端口 22 对任意来源放行";
+        assert_eq!(firewall_badge_state(legacy, "", "[]").2, 1);
+        assert_eq!(firewall_badge_state(legacy, "[]", "[]").2, 0);
+        assert!(!firewall_badge_state(legacy, "[]", "[]").0);
+        assert_eq!(firewall_badge_state_for_enabled(false, legacy, "[]", "[]").2, 0);
+        assert_eq!(firewall_badge_state_for_enabled(false, legacy, "", "[]").2, 1);
+
+        let (pool, _) = init_memory_pool("test-jwt-secret").unwrap();
+        let conn = pool.get().unwrap();
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "INSERT INTO node (id, name, secret, server_ip, version, created_time)
+             VALUES (7, 'old', 's7', '192.0.2.7', '4.3.33', ?1)",
+            params![now],
+        ).unwrap();
+        // FW-25(1): old agent + managed range overlapping SSH
+        // with empty listen_addrs degrades.
+        let mut plan = FirewallPlan::default();
+        plan.config.enabled = true;
+        plan.ssh_ports = vec![52021];
+        plan.panel_port = 7000;
+        plan.managed_ports = vec![FirewallManagedPort {
+            protocol: "both".into(), port: "52000-52100".into(),
+            source: "inbound:x".into(), ..Default::default()
+        }];
+        let (refuse, degrade) = old_agent_firewall_gate(&conn, 7, "4.3.34", &plan);
+        assert!(refuse.is_none());
+        assert!(degrade.unwrap().contains("敏感端口"));
+        // Custom panel port overlap also degrades; UDP-only
+        // overlap does not (sensitive set is TCP).
+        plan.managed_ports[0].port = "7000".into();
+        assert!(old_agent_firewall_gate(&conn, 7, "4.3.34", &plan).1.is_some());
+        plan.managed_ports[0].protocol = "udp".into();
+        assert!(old_agent_firewall_gate(&conn, 7, "4.3.34", &plan).1.is_none());
+        plan.managed_ports[0].protocol = "tcp".into();
+        plan.managed_ports[0].port = "443".into();
+        assert!(old_agent_firewall_gate(&conn, 7, "4.3.34", &plan).1.is_none());
+
+        // FW-26: oldest due node beyond 200 recent rows is
+        // selected; recent rows do not starve it.
+        for id in 100..=310 {
+            conn.execute(
+                "INSERT INTO node (id, name, secret, server_ip, created_time)
+                 VALUES (?1, 'n', 's' || ?1, '192.0.2.1', ?2)",
+                params![id, now],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, updated_time)
+                 VALUES (?1, 1, 1, '{}', ?2)",
+                params![id, now],
+            ).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO node (id, name, secret, server_ip, created_time)
+             VALUES (999, 'old-due', 's999', '192.0.2.9', ?1)",
+            params![now],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, updated_time)
+             VALUES (999, 1, 1, '{}', ?1)",
+            params![now - 60 * 60 * 1000],
+        ).unwrap();
+        assert_eq!(reconcile_candidate_ids(&conn, now), vec![999]);
     }
 }

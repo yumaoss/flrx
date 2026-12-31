@@ -10,6 +10,7 @@ import { type NodeRowActions } from "@/pages/node/node-row";
 import { nodeRegionFlag } from "@/pages/node/region";
 import {
   firewallBadgeAriaLabel,
+  firewallBadgeTitle,
   firewallBadgeKind,
   type Node,
   type NodeUpgradeProgress,
@@ -297,15 +298,7 @@ const NodeCardBody = memo(function NodeCardBody({
                     ? "bg-success/15 text-success-600 dark:text-success-400 hover:bg-success/25"
                     : "bg-warning/15 text-warning-700 dark:text-warning-400 hover:bg-warning/25"
                 }`}
-                title={
-                  firewallBadgeKind(node) === "healthy"
-                    ? t("宿主机防火墙已开启 · 点击管理")
-                    : node.firewallLastError ||
-                      (node.firewallUnackedWarnings
-                        ? t("有未已知悉的防火墙风险警告 · 点击查看")
-                        : undefined) ||
-                      t("宿主机防火墙未开启，宿主机端口未受保护 · 点击配置")
-                }
+                title={firewallBadgeTitle(node, t)}
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
@@ -651,15 +644,7 @@ export function NodeTable({
                             ? "bg-success/15 text-success-600 dark:text-success-400 hover:bg-success/25"
                             : "bg-warning/15 text-warning-700 dark:text-warning-400 hover:bg-warning/25"
                         }`}
-                        title={
-                          firewallBadgeKind(node) === "healthy"
-                            ? t("宿主机防火墙已开启 · 点击管理")
-                            : node.firewallLastError ||
-                      (node.firewallUnackedWarnings
-                        ? t("有未已知悉的防火墙风险警告 · 点击查看")
-                        : undefined) ||
-                      t("宿主机防火墙未开启，宿主机端口未受保护 · 点击配置")
-                        }
+                        title={firewallBadgeTitle(node, t)}
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();

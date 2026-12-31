@@ -8,6 +8,7 @@ import { useI18n } from "@/i18n";
 import { getConnectionStatusMeta } from "@/pages/node/display";
 import {
   firewallBadgeAriaLabel,
+  firewallBadgeTitle,
   firewallBadgeKind,
   Node,
   type NodeUpgradeProgress,
@@ -167,15 +168,7 @@ const NodeRowContent = memo(function NodeRowContent({
                   ? "bg-success/15 text-success-600 dark:text-success-400 hover:bg-success/25"
                   : "bg-warning/15 text-warning-700 dark:text-warning-400 hover:bg-warning/25"
               }`}
-              title={
-                firewallBadgeKind(node) === "healthy"
-                  ? t("宿主机防火墙已开启 · 点击管理")
-                  : node.firewallLastError ||
-                      (node.firewallUnackedWarnings
-                        ? t("有未已知悉的防火墙风险警告 · 点击查看")
-                        : undefined) ||
-                      t("宿主机防火墙未开启，宿主机端口未受保护 · 点击配置")
-              }
+              title={firewallBadgeTitle(node, t)}
               type="button"
               onClick={(e) => {
                 e.stopPropagation();

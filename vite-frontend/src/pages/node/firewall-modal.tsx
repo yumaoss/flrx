@@ -641,40 +641,41 @@ export function NodeFirewallModal({
 
   // When toggling firewall ON for the first time with 0 rules, auto-insert detected SSH rule
   const handleToggleEnabled = (checked: boolean) => {
-    setCfg((prev) => {
-      let nextRules = prev.rules;
-      let nextDockerMode = prev.dockerMode;
-      if (checked && prev.rules.length === 0) {
-        const sshRule: FirewallRule = {
-          id: mkId("ssh"),
-          name: "SSH 管理端口",
-          enabled: true,
-          action: "accept",
-          protocol: "tcp",
-          port: sshPorts.join(","),
-          sources: [],
-          sourceNodeIds: [],
-          rateLimit: { count: 10, unit: "minute", burst: 5 },
-        };
-        nextRules = [sshRule];
-        setSourcesTextMap((m) => ({ ...m, [sshRule.id]: "" }));
-        toast.success(
-          `已自动添加检测到的 SSH 端口（${sshPorts.join(", ")}）放行规则`,
-        );
-      }
-      if (checked && prev.dockerMode === "off" && probe?.dockerInstalled) {
-        // Default strict, never standard: standard lets bridges
-        // reach every host service and any published port.
-        nextDockerMode = "strict";
-        toast("检测到 Docker，已默认选择「严格模式」（-p 端口需按规则放行）");
-      }
-      return {
-        ...prev,
-        enabled: checked,
-        rules: nextRules,
-        dockerMode: nextDockerMode,
+    // FW-29: compute from current state and fire side
+    // effects once, outside the setCfg updater (StrictMode
+    // may double-invoke updaters; toasts/maps must not).
+    let nextRules = cfg.rules;
+    let nextDockerMode = cfg.dockerMode;
+    if (checked && cfg.rules.length === 0) {
+      const sshRule: FirewallRule = {
+        id: mkId("ssh"),
+        name: "SSH 管理端口",
+        enabled: true,
+        action: "accept",
+        protocol: "tcp",
+        port: sshPorts.join(","),
+        sources: [],
+        sourceNodeIds: [],
+        rateLimit: { count: 10, unit: "minute", burst: 5 },
       };
-    });
+      nextRules = [sshRule];
+      setSourcesTextMap((m) => ({ ...m, [sshRule.id]: "" }));
+      toast.success(
+        `已自动添加检测到的 SSH 端口（${sshPorts.join(", ")}）放行规则`,
+      );
+    }
+    if (checked && cfg.dockerMode === "off" && probe?.dockerInstalled) {
+      // Default strict, never standard: standard lets bridges
+      // reach every host service and any published port.
+      nextDockerMode = "strict";
+      toast("检测到 Docker，已默认选择「严格模式」（-p 端口需按规则放行）");
+    }
+    setCfg((prev) => ({
+      ...prev,
+      enabled: checked,
+      rules: nextRules,
+      dockerMode: nextDockerMode,
+    }));
   };
 
   const addRule = (partial?: Partial<FirewallRule>) => {
@@ -895,6 +896,13 @@ export function NodeFirewallModal({
         );
       }
       showFirewallWarnings(res.data.warnings);
+      // FW-48: candidate warnings are live during the
+      // pending-confirm window too; keep modal state fresh
+      // in both branches, not only after confirm/refetch.
+      if (res.data.structuredWarnings) {
+        const structured = res.data.structuredWarnings;
+        setData((d) => (d ? { ...d, warnings: structured } : d));
+      }
       const apply = res.data.apply;
       const deadline = localRollbackDeadlineMs(
         apply.rollbackInSecs,
@@ -1257,7 +1265,7 @@ export function NodeFirewallModal({
             {sshAuthState === "password_enabled"
               ? `已检测到 SSH 密码/键盘交互登录开启${sshAuthFromConfig ? "（sshd -T 不可用，已按 sshd 配置文件判定）" : ""}，不能用手动确认盖过；请在 sshd 禁用密码登录（PasswordAuthentication no 且 KbdInteractiveAuthentication no）后刷新检测，或收紧来源。`
               : sshConfirmationStale
-                ? "此前手动确认的密钥登录已因 SSH 端口集或来源规则变化失效，请重新确认。"
+                ? `此前手动确认的密钥登录已因 SSH 端口集或来源规则变化失效，请重新确认。${sshProbeError ? `agent 未能通过 sshd -T 检测 sshd 认证方式：${sshProbeError.message}；按配置文件也未能确判。` : ""}`
                 : sshProbeError
                   ? `agent 未能通过 sshd -T 检测 sshd 认证方式：${sshProbeError.message}；按配置文件也未能确判。若已禁用密码登录，可手动确认密钥登录。`
                   : "agent 未能检测 sshd 认证方式（旧 agent 或 sshd -T 不可用）；若已禁用密码登录，可手动确认密钥登录。"}
@@ -1860,6 +1868,7 @@ export function NodeFirewallModal({
                       (r) =>
                         r.enabled &&
                         r.action === "accept" &&
+                        r.protocol !== "udp" &&
                         parseCsv(sourcesTextMap[r.id] ?? r.sources.join(",")).length === 0 &&
                         r.sourceNodeIds.length === 0 &&
                         [2375, 2379, 3306, 5432, 5984, 6379, 9200, 10250, 11211, 27017].some(
@@ -1883,6 +1892,7 @@ export function NodeFirewallModal({
                     {cfg.localForwards.some(
                       (lf) =>
                         lf.enabled &&
+                        lf.protocol !== "udp" &&
                         (lf.toPort === 6365 ||
                           (lf.toPort >= 29100 && lf.toPort <= 29200) ||
                           sshPorts.includes(lf.toPort)),
