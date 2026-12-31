@@ -3850,11 +3850,9 @@ async fn cookie_session_allows_configured_cors_origin() {
     let _ = shutdown_tx;
 }
 
-/// The builtin status theme is first-party panel code: it must be served
-/// with the panel CSP (real origin, storage usable), while an installed
-/// third-party theme — live or admin-previewed — stays in the sandboxed
-/// opaque origin. Regression: sandboxing the builtin made every shared
-/// module's storage access throw and the status page render blank.
+/// Every status theme (builtin, third-party live and admin preview) is
+/// served in the sandboxed opaque origin with a host-bound CSP; none may
+/// carry panel-origin cookies/storage or exfiltrate to arbitrary hosts.
 #[tokio::test]
 async fn status_theme_csp_builtin_unsandboxed_third_party_sandboxed() {
     let root = std::env::temp_dir().join(format!(
@@ -3901,7 +3899,7 @@ async fn status_theme_csp_builtin_unsandboxed_third_party_sandboxed() {
             .to_string()
     };
 
-    // Live builtin (default selection): panel CSP, no sandbox.
+    // Live builtin (default selection): sandboxed host-bound CSP.
     let resp = client
         .get(format!("http://{host}/status/"))
         .send()
@@ -3909,11 +3907,12 @@ async fn status_theme_csp_builtin_unsandboxed_third_party_sandboxed() {
         .unwrap();
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
     let csp = csp_of(&resp);
-    assert!(!csp.contains("sandbox"), "builtin must not be sandboxed: {csp}");
-    assert!(csp.contains("default-src 'self'"), "builtin gets panel CSP: {csp}");
+    assert!(csp.contains("sandbox allow-scripts"), "builtin sandboxed: {csp}");
+    assert!(!csp.contains("allow-same-origin"), "builtin opaque: {csp}");
+    assert!(csp.contains(&format!("http://{host}")), "host-bound CSP: {csp}");
     assert!(resp.text().await.unwrap().contains("builtin"));
 
-    // Admin preview of the builtin: same exemption.
+    // Admin preview of the builtin: same sandbox.
     let resp = client
         .get(format!("http://{host}/status-preview/default/"))
         .header("Authorization", &tok)
@@ -3922,7 +3921,8 @@ async fn status_theme_csp_builtin_unsandboxed_third_party_sandboxed() {
         .unwrap();
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
     let csp = csp_of(&resp);
-    assert!(!csp.contains("sandbox"), "builtin preview unsandboxed: {csp}");
+    assert!(csp.contains("sandbox allow-scripts"), "builtin preview sandboxed: {csp}");
+    assert!(!csp.contains("allow-same-origin"), "builtin preview opaque: {csp}");
 
     // Admin preview of a third-party theme: sandboxed, no same-origin.
     let resp = client
@@ -3977,7 +3977,9 @@ async fn status_theme_csp_builtin_unsandboxed_third_party_sandboxed() {
         .send()
         .await
         .unwrap();
-    assert!(!csp_of(&resp).contains("sandbox"));
+    let csp = csp_of(&resp);
+    assert!(csp.contains("sandbox allow-scripts"));
+    assert!(!csp.contains("allow-same-origin"));
 
     let _ = shutdown_tx.send(true);
     let _ = std::fs::remove_dir_all(&root);

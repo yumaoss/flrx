@@ -1991,6 +1991,34 @@ set -euo pipefail
 PANEL_ADDR='{panel_host}'
 PANEL_SCHEME='{scheme}'
 NODE_SECRET='{secret}'
+RELEASE_PUBKEY_PEM='-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEA06BUt34Z8y7NycVOXcH/1bXr43+L/kVm/HGsbau0i+A=
+-----END PUBLIC KEY-----'
+verify_signed_release() {{
+  local sums="$1"
+  local sig="$2"
+  if ! command -v openssl >/dev/null 2>&1; then
+    echo "缺少 openssl，无法校验发布清单签名，拒绝安装" >&2
+    return 1
+  fi
+  if [ ! -f "$sig" ] || [ "$(wc -c < "$sig" | tr -d ' ')" != "64" ]; then
+    echo "发布清单签名文件缺失或长度无效，拒绝安装" >&2
+    return 1
+  fi
+  local tmpd
+  tmpd="$(mktemp -d)" || return 1
+  chmod 700 "$tmpd"
+  printf '%s\n' "$RELEASE_PUBKEY_PEM" > "$tmpd/pub.pem"
+  {{ printf 'flyx-release-v1\0'; cat "$sums"; }} > "$tmpd/msg"
+  if ! openssl pkeyutl -verify -pubin -inkey "$tmpd/pub.pem" -rawin -in "$tmpd/msg" -sigfile "$sig" >/dev/null 2>&1; then
+    rm -rf "$tmpd"
+    echo "发布清单签名校验失败，拒绝安装" >&2
+    return 1
+  fi
+  rm -rf "$tmpd"
+  return 0
+}}
+
 BIN_PATH="/usr/local/bin/flyx-agent"
 CFG_DIR="/etc/flyx-agent"
 DATA_DIR="/var/lib/flyx-agent"
@@ -2721,6 +2749,8 @@ mkdir -p -m 755 /usr/local/bin
 {http_warning}TMP_DIR="$(mktemp -d)"
 chmod 700 "$TMP_DIR"
 curl -fsSL '{clean_base}/api/v1/open_api/agent/release/{version}/checksums.txt?token={dl_token}' -o "$TMP_DIR/checksums.txt"
+curl -fsSL '{clean_base}/api/v1/open_api/agent/release/{version}/checksums.txt.sig?token={dl_token}' -o "$TMP_DIR/checksums.txt.sig"
+verify_signed_release "$TMP_DIR/checksums.txt" "$TMP_DIR/checksums.txt.sig" || {{ rm -rf "$TMP_DIR"; exit 1; }}
 curl -fsSL "{clean_base}/api/v1/open_api/agent/release/{version}/$ASSET?token={dl_token}" -o "$TMP_DIR/$ASSET"
 EXPECTED_SHA="$(awk -v asset="$ASSET" '{{ n = $2; sub(/^\*/, "", n); sub(/.*\//, "", n); if (n == asset) {{ print $1; exit }} }}' "$TMP_DIR/checksums.txt")"
 if [ -z "$EXPECTED_SHA" ] || [ "$EXPECTED_SHA" != "$PINNED_SHA" ]; then
@@ -2775,6 +2805,8 @@ elif [ -n "$GH_ARCH" ]; then
   chmod 700 "$TMP_DIR"
   echo "面板端未预置 $ARCH 二进制，改为从 GitHub Release v{panel_version} 下载并校验 $ASSET ..."
   curl -fsSL --proto '=https' --retry 3 "$GH_BASE/checksums.txt" -o "$TMP_DIR/checksums.txt"
+  curl -fsSL --proto '=https' --retry 3 "$GH_BASE/checksums.txt.sig" -o "$TMP_DIR/checksums.txt.sig"
+  verify_signed_release "$TMP_DIR/checksums.txt" "$TMP_DIR/checksums.txt.sig" || {{ rm -rf "$TMP_DIR"; exit 1; }}
   curl -fsSL --proto '=https' --retry 3 "$GH_BASE/$ASSET" -o "$TMP_DIR/$ASSET"
   EXPECTED_SHA="$(awk -v asset="$ASSET" '{{ n = $2; sub(/^\*/, "", n); sub(/.*\//, "", n); if (n == asset) {{ print $1; exit }} }}' "$TMP_DIR/checksums.txt")"
   if ! printf '%s' "$EXPECTED_SHA" | grep -Eq '^[0-9a-fA-F]{{64}}$'; then

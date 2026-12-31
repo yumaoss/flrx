@@ -58,6 +58,13 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
+# Cross-service isolation: even if agent code gains root/caps, the panel
+# service's env/DB/master.key are outside this mount namespace. Together
+# with ProtectProc=invisible, /proc/<panel>/root cannot be used to bypass
+# the hidden paths. (Residual: CAP_SETUID still allows systemd-run root
+# transient units; the dedicated privileged-helper split is the next step.)
+InaccessiblePaths=/etc/flyx-panel /var/lib/flyx-panel
+ProtectProc=invisible
 # /etc/sysctl.d is narrowed to the tune files (install creates the
 # current one); /proc/sys/net must stay writable for ip_forward +
 # tune, which is also why ProtectKernelTunables is NOT set (it

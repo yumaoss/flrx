@@ -548,6 +548,26 @@ impl KernelNftManager {
         self.mu.lock().await.applied_protection
     }
 
+    /// Install the temporary egress-only guard for a configuration
+    /// check/probe window (separate table; does not touch live rules or
+    /// counters). Call clear_check_egress_guard even on failure.
+    pub async fn apply_check_egress_guard(
+        &self,
+        uid: u32,
+        allow_private: bool,
+    ) -> Result<()> {
+        let dns_servers = host_resolv_conf_nameservers();
+        let script = render_check_egress_guard(uid, allow_private, &dns_servers)?;
+        self.executor.run(Some(&script), &["-f", "-"]).await?;
+        Ok(())
+    }
+
+    pub async fn clear_check_egress_guard(&self) -> Result<()> {
+        let script = "table inet flyx_check_guard {}\ndelete table inet flyx_check_guard\n";
+        self.executor.run(Some(script), &["-f", "-"]).await?;
+        Ok(())
+    }
+
     /// External-flush self-heal / residual delete, with `mu`
     /// already held (so a concurrent sync settle cannot
     /// interleave): restore the last applied script if the table
@@ -1354,6 +1374,108 @@ pub fn render_kernel_nft_script_with_egress(
         }
     }
     b.push_str("}\n");
+    Ok(b)
+}
+
+/// Render a temporary, self-contained egress guard table for the
+/// configuration-check/probe phase. Checks run before the normal
+/// kernel nft table is swapped in, so a malicious/invalid kernel config
+/// (e.g. sing-box remote rule_set.url) could otherwise make the new
+/// kernel uid reach metadata/loopback/private addresses during
+/// `check`. This table is installed under its own name for the check
+/// window and removed immediately afterwards.
+pub fn render_check_egress_guard(
+    uid: u32,
+    allow_private: bool,
+    dns_servers: &[IpAddr],
+) -> Result<String> {
+    if uid == 0 {
+        bail!("校验期间出网守卫 uid 不能为 0");
+    }
+    let mut b = String::new();
+    b.push_str("table inet flyx_check_guard {}\ndelete table inet flyx_check_guard\n");
+    b.push_str("table inet flyx_check_guard {\n");
+    let split = |cidrs: &[&str]| -> (Vec<String>, Vec<String>) {
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        for c in cidrs {
+            if c.contains(':') {
+                v6.push(c.to_string());
+            } else {
+                v4.push(c.to_string());
+            }
+        }
+        (v4, v6)
+    };
+    let (always4, always6) = split(ALWAYS_FORBIDDEN_CIDRS);
+    write_set(&mut b, "check_always4", "ipv4_addr", &always4);
+    write_set(&mut b, "check_always6", "ipv6_addr", &always6);
+    if !allow_private {
+        let (priv4, priv6) = split(PRIVATE_CIDRS);
+        write_set(&mut b, "check_private4", "ipv4_addr", &priv4);
+        write_set(&mut b, "check_private6", "ipv6_addr", &priv6);
+    }
+    let mut dns_v4: Vec<String> = dns_servers
+        .iter()
+        .filter_map(|ip| match ip {
+            IpAddr::V4(v4) if !v4.is_unspecified() => Some(v4.to_string()),
+            _ => None,
+        })
+        .collect();
+    let mut dns_v6: Vec<String> = dns_servers
+        .iter()
+        .filter_map(|ip| match ip {
+            IpAddr::V6(v6) if !v6.is_unspecified() => Some(v6.to_string()),
+            _ => None,
+        })
+        .collect();
+    dns_v4.sort();
+    dns_v4.dedup();
+    dns_v6.sort();
+    dns_v6.dedup();
+    b.push_str("\tchain output {\n\t\ttype filter hook output priority -170; policy accept;\n");
+    // Local DNS stub (127.0.0.53) on port 53 only.
+    for proto in ["udp", "tcp"] {
+        b.push_str(&format!(
+            "\t\tmeta skuid {uid} ip daddr 127.0.0.0/8 {proto} dport 53 accept\n"
+        ));
+        b.push_str(&format!(
+            "\t\tmeta skuid {uid} ip6 daddr ::1 {proto} dport 53 accept\n"
+        ));
+    }
+    if !dns_v4.is_empty() {
+        let set = dns_v4.join(", ");
+        b.push_str(&format!(
+            "\t\tmeta skuid {uid} ip daddr {{ {set} }} udp dport 53 accept\n"
+        ));
+        b.push_str(&format!(
+            "\t\tmeta skuid {uid} ip daddr {{ {set} }} tcp dport 53 accept\n"
+        ));
+    }
+    if !dns_v6.is_empty() {
+        let set = dns_v6.join(", ");
+        b.push_str(&format!(
+            "\t\tmeta skuid {uid} ip6 daddr {{ {set} }} udp dport 53 accept\n"
+        ));
+        b.push_str(&format!(
+            "\t\tmeta skuid {uid} ip6 daddr {{ {set} }} tcp dport 53 accept\n"
+        ));
+    }
+    b.push_str(&format!(
+        "\t\tmeta skuid {uid} ip daddr @check_always4 drop\n"
+    ));
+    b.push_str(&format!(
+        "\t\tmeta skuid {uid} ip6 daddr @check_always6 drop\n"
+    ));
+    if !allow_private {
+        b.push_str(&format!(
+            "\t\tmeta skuid {uid} ip daddr @check_private4 drop\n"
+        ));
+        b.push_str(&format!(
+            "\t\tmeta skuid {uid} ip6 daddr @check_private6 drop\n"
+        ));
+    }
+    b.push_str("\t}\n}\n");
     Ok(b)
 }
 

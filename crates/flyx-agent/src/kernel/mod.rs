@@ -2112,7 +2112,29 @@ impl KernelManager {
             })
             .context("准备内核校验权限失败，未切换（旧版继续运行）")?;
             fix_staged_acme_modes(staging, ids);
-            run_kernel_checks(&jobs, staging, ids).await.map_err(|e| {
+            // The check/probe phase runs before the normal kernel nft
+            // guard is swapped in. Install a temporary egress guard for
+            // the candidate kernel uid first so a malicious config
+            // (e.g. sing-box remote rule_set.url) cannot SSRF metadata/
+            // loopback/private services during check. Only dedicated
+            // per-kernel UIDs are guarded (AsAgent shares the agent uid).
+            let check_guard_uid = match kernel_privs::process_ids(ktype) {
+                Ok(Some((uid, _))) if uid != unsafe { libc::geteuid() } => Some(uid),
+                _ => None,
+            };
+            if let Some(uid) = check_guard_uid {
+                self.nft
+                    .apply_check_egress_guard(uid, crate::config::allow_kernel_private_egress())
+                    .await
+                    .context("安装内核校验期出网隔离规则失败，拒绝执行校验")?;
+            }
+            let check_res = run_kernel_checks(&jobs, staging, ids).await;
+            if check_guard_uid.is_some() {
+                if let Err(err) = self.nft.clear_check_egress_guard().await {
+                    warn!(%err, kernel = %ktype, "清理校验期出网隔离规则失败（将随下次 apply 清理）");
+                }
+            }
+            check_res.map_err(|e| {
                 anyhow::anyhow!("内核 {ktype} 新配置校验失败，未切换（旧版继续运行）: {e}")
             })?;
         }

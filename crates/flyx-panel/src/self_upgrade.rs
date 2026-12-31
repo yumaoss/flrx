@@ -34,7 +34,11 @@
 //! only a version, a package SHA-256 and a staging *name*; every
 //! install target is a compile-time constant below and no path from
 //! the request is ever followed outside the upgrade directory.
-//! Residual: `checksums.txt` is unsigned, so integrity rests on TLS
+//! `checksums.txt` must carry a valid Ed25519 detached signature
+//! (`checksums.txt.sig`) verified against the public key pinned in
+//! `flyx-common::release`; TLS is only transport protection. (Legacy
+//! note: before release signing this file documented the unsigned
+//! residual; that residual is now closed.) Integrity rests on TLS
 //! to GitHub plus the release account not being compromised (same
 //!口径 as agent/kernel downloads).
 
@@ -2087,9 +2091,9 @@ fn verify_package_sha_against_upstream(version: &str, package_sha: &str) -> Resu
     let Some(norm_ver) = agent_cache::normalize_version(version) else {
         return Err(format!("非法升级版本号: {version}"));
     };
-    let checksums_url = format!(
-        "https://github.com/yumaoss/flrx/releases/download/v{norm_ver}/checksums.txt"
-    );
+    let base = format!("https://github.com/yumaoss/flrx/releases/download/v{norm_ver}");
+    let checksums_url = format!("{base}/checksums.txt");
+    let signature_url = format!("{base}/{}", flyx_common::release::RELEASE_SIGNATURE_FILE);
     // Run the isolated current_thread Tokio runtime on a dedicated OS
     // thread so this helper can never panic with "Cannot start a
     // runtime from within a runtime" even if called inside an async
@@ -2124,25 +2128,41 @@ fn verify_package_sha_against_upstream(version: &str, package_sha: &str) -> Resu
                 }))
                 .build()
                 .map_err(|e| format!("创建上游校验 HTTP 客户端失败: {e}"))?;
-            let resp = client
-                .get(&checksums_url)
-                .send()
-                .await
-                .map_err(|e| format!("root 助手独立校验 checksums.txt 失败: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!(
-                    "root 助手独立校验 checksums.txt 返回 HTTP {}",
-                    resp.status().as_u16()
-                ));
-            }
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| format!("读取 checksums.txt 失败: {e}"))?;
-            if bytes.len() > 256 * 1024 {
-                return Err("checksums.txt 体积异常，拒绝升级".to_string());
-            }
-            String::from_utf8(bytes.to_vec())
+            let fetch = |url: &str, label: &str, cap: usize| {
+                let url = url.to_string();
+                let label = label.to_string();
+                let client = &client;
+                async move {
+                    let resp = client
+                        .get(&url)
+                        .send()
+                        .await
+                        .map_err(|e| format!("root 助手独立校验 {label} 失败: {e}"))?;
+                    if !resp.status().is_success() {
+                        return Err(format!(
+                            "root 助手独立校验 {label} 返回 HTTP {}",
+                            resp.status().as_u16()
+                        ));
+                    }
+                    let bytes = resp
+                        .bytes()
+                        .await
+                        .map_err(|e| format!("读取 {label} 失败: {e}"))?;
+                    if bytes.len() > cap {
+                        return Err(format!("{label} 体积异常，拒绝升级"));
+                    }
+                    Ok::<Vec<u8>, String>(bytes.to_vec())
+                }
+            };
+            let checksums = fetch(&checksums_url, "checksums.txt", 256 * 1024).await?;
+            let signature = fetch(
+                &signature_url,
+                flyx_common::release::RELEASE_SIGNATURE_FILE,
+                4096,
+            )
+            .await?;
+            flyx_common::release::verify_release_checksums(&checksums, &signature)?;
+            String::from_utf8(checksums)
                 .map_err(|_| "checksums.txt 非 UTF-8 文本，拒绝升级".to_string())
         })
     })

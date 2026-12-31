@@ -39,6 +39,7 @@ pub const RELEASE_PACKAGE: &str = RELEASE_PACKAGE_ARM64;
 #[cfg(not(target_arch = "aarch64"))]
 pub const RELEASE_PACKAGE: &str = RELEASE_PACKAGE_AMD64;
 pub const CHECKSUMS_FILE: &str = "checksums.txt";
+pub const SIGNATURE_FILE: &str = flyx_common::release::RELEASE_SIGNATURE_FILE;
 
 pub fn is_allowed_release_package(file: &str) -> bool {
     file == RELEASE_PACKAGE_AMD64 || file == RELEASE_PACKAGE_ARM64
@@ -425,6 +426,12 @@ async fn valid_cached_entry_for(
         return None;
     }
     let checksums = tokio::fs::read(&checksums_path).await.ok()?;
+    let sig_path = vdir.join(SIGNATURE_FILE);
+    if tokio::fs::metadata(&sig_path).await.ok()?.len() > 4096 {
+        return None;
+    }
+    let sig = tokio::fs::read(&sig_path).await.ok()?;
+    flyx_common::release::verify_release_checksums(&checksums, &sig).ok()?;
     let expected = parse_checksums_for(&checksums, package_name)?;
     let package = vdir.join(package_name);
     let meta = tokio::fs::metadata(&package).await.ok()?;
@@ -488,7 +495,7 @@ pub async fn ensure_cached_package(
     set_perms(&vdir, 0o700);
 
     if let Some(entry) = valid_cached_entry_for(&dir, &version, package_name).await {
-        for name in [package_name, CHECKSUMS_FILE, "meta.json"] {
+        for name in [package_name, CHECKSUMS_FILE, SIGNATURE_FILE, "meta.json"] {
             set_perms(&vdir.join(name), 0o600);
         }
         prune_cache(&dir, &version);
@@ -534,6 +541,38 @@ pub async fn ensure_cached_package(
         }
         checksums.extend_from_slice(&chunk);
     }
+    // Fetch and verify the detached Ed25519 signature before trusting
+    // any hash in checksums.txt.
+    let mut sig_resp = state
+        .http
+        .get(format!("{base}/{SIGNATURE_FILE}"))
+        .header(header::USER_AGENT, concat!("flyx-panel/", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(60))
+        .send()
+        .await
+        .map_err(|e| format!("面板下载 v{version} {SIGNATURE_FILE} 失败：无法连接 GitHub（{e}）"))?;
+    if !sig_resp.status().is_success() {
+        return Err(format!(
+            "面板下载 v{version} {SIGNATURE_FILE} 失败：GitHub 返回 HTTP {}（发布清单未签名，拒绝缓存）",
+            sig_resp.status()
+        ));
+    }
+    if sig_resp.content_length().is_some_and(|n| n > 4096) {
+        return Err(format!("v{version} {SIGNATURE_FILE} 过大，拒绝缓存"));
+    }
+    let mut signature: Vec<u8> = Vec::new();
+    while let Some(chunk) = sig_resp
+        .chunk()
+        .await
+        .map_err(|e| format!("面板读取 v{version} {SIGNATURE_FILE} 失败（{e}）"))?
+    {
+        if signature.len().saturating_add(chunk.len()) > 4096 {
+            return Err(format!("v{version} {SIGNATURE_FILE} 过大，拒绝缓存"));
+        }
+        signature.extend_from_slice(&chunk);
+    }
+    flyx_common::release::verify_release_checksums(&checksums, &signature)
+        .map_err(|e| format!("v{version} 发布清单签名校验失败，拒绝缓存: {e}"))?;
     let expected_sha = parse_checksums_for(&checksums, package_name).ok_or_else(|| {
         format!("v{version} checksums.txt 中缺少 {package_name} 的 SHA-256，拒绝缓存")
     })?;
@@ -561,6 +600,7 @@ pub async fn ensure_cached_package(
         cached_at: Utc::now().timestamp(),
     };
     let tmp_checksums = vdir.join(format!(".tmp-checksums-{}", random_hex(8)));
+    let tmp_sig = vdir.join(format!(".tmp-sig-{}", random_hex(8)));
     let tmp_meta = vdir.join(format!(".tmp-meta-{}", random_hex(8)));
     let write_meta = package_name == RELEASE_PACKAGE || !vdir.join("meta.json").exists();
     let meta_json = json!({
@@ -572,9 +612,12 @@ pub async fn ensure_cached_package(
     .to_string();
     let write_result = async {
         tokio::fs::write(&tmp_checksums, &checksums).await?;
+        tokio::fs::write(&tmp_sig, &signature).await?;
         set_perms(&tmp_package, 0o600);
         set_perms(&tmp_checksums, 0o600);
+        set_perms(&tmp_sig, 0o600);
         tokio::fs::rename(&tmp_checksums, vdir.join(CHECKSUMS_FILE)).await?;
+        tokio::fs::rename(&tmp_sig, vdir.join(SIGNATURE_FILE)).await?;
         if write_meta {
             tokio::fs::write(&tmp_meta, meta_json.as_bytes()).await?;
             set_perms(&tmp_meta, 0o600);
@@ -586,7 +629,7 @@ pub async fn ensure_cached_package(
     }
     .await;
     if let Err(e) = write_result {
-        for tmp in [&tmp_package, &tmp_checksums, &tmp_meta] {
+        for tmp in [&tmp_package, &tmp_checksums, &tmp_sig, &tmp_meta] {
             let _ = tokio::fs::remove_file(tmp).await;
         }
         return Err(format!("写入 agent 发布包缓存失败 {}: {e}", vdir.display()));
@@ -814,7 +857,7 @@ pub async fn agent_release_download(
     let Some(version) = normalize_version(&version_raw) else {
         return (StatusCode::BAD_REQUEST, "版本号格式无效").into_response();
     };
-    if !is_allowed_release_package(&file) && file != CHECKSUMS_FILE {
+    if !is_allowed_release_package(&file) && file != CHECKSUMS_FILE && file != SIGNATURE_FILE {
         return (StatusCode::NOT_FOUND, "文件不存在").into_response();
     }
     let token = query.token.trim().to_string();
@@ -851,8 +894,17 @@ pub async fn agent_release_download(
     let path = version_dir(&cache_dir(&state.cfg), &version).join(&file);
     // Lazily cache companion architecture (e.g. arm64 node served by an amd64
     // panel, or vice versa) on first request when the release already exists.
-    if is_allowed_release_package(&file) && !path.is_file() {
-        if let Err(e) = ensure_cached_package(&state, &version, &file).await {
+    if !path.is_file()
+        && (is_allowed_release_package(&file)
+            || file == CHECKSUMS_FILE
+            || file == SIGNATURE_FILE)
+    {
+        let package_for_fetch = if is_allowed_release_package(&file) {
+            file.as_str()
+        } else {
+            RELEASE_PACKAGE
+        };
+        if let Err(e) = ensure_cached_package(&state, &version, package_for_fetch).await {
             return (
                 StatusCode::BAD_GATEWAY,
                 format!("面板拉取 {file} 缓存失败: {e}"),
@@ -897,6 +949,8 @@ pub async fn agent_release_download(
         header::CONTENT_TYPE,
         if file == CHECKSUMS_FILE {
             "text/plain; charset=utf-8"
+        } else if file == SIGNATURE_FILE {
+            "application/octet-stream"
         } else {
             "application/gzip"
         }

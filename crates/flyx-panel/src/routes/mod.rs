@@ -424,7 +424,7 @@ async fn security_headers_middleware(
     );
     if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
         let csp = if is_status_theme {
-            status::STATUS_THEME_CSP.to_string()
+            status::STATUS_THEME_CSP_FALLBACK.to_string()
         } else {
             state.csp.clone()
         };

@@ -1159,7 +1159,42 @@ const THEME_API_VERSION: i64 = 1;
 /// security-headers middleware respects a preset header; status paths
 /// whose handler presets nothing (disabled page, rejected preview, …)
 /// still fall back to this sandbox CSP in the middleware.
-pub const STATUS_THEME_CSP: &str = "sandbox allow-scripts; default-src 'none'; script-src http: https: 'unsafe-inline' 'wasm-unsafe-eval'; style-src http: https: 'unsafe-inline'; img-src http: https: data: blob:; font-src http: https: data:; connect-src http: https: ws: wss:; media-src http: https: data: blob:; worker-src blob:; manifest-src http: https:; frame-src http: https:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+/// Fail-closed CSP used by middleware for status paths that preset no
+/// header of their own (disabled page, rejected preview, ...).
+pub const STATUS_THEME_CSP_FALLBACK: &str = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; media-src data: blob:; worker-src blob:; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+/// Host-bound sandboxed CSP for status theme documents/assets. Theme
+/// scripts run in an opaque origin and may only load resources/fetch
+/// from the panel origin (`origin_sources`), never arbitrary remote
+/// hosts (blocks third-party theme exfiltration/beaconing). `origin_sources`
+/// is derived from the request Host; both schemes of that exact host
+/// are allowed so local HTTP previews and HTTPS deployments work.
+pub fn status_theme_csp(origin_sources: &str) -> String {
+    format!(
+        "sandbox allow-scripts; default-src 'none'; script-src {origin_sources} 'unsafe-inline' 'wasm-unsafe-eval'; style-src {origin_sources} 'unsafe-inline'; img-src {origin_sources} data: blob:; font-src {origin_sources} data:; connect-src {origin_sources}; media-src {origin_sources} data: blob:; worker-src blob:; manifest-src {origin_sources}; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    )
+}
+
+fn csp_origin_sources(headers: &HeaderMap) -> String {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|h| {
+            !h.is_empty()
+                && h.len() <= 255
+                && h.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'.' | b':' | b'-' | b'[' | b']')
+                })
+        });
+    match host {
+        Some(h) => format!("https://{h} http://{h}"),
+        // No usable Host header (HTTP/1.0): keep scheme-only matching
+        // rather than breaking asset loads; browsers always send Host.
+        None => "https:".to_string(),
+    }
+}
 
 /// Paths that serve theme documents/assets. The handler presets the CSP
 /// by theme kind (builtin: panel CSP, third-party: sandbox); the
@@ -2588,6 +2623,7 @@ pub struct StatusServeQuery {
 
 pub async fn serve_status_root(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<StatusServeQuery>,
 ) -> impl IntoResponse {
     if let Some(short) = q.preview.filter(|s| !s.trim().is_empty()) {
@@ -2608,11 +2644,14 @@ pub async fn serve_status_root(
         return (StatusCode::NOT_FOUND, "状态页未启用").into_response();
     }
     let (dir, builtin) = active_theme(&state);
-    serve_status_asset(&dir, "index.html", false, builtin, &state.csp).await
+    let _ = builtin;
+    let origin = csp_origin_sources(&headers);
+    serve_status_asset(&dir, "index.html", false, &origin).await
 }
 
 pub async fn serve_status_path(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(path): Path<String>,
 ) -> impl IntoResponse {
     if !status_page_enabled(&state) {
@@ -2620,8 +2659,9 @@ pub async fn serve_status_path(
     }
     let clean = path.trim_start_matches('/');
     let rel = if clean.is_empty() { "index.html" } else { clean };
-    let (dir, builtin) = active_theme(&state);
-    serve_status_asset(&dir, rel, false, builtin, &state.csp).await
+    let (dir, _builtin) = active_theme(&state);
+    let origin = csp_origin_sources(&headers);
+    serve_status_asset(&dir, rel, false, &origin).await
 }
 
 fn request_is_admin(state: &AppState, headers: &HeaderMap) -> bool {
@@ -2682,21 +2722,22 @@ async fn serve_status_preview(
     if !is_valid_theme_short(short) {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
-    // The builtin preview is first-party code and gets the panel CSP
-    // like the live builtin page; previewing an installed theme stays
-    // sandboxed so it cannot act with the previewing admin's session.
-    let (dir, builtin) = if short == "default" {
-        (state.cfg.builtin_status_theme_dir.clone(), true)
+    // Both builtin and installed themes run sandboxed in an opaque
+    // origin (no admin session/cookie/storage access); the builtin page
+    // reads public data via CORS-enabled public status APIs.
+    let dir = if short == "default" {
+        state.cfg.builtin_status_theme_dir.clone()
     } else {
         let dir = state.cfg.status_themes_dir.join(short);
         if read_installed_manifest(&dir).is_none() {
             return (StatusCode::NOT_FOUND, "not found").into_response();
         }
-        (dir, false)
+        dir
     };
     // Preview is admin-only and works while the public page is off;
     // its responses are never shared-cacheable.
-    serve_status_asset(&dir, rel, true, builtin, &state.csp).await
+    let origin = csp_origin_sources(headers);
+    serve_status_asset(&dir, rel, true, &origin).await
 }
 
 /// Normalize a requested theme path: empty and `.` segments drop out
@@ -2789,17 +2830,15 @@ async fn serve_status_asset(
     base_dir: &std::path::Path,
     rel_path: &str,
     private_cache: bool,
-    builtin: bool,
-    panel_csp: &str,
+    origin_sources: &str,
 ) -> axum::response::Response {
-    // Preset the CSP by theme kind on every response from here (assets
-    // and errors alike); the security-headers middleware respects a
-    // preset header. Builtin = first-party, panel CSP, real origin so
-    // shared frontend modules can use storage. Installed = sandboxed
-    // opaque origin, no panel privileges.
-    let csp = if builtin { panel_csp } else { STATUS_THEME_CSP };
+    // Preset the host-bound sandbox CSP on every response from here
+    // (assets and errors alike); the security-headers middleware respects
+    // a preset header. Builtin and third-party themes both run sandboxed
+    // in an opaque origin without panel cookies/storage privileges.
+    let csp = status_theme_csp(origin_sources);
     let with_csp = |mut resp: axum::response::Response| {
-        if let Ok(value) = axum::http::HeaderValue::from_str(csp) {
+        if let Ok(value) = axum::http::HeaderValue::from_str(&csp) {
             resp.headers_mut()
                 .insert(header::CONTENT_SECURITY_POLICY, value);
         }
@@ -3372,11 +3411,12 @@ mod tests {
         std::fs::write(dir.join("assets/app.js"), "console.log(1)").unwrap();
         std::fs::write(dir.join("theme.json"), "{}").unwrap();
 
-        // Third-party kind: sandboxed CSP preset by the handler.
-        let resp = serve_status_asset(&dir, "assets/app.js", false, false, "panel-csp").await;
+        // Every theme kind is sandboxed with host-bound CSP.
+        let origin = "https://panel.example http://panel.example";
+        let resp = serve_status_asset(&dir, "assets/app.js", false, origin).await;
         assert_eq!(
             resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
-            STATUS_THEME_CSP
+            &status_theme_csp(origin)
         );
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
@@ -3393,9 +3433,9 @@ mod tests {
             .unwrap();
         assert_eq!(&body[..], b"console.log(1)");
 
-        // Builtin kind: the panel CSP, no sandbox — the document keeps
-        // the panel origin so shared modules can use storage.
-        let resp = serve_status_asset(&dir, "index.html", true, true, "panel-csp").await;
+        // Builtin kind uses the same sandbox CSP (no panel-origin cookie
+        // or storage privileges).
+        let resp = serve_status_asset(&dir, "index.html", true, origin).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
             resp.headers().get(header::CACHE_CONTROL).unwrap(),
@@ -3403,7 +3443,7 @@ mod tests {
         );
         assert_eq!(
             resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
-            "panel-csp"
+            &status_theme_csp(origin)
         );
 
         // Over the per-file cap: refused with 413, not loaded/served.
@@ -3411,34 +3451,40 @@ mod tests {
         let big = std::fs::File::create(dir.join("big.wasm")).unwrap();
         big.set_len(THEME_FILE_MAX_BYTES + 1).unwrap();
         drop(big);
-        let resp = serve_status_asset(&dir, "big.wasm", false, false, "panel-csp").await;
+        let resp = serve_status_asset(&dir, "big.wasm", false, origin).await;
         assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
         // The manifest itself is still never served as an asset.
-        let resp = serve_status_asset(&dir, "theme.json", false, true, "panel-csp").await;
+        let resp = serve_status_asset(&dir, "theme.json", false, origin).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         // Error responses carry the same per-kind CSP preset, so the
         // middleware fallback never re-sandboxes a builtin response.
         assert_eq!(
             resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
-            "panel-csp"
+            &status_theme_csp(origin)
         );
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     #[test]
     fn status_theme_csp_sandboxes_without_same_origin() {
-        assert!(STATUS_THEME_CSP.contains("sandbox allow-scripts"));
+        let csp = status_theme_csp("https://panel.example http://panel.example");
+        assert!(csp.contains("sandbox allow-scripts"));
         // The whole point: theme scripts must not regain the panel
         // origin, navigate the panel tab, or be framed by it.
-        assert!(!STATUS_THEME_CSP.contains("allow-same-origin"));
-        assert!(!STATUS_THEME_CSP.contains("allow-top-navigation"));
-        assert!(STATUS_THEME_CSP.contains("frame-ancestors 'none'"));
-        assert!(STATUS_THEME_CSP.contains("object-src 'none'"));
-        // Opaque origin: 'self' matches nothing, schemes carry assets
-        // and the public data fetch.
-        assert!(!STATUS_THEME_CSP.contains("'self'"));
-        assert!(STATUS_THEME_CSP.contains("connect-src http: https:"));
+        assert!(!csp.contains("allow-same-origin"));
+        assert!(!csp.contains("allow-top-navigation"));
+        assert!(csp.contains("frame-ancestors 'none'"));
+        assert!(csp.contains("object-src 'none'"));
+        assert!(csp.contains("frame-src 'none'"));
+        // Network access is bound to the panel origin, not arbitrary
+        // external hosts / plain schemes.
+        assert!(csp.contains("connect-src https://panel.example http://panel.example"));
+        assert!(!csp.contains("connect-src http:"));
+        assert!(!csp.contains(" ws:"));
+        assert!(!csp.contains("allow-same-origin"));
+        // Fallback stays network-denied.
+        assert!(STATUS_THEME_CSP_FALLBACK.contains("connect-src 'none'"));
         assert!(is_status_theme_path("/status"));
         assert!(is_status_theme_path("/status/"));
         assert!(is_status_theme_path("/status/assets/app.js"));

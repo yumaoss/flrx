@@ -37,6 +37,34 @@ trap cleanup_tmp EXIT
 
 # If local build artifacts are missing, download the release bundle
 # from GitHub (override with FLYX_RELEASE_BASE / FLYX_VERSION).
+RELEASE_PUBKEY_PEM='-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEA06BUt34Z8y7NycVOXcH/1bXr43+L/kVm/HGsbau0i+A=
+-----END PUBLIC KEY-----'
+verify_signed_release() {
+  local sums="$1"
+  local sig="$2"
+  if ! command -v openssl >/dev/null 2>&1; then
+    echo "缺少 openssl，无法校验发布清单签名，拒绝安装" >&2
+    return 1
+  fi
+  if [ ! -f "$sig" ] || [ "$(wc -c < "$sig" | tr -d ' ')" != "64" ]; then
+    echo "发布清单签名文件缺失或长度无效，拒绝安装" >&2
+    return 1
+  fi
+  local tmpd
+  tmpd="$(mktemp -d)" || return 1
+  chmod 700 "$tmpd"
+  printf '%s\n' "$RELEASE_PUBKEY_PEM" > "$tmpd/pub.pem"
+  { printf 'flyx-release-v1\0'; cat "$sums"; } > "$tmpd/msg"
+  if ! openssl pkeyutl -verify -pubin -inkey "$tmpd/pub.pem" -rawin -in "$tmpd/msg" -sigfile "$sig" >/dev/null 2>&1; then
+    rm -rf "$tmpd"
+    echo "发布清单签名校验失败，拒绝安装" >&2
+    return 1
+  fi
+  rm -rf "$tmpd"
+  return 0
+}
+
 download_release_bundle() {
   local arch asset base tmp
   case "$(uname -m)" in
@@ -60,6 +88,8 @@ download_release_bundle() {
   # checksums.txt is mandatory: installing an unverified bundle as
   # root is never acceptable, including on mirror overrides.
   curl -fsL --proto '=https' -o "$tmp/checksums.txt" "${base}/checksums.txt" || { echo "下载 checksums.txt 失败，拒绝安装未校验的发布包" >&2; return 1; }
+  curl -fsL --proto '=https' -o "$tmp/checksums.txt.sig" "${base}/checksums.txt.sig" || { echo "下载 checksums.txt.sig 失败，拒绝安装未签名发布包" >&2; return 1; }
+  verify_signed_release "$tmp/checksums.txt" "$tmp/checksums.txt.sig" || return 1
   expected="$(awk -v a="$asset" '$2 == a || $2 == "*"a {print $1; exit}' "$tmp/checksums.txt")"
   if ! [[ "$expected" =~ ^[0-9a-fA-F]{64}$ ]]; then
     echo "checksums.txt 中缺少 ${asset} 的合法 SHA-256，拒绝安装" >&2; return 1

@@ -107,7 +107,9 @@ panel.example.com {
    ```
 3. **节点 agent 升级**：面板节点列表 → 操作菜单 → 升级，选择目标版本，agent 自行下载校验、原子安装到 `/usr/local/bin` 并重启确认，失败自动回滚，无需手动 `install`；开启面板通道的节点经面板缓存拉取。面板与 agent 建议同批升级到同一版本。
 
-**降级注意**：面板内升级选择旧版本需二次确认；降级只能到支持 `--version` 冒烟校验的版本（自升级功能首版起），更旧版本会被拒绝，请改用脚本指定 `FLYX_VERSION` 降级。降级前务必备份数据库与 `master.key`，新版数据库结构未必与旧版兼容，必要时连同备份一起恢复。
+**降级注意**：面板内升级选择旧版本需二次确认；面板与 Agent 均禁止未经节点本地 root 授权的降级：面板需在面板机创建 root 拥有的 `/etc/flyx-panel/allow-downgrade`，Agent 需在节点创建 root 拥有的 `/etc/flyx-agent/allow-downgrade`（均须为非符号链接普通文件）。降级只能到支持 `--version` 冒烟校验的版本（自升级功能首版起），更旧版本会被拒绝，请改用脚本指定 `FLYX_VERSION` 降级。降级前务必备份数据库与 `master.key`，新版数据库结构未必与旧版兼容，必要时连同备份一起恢复。
+
+**安全部署基线**：公网部署必须在 HTTPS 反向代理/Cloudflare 后使用（面板默认仅监听 `127.0.0.1`）；安装/升级节点需系统存在 `openssl`（用于发布清单签名校验）；`/etc/flyx-panel` 与 `/var/lib/flyx-panel` 仅面板用户可读，节点机 `/etc/flyx-agent` 仅 agent 用户可读，`master.key` 与数据库必须一起离线备份。Agent 当前仍持有 `CAP_SETUID/CAP_SETGID` 以按内核类型降权并调用受控 root helper，生产环境请保持专用节点、最小化面板/节点暴露面，后续版本将拆分独立特权 helper 进一步收敛该权限。
 
 ### 环境变量
 
@@ -139,7 +141,8 @@ panel.example.com {
 - 订阅流量计量走内核 stats API：Xray 入站可计量；sing-box 官方构建不含 `with_v2ray_api`，其协议（Hysteria2/TUIC/AnyTLS/Naïve 等）不计量（面板日志与前端文案会标注，带该 tag 的自定义构建可计量）。WireGuard/Snell/Mieru/共享密码 Shadowsocks/ShadowTLS 不计量，流量上限对这些协议不触发。
 - 在线 IP 统计暂不支持（内核不提供 per-user 源 IP）：在线 IP 上限不会触发暂停/停用；24 小时订阅拉取 IP 限制与拉取记录可用。
 - 备份导入为两步流程（预览 → 确认敏感项后落库）；SNI mux fallback 仅允许 loopback 目标。
-- 外部内核下载镜像需在 agent 本地配置 `download_hosts`（官方 GitHub 直连与面板通道不受影响）；checksums 未签名（面板在线升级同此口径：信任 GitHub 账号与 TLS）。
+- 外部内核下载镜像需在 agent 本地配置 `download_hosts`（官方 GitHub 直连与面板通道不受影响）。
+- 发布包完整性：面板/Agent/安装脚本除 SHA-256 外强制校验 `checksums.txt.sig`（离线 Ed25519 私钥签名，公钥内置于 `release-public-key.hex` 与脚本中）；未签名或验签失败的发布包一律拒绝安装/升级。发布时用 `scripts/sign-release.sh checksums.txt <离线私钥>` 生成签名并随发布资产上传。
 - 无 arm64 发布包；Passkey 需 HTTPS 域名且未在全部认证器上实测；Loon/QX 订阅字段按公开惯例生成，未在真实客户端逐一验证。
 
 ## 致谢

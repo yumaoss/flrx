@@ -428,6 +428,27 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
 pub fn is_downgrade(target: &str, current: &str) -> bool {
     compare_versions(target, current) == Ordering::Less
 }
+/// Agent-side anti-downgrade gate: root must create a non-symlink,
+/// root-owned marker `/etc/flyx-agent/allow-downgrade` on the node.
+/// A compromised panel (or stolen panel credentials) therefore cannot
+/// silently roll agents back to old releases with known bugs.
+fn allow_downgrade_marker_present() -> bool {
+    let path = Path::new("/etc/flyx-agent/allow-downgrade");
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.uid() != 0 {
+            return false;
+        }
+    }
+    true
+}
 
 /// (EI_CLASS, EI_DATA, e_machine) from an ELF header.
 pub fn parse_elf_header(bytes: &[u8]) -> Result<(u8, u8, u16)> {
@@ -598,6 +619,7 @@ fn normalize_panel_base_url(raw: &str) -> Result<String> {
 /// use [`panel_release_label`] for messages.
 pub fn panel_release_url(base_url: &str, version: &str, file: &str, token: &str) -> Result<String> {
     if file != "checksums.txt"
+        && file != flyx_common::release::RELEASE_SIGNATURE_FILE
         && file != asset_name("amd64")
         && file != asset_name("arm64")
     {
@@ -1492,10 +1514,17 @@ pub async fn upgrade_agent_with_options(
 ) -> Result<UpgradeOutcome> {
     let version = normalize_version(raw_version)?;
     let current = crate::config::AGENT_VERSION;
-    if is_downgrade(&version, current) && !allow_downgrade {
-        bail!(
-            "目标版本 v{version} 低于当前版本 v{current}，降级需要显式确认（allowDowngrade），已拒绝"
-        );
+    if is_downgrade(&version, current) {
+        if !allow_downgrade {
+            bail!(
+                "目标版本 v{version} 低于当前版本 v{current}，降级需要显式确认（allowDowngrade），已拒绝"
+            );
+        }
+        if !allow_downgrade_marker_present() {
+            bail!(
+                "目标版本 v{version} 低于当前版本 v{current}：节点禁止未经 root 本地授权的降级，请在节点创建 root 拥有的 /etc/flyx-agent/allow-downgrade 后重试"
+            );
+        }
     }
     // Validate panel inputs up front (pinned hash format, token
     // charset, base URL) so a malformed command fails before any
@@ -1595,6 +1624,30 @@ pub async fn upgrade_agent_with_options(
             )
         }
     };
+    let (sig_url, sig_label) =
+        file_endpoint(flyx_common::release::RELEASE_SIGNATURE_FILE)?;
+    let signature = match download_capped(
+        &client,
+        &sig_url,
+        &sig_label,
+        4096,
+        CHECKSUMS_TIMEOUT,
+    )
+    .await
+    {
+        Ok(sig) => sig,
+        Err(e) if panel.is_some() => bail!(
+            "面板通道下载 v{version} 的发布清单签名失败：{e}；请检查面板发布包缓存是否就绪"
+        ),
+        Err(e) => {
+            return Err(e.context(format!(
+                "获取 v{version} 的发布清单签名 {} 失败",
+                flyx_common::release::RELEASE_SIGNATURE_FILE
+            )))
+        }
+    };
+    flyx_common::release::verify_release_checksums(&sums, &signature)
+        .map_err(|e| anyhow!("v{version} {e}"))?;
     let sums_text = String::from_utf8_lossy(&sums);
     let expected = match &panel {
         Some(pd) => verify_panel_checksum(&sums_text, &asset, &pd.sha256)?,

@@ -728,6 +728,7 @@ dependencies = [
  "base64 0.22.1",
  "bcrypt",
  "chrono",
+ "ed25519-dalek",
  "hex",
  "hmac",
  "md-5",
