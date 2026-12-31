@@ -75,7 +75,7 @@ LEGACY_TUNE_PATH="/etc/sysctl.d/99-flyx-tune.conf"
 # Refuse symlinked install dirs/unit/tune files: chown -R /
 # install / the tune migration copy would follow them outside
 # the expected tree.
-for p in /etc/flyx-agent /etc/flyx-agent/config.json /var/lib/flyx-agent /etc/systemd/system/flyx-agent.service "$TUNE_PATH" "$LEGACY_TUNE_PATH"; do
+for p in /etc/flyx-agent /etc/flyx-agent/config.json /var/lib/flyx-agent /etc/systemd/system/flyx-agent.service /etc/systemd/system/flyx-fw-early.service "$TUNE_PATH" "$LEGACY_TUNE_PATH"; do
   if [ -L "$p" ]; then
     echo "拒绝安装: $p 是符号链接，请先移除后重试" >&2
     exit 1
@@ -233,6 +233,42 @@ fi
 BIN_PATH="/usr/local/bin/flyx-agent"
 CFG_DIR="/etc/flyx-agent"
 DATA_DIR="/var/lib/flyx-agent"
+# Custom data_dir (FW-28): an existing config may point the
+# agent at a non-default data dir; every path below (mkdir,
+# chown, backup/rollback, both units' ReadWritePaths and the
+# early fragment location, rewritten config) must follow it,
+# or the early unit restores from the wrong place and the
+# agent cannot write its real data dir under the unit sandbox.
+# Parsed with sed only (no jq/python assumption) and validated
+# conservatively before any mutation: absolute, sed-safe
+# charset, no .. or empty components, not a system root or
+# the config dir, not a symlink. Invalid aborts loudly
+# instead of silently installing against the default.
+if [ -f "$CFG_DIR/config.json" ]; then
+  _custom_data_dir="$(sed -n 's/.*"data_dir"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CFG_DIR/config.json" | head -n 1)"
+  _custom_data_dir="${_custom_data_dir%/}"
+  if [ -n "$_custom_data_dir" ] && [ "$_custom_data_dir" != "$DATA_DIR" ]; then
+    _bad_data_dir=0
+    case "$_custom_data_dir" in
+      /*/*) ;;
+      *) _bad_data_dir=1 ;;
+    esac
+    case "$_custom_data_dir" in
+      *[!A-Za-z0-9._/-]*|*/../*|*/..|*//*|*/./*) _bad_data_dir=1 ;;
+    esac
+    case "$_custom_data_dir" in
+      /etc|/usr|/var|/var/lib|/home|/root|/bin|/sbin|/lib|/lib64|/proc|/sys|/dev|/run|/boot|"$CFG_DIR"|"$CFG_DIR"/*) _bad_data_dir=1 ;;
+    esac
+    if [ -L "$_custom_data_dir" ]; then _bad_data_dir=1; fi
+    if [ "$_bad_data_dir" = 1 ]; then
+      echo "拒绝安装: 现有 config.json 的 data_dir 不合法或不安全: $_custom_data_dir（需为绝对路径、无 ..、非系统目录/符号链接），请修正后重试" >&2
+      exit 1
+    fi
+    DATA_DIR="$_custom_data_dir"
+    echo "使用现有 config.json 的自定义 data_dir: $DATA_DIR"
+  fi
+fi
+
 UNIT_PATH="/etc/systemd/system/flyx-agent.service"
 # Tune conf handling, same rules as the agent: a conf counts as
 # holding a tune only when it parses to at least one managed
@@ -467,8 +503,8 @@ elif [ ! -x /usr/local/bin/flyx-agent ]; then
   exit 1
 fi
 
-mkdir -p -m 700 /etc/flyx-agent /var/lib/flyx-agent
-chmod 700 /etc/flyx-agent /var/lib/flyx-agent
+mkdir -p -m 700 "$CFG_DIR" "$DATA_DIR"
+chmod 700 "$CFG_DIR" "$DATA_DIR"
 # The unit narrows ReadWritePaths to the tune files. Merge the
 # legacy 99-flyx-tune.conf and the new 99-zz-flyx-tune.conf by
 # managed-key union (mtime conflict winner, unknown keys
@@ -530,7 +566,7 @@ if [ "$KEEP_CONFIG" = 0 ]; then
   "addr": "${PANEL_ADDR}",
   "secret": "${NODE_SECRET}",
   "scheme": "${PANEL_SCHEME}",
-  "data_dir": "/var/lib/flyx-agent"${ALLOW_INSECURE_JSON}
+  "data_dir": "$DATA_DIR"${ALLOW_INSECURE_JSON}
 }
 EOF
   )
@@ -545,6 +581,8 @@ chown -h flyx-agent:flyx-agent /etc/flyx-agent/config.json
 chmod 600 /etc/flyx-agent/config.json
 
 install -m 0644 "$SCRIPT_DIR/flyx-agent.service" /etc/systemd/system/flyx-agent.service
+# ReadWritePaths must cover the real (possibly custom) data dir.
+sed -i "s|/var/lib/flyx-agent|$DATA_DIR|g" /etc/systemd/system/flyx-agent.service
 # Early-boot firewall restore: applies the agent-maintained
 # confirmed-plan fragment before network-pre.target. Left in
 # place on install rollback (it only ever holds the confirmed

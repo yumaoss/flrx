@@ -126,7 +126,7 @@ impl FirewallManager {
                     self.runtime.lock().await.last_error = format!("启动恢复防火墙失败: {e}");
                 } else {
                     info!("restored persisted flyx_fw host firewall on startup");
-                    let warning = self.cleanup_new_drop_flows(None, &plan).await;
+                    let warning = self.cleanup_confirmed_flows(&plan).await;
                     let text = error_and_notice_text(&warning.unwrap_or_default());
                     let mut rt = self.runtime.lock().await;
                     rt.last_error = merge_last_error_notices(&rt.last_error, &text);
@@ -175,6 +175,11 @@ impl FirewallManager {
     /// newly installed Docker / UFW / firewalld / SSH port changes are
     /// always reflected immediately).
     pub async fn probe_host(&self) -> FirewallHostProbe {
+        // Reclaim expired temporary openings before the health
+        // check (FW-21): an expired-but-present restricted port
+        // otherwise reads as an externally tampered table and
+        // the probe reports a false flush/heal cycle.
+        self.reclaim_expired_temporary(None).await;
         let (nft_available, nft_version) = match self.executor.run(None, &["-v"]).await {
             Ok(v) => (true, v.trim().to_string()),
             Err(_) => (false, String::new()),
@@ -535,7 +540,7 @@ impl FirewallManager {
         match self.executor.run(Some(&script), &["-f", "-"]).await {
             Ok(_) => {
                 warn!("flyx_fw table was missing/empty; re-applied confirmed plan (external flush self-heal)");
-                let warning = self.cleanup_new_drop_flows(None, &plan).await;
+                let warning = self.cleanup_confirmed_flows(&plan).await;
                 // The heal itself is a notice the operator
                 // should see (something flushed the table);
                 // merge it with the cleanup text and preserve
@@ -551,7 +556,7 @@ impl FirewallManager {
                 let heal_text = error_and_notice_text(&heal_text);
                 {
                     let mut rt = self.runtime.lock().await;
-                    rt.last_error = append_last_error_text(&rt.last_error, &heal_text);
+                    rt.last_error = merge_last_error_notices(&rt.last_error, &heal_text);
                 }
                 self.arm_reaper_for_confirmed().await;
                 (true, None)
@@ -1013,9 +1018,24 @@ impl FirewallManager {
         }
         let mgr = self.clone();
         tokio::spawn(async move {
-            let now = Utc::now().timestamp_millis();
-            let wait_ms = (expires_at_ms - now).clamp(0, 3_600_000) as u64 + 1000;
-            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            // Sleep in <=1h slices and re-check (FW-28): an
+            // expiry more than 1h out used to wake after the
+            // 1h clamp, find nothing expired, and never re-arm,
+            // leaving the opening to the periodic backstop.
+            loop {
+                let now = Utc::now().timestamp_millis();
+                if expires_at_ms <= now {
+                    break;
+                }
+                let wait_ms = (expires_at_ms - now).clamp(0, 3_600_000) as u64 + 1000;
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                // Superseded by a newer generation/expiry: the
+                // newer reaper owns reclaim now.
+                let rt = mgr.runtime.lock().await;
+                if rt.reaper_armed.as_ref() != Some(&(generation.clone(), expires_at_ms)) {
+                    return;
+                }
+            }
             {
                 let mut rt = mgr.runtime.lock().await;
                 if rt.reaper_armed.as_ref() == Some(&(generation.clone(), expires_at_ms)) {
@@ -1038,18 +1058,28 @@ impl FirewallManager {
     /// Arm the reaper for whatever temporary openings the live
     /// confirmed plan currently carries (confirm / rollback /
     /// heal paths that make a plan live without a fresh sync).
-    async fn arm_reaper_for_confirmed(&self) {
-        let armed = {
-            let rt = self.runtime.lock().await;
-            rt.confirmed_plan
-                .as_ref()
-                .filter(|p| p.config.enabled)
-                .and_then(|p| next_temporary_expiry(p).map(|e| (p.generation.clone(), e)))
-        };
-        if let Some((generation, expires_at_ms)) = armed {
-            self.spawn_temporary_port_reaper(generation, expires_at_ms)
-                .await;
-        }
+    // Boxed future: reclaim_expired_temporary re-arms the
+    // reaper for remaining openings, and the reaper task
+    // calls reclaim — an unboxed async fn cycle the compiler
+    // cannot prove Send for.
+    fn arm_reaper_for_confirmed(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let armed = {
+                let rt = self.runtime.lock().await;
+                rt.confirmed_plan
+                    .as_ref()
+                    .filter(|p| p.config.enabled)
+                    .and_then(|p| {
+                        next_temporary_expiry(p).map(|e| (p.generation.clone(), e))
+                    })
+            };
+            if let Some((generation, expires_at_ms)) = armed {
+                self.spawn_temporary_port_reaper(generation, expires_at_ms)
+                    .await;
+            }
+        })
     }
 
     /// Reclaim expired temporary managed openings from the live
@@ -1062,7 +1092,7 @@ impl FirewallManager {
     /// (surfaced in last_error), so callers may retry.
     async fn reclaim_expired_temporary(&self, generation: Option<&str>) -> bool {
         let _guard = self.apply_mu.lock().await;
-        let stripped = {
+        let (old_plan, stripped) = {
             let rt = self.runtime.lock().await;
             if rt.pending.is_some() {
                 return true;
@@ -1076,7 +1106,14 @@ impl FirewallManager {
                                 && mp.expires_at_ms <= Utc::now().timestamp_millis()
                         }) =>
                 {
-                    strip_temporary_managed_ports(plan.clone())
+                    // Only the expired entries go (FW-22): a
+                    // concurrent unexpired temporary opening
+                    // (another iperf test) must survive.
+                    let now = Utc::now().timestamp_millis();
+                    let mut next = plan.clone();
+                    next.managed_ports
+                        .retain(|mp| !(mp.expires_at_ms > 0 && mp.expires_at_ms <= now));
+                    (plan.clone(), next)
                 }
                 _ => return true,
             }
@@ -1096,9 +1133,32 @@ impl FirewallManager {
                 format!("回收过期临时防火墙放行失败: {e}");
             return false;
         }
+        // Established flows through the reclaimed opening must
+        // not ride established-accept until timeout (FW-22).
+        let cleanup_warning = self
+            .cleanup_new_drop_flows(Some(&old_plan), &stripped)
+            .await;
         let snapshot = {
             let mut rt = self.runtime.lock().await;
             rt.confirmed_plan = Some(stripped);
+            // A successful reclaim clears its own earlier
+            // failure segment (FW-28) instead of badging until
+            // some unrelated sync overwrites last_error.
+            let (errors, _w, notices) = partition_firewall_segments(&rt.last_error);
+            let mut parts: Vec<String> = errors
+                .into_iter()
+                .filter(|e| !e.contains("回收过期临时"))
+                .chain(notices)
+                .collect();
+            if let Some(w) = cleanup_warning {
+                let text = error_and_notice_text(&w);
+                for seg in flyx_common::firewall::split_firewall_segments(&text) {
+                    if !parts.contains(&seg) {
+                        parts.push(seg);
+                    }
+                }
+            }
+            rt.last_error = parts.join("；");
             PersistedFirewallState {
                 confirmed_plan: rt.confirmed_plan.clone(),
             }
@@ -1114,6 +1174,8 @@ impl FirewallManager {
             return false;
         }
         info!("reclaimed expired temporary firewall managed ports");
+        // Remaining unexpired openings keep their reaper.
+        self.arm_reaper_for_confirmed().await;
         true
     }
 
@@ -1148,7 +1210,7 @@ impl FirewallManager {
                     .map_err(|e| {
                         anyhow!("确认前检测到防火墙表缺失/为空且重新应用失败，未确认: {e}")
                     })?;
-                cleanup_warning = self.cleanup_new_drop_flows(None, candidate).await;
+                cleanup_warning = self.cleanup_confirmed_flows(candidate).await;
             }
         }
         // Persist first so a disk error keeps the pending timer alive instead of
@@ -1243,7 +1305,7 @@ impl FirewallManager {
         ])
         .unwrap_or_default();
         let rollback_text = error_and_notice_text(&rollback_text);
-        rt.last_error = append_last_error_text(&rt.last_error, &rollback_text);
+        rt.last_error = merge_last_error_notices(&rt.last_error, &rollback_text);
         drop(rt);
         self.arm_reaper_for_confirmed().await;
         info!("host firewall rolled back to previous confirmed state");
@@ -1473,7 +1535,7 @@ esac
         let takeover_text = error_and_notice_text(&takeover_text);
         {
             let mut rt = self.runtime.lock().await;
-            rt.last_error = append_last_error_text(&rt.last_error, &takeover_text);
+            rt.last_error = merge_last_error_notices(&rt.last_error, &takeover_text);
         }
 
         drop(_guard);
@@ -1526,8 +1588,32 @@ esac
         old_plan: Option<&FirewallPlan>,
         new_plan: &FirewallPlan,
     ) -> Option<String> {
+        self.cleanup_new_drop_flows_inner(old_plan, new_plan, true)
+            .await
+    }
+
+    /// Startup restore / self-heal variant (FW-21): re-applying
+    /// the already-confirmed plan is not a tightening, so the
+    /// `tightening_warnings(None, …)` "存量连接" notice must not
+    /// be minted (it reappeared on every startup/heal and, via
+    /// notice preservation, never left). Conntrack cleanup of
+    /// flows matching the confirmed drop rules still runs.
+    async fn cleanup_confirmed_flows(&self, plan: &FirewallPlan) -> Option<String> {
+        self.cleanup_new_drop_flows_inner(None, plan, false).await
+    }
+
+    async fn cleanup_new_drop_flows_inner(
+        &self,
+        old_plan: Option<&FirewallPlan>,
+        new_plan: &FirewallPlan,
+        report_tightening: bool,
+    ) -> Option<String> {
         let (calls, partial) = conntrack_delete_calls(old_plan, new_plan);
-        let tightening = tightening_warnings(old_plan, new_plan);
+        let tightening = if report_tightening {
+            tightening_warnings(old_plan, new_plan)
+        } else {
+            Vec::new()
+        };
         if calls.is_empty() && !partial {
             return if tightening.is_empty() {
                 None
@@ -1686,24 +1772,20 @@ fn error_and_notice_text(warning: &str) -> String {
 fn merge_last_error_notices(existing: &str, new_text: &str) -> String {
     let (new_errors, _w, new_notices) = partition_firewall_segments(new_text);
     let (_e, _w2, old_notices) = partition_firewall_segments(existing);
+    // A later successful operation supersedes the historical
+    // auto-rollback notice (FW-38): preserving it forever
+    // kept a stale "已自动回滚" hint after heal/confirm/
+    // takeover had long since restored service. With no new
+    // text (confirm with nothing to report) notices survive.
+    let supersede_rollback = !new_text.trim().is_empty();
     let mut parts: Vec<String> = Vec::new();
-    for part in new_errors.into_iter().chain(new_notices).chain(old_notices) {
-        if !parts.contains(&part) {
-            parts.push(part);
-        }
-    }
-    parts.join("；")
-}
-
-/// Append a new error/notice text to the stored `last_error`
-/// preserving everything already there (heal / takeover /
-/// manual rollback must not erase an unrelated standing
-/// error such as a failed clear).
-fn append_last_error_text(existing: &str, new_text: &str) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    for part in flyx_common::firewall::split_firewall_segments(existing)
+    for part in new_errors
         .into_iter()
-        .chain(flyx_common::firewall::split_firewall_segments(new_text))
+        .chain(new_notices)
+        .chain(old_notices.into_iter().filter(|n| {
+            !supersede_rollback
+                || !(n.contains("已自动回滚") || n.contains("已回滚至上一次确认状态"))
+        }))
     {
         if !parts.contains(&part) {
             parts.push(part);
@@ -1719,9 +1801,38 @@ fn join_warnings_opt(parts: &[Option<String>]) -> Option<String> {
         .filter(|p| !p.is_empty())
         .collect();
     if joined.is_empty() {
+        return None;
+    }
+    // Error-first budgeting (FW-37): the 1024-char cap must
+    // never cut a tail Error segment off behind long warning
+    // text. Segments are kept whole, errors first, then
+    // notices, then warnings, until the budget fills.
+    let (errors, warnings, notices) =
+        partition_firewall_segments(&joined.join("；"));
+    let mut out = String::new();
+    for seg in errors.iter().chain(notices.iter()).chain(warnings.iter()) {
+        let extra = if out.is_empty() {
+            seg.chars().count()
+        } else {
+            seg.chars().count() + 1
+        };
+        if out.chars().count() + extra > 1024 {
+            if out.is_empty() {
+                // A single oversized error segment is kept
+                // truncated rather than dropped entirely.
+                return Some(seg.chars().take(1024).collect());
+            }
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('；');
+        }
+        out.push_str(seg);
+    }
+    if out.is_empty() {
         None
     } else {
-        Some(joined.join("；").chars().take(1024).collect())
+        Some(out)
     }
 }
 
@@ -1929,7 +2040,7 @@ fn rule_matchers(plan: Option<&FirewallPlan>, action: &str) -> BTreeSet<DropMatc
         if !rule.enabled || rule.action != action {
             continue;
         }
-        let srcs: &[String] = if !rule.resolved_sources.is_empty() {
+        let srcs: &[String] = if rule.resolved_sources.iter().any(|x| !x.trim().is_empty()) {
             &rule.resolved_sources
         } else {
             &rule.sources
@@ -2003,23 +2114,46 @@ fn accept_matchers(plan: Option<&FirewallPlan>) -> BTreeSet<DropMatcher> {
     let Some(plan) = plan.filter(|p| p.config.enabled) else {
         return out;
     };
-    if plan.config.auto_allow_inbounds {
-        for mp in &plan.managed_ports {
-            let protos: &[&str] = match mp.protocol.as_str() {
-                "tcp" => &["tcp"],
-                "udp" => &["udp"],
-                "both" => &["tcp", "udp"],
-                _ => continue,
-            };
-            if let Ok(ranges) = parse_port_expr(&mp.port) {
-                for proto in protos {
-                    for r in &ranges {
+    for mp in &plan.managed_ports {
+        // Source-restricted temporary openings render even
+        // with auto_allow_inbounds off, so their flows are
+        // accept-matched for cleanup regardless (FW-22);
+        // unrestricted managed ports only when auto-allowed.
+        if !plan.config.auto_allow_inbounds && mp.allow_sources.is_empty() {
+            continue;
+        }
+        let protos: &[&str] = match mp.protocol.as_str() {
+            "tcp" => &["tcp"],
+            "udp" => &["udp"],
+            "both" => &["tcp", "udp"],
+            _ => continue,
+        };
+        // Restricted openings match only their sources, so
+        // reclaim cleanup does not delete unrelated flows to
+        // the same port.
+        let mut sources: Vec<(String, bool)> = Vec::new();
+        if mp.allow_sources.is_empty() {
+            sources.push((String::new(), false));
+        } else {
+            for raw in &mp.allow_sources {
+                if let Ok((canon, is_v6)) = parse_cidr_or_ip(raw) {
+                    sources.push((canon, is_v6));
+                }
+            }
+            if sources.is_empty() {
+                continue;
+            }
+        }
+        if let Ok(ranges) = parse_port_expr(&mp.port) {
+            for proto in protos {
+                for r in &ranges {
+                    for (source, is_v6) in &sources {
                         out.insert(DropMatcher {
                             proto: (*proto).to_string(),
                             port_from: r.start,
                             port_to: r.end,
-                            source: String::new(),
-                            source_is_v6: false,
+                            source: source.clone(),
+                            source_is_v6: *is_v6,
                         });
                     }
                 }
@@ -2030,7 +2164,7 @@ fn accept_matchers(plan: Option<&FirewallPlan>) -> BTreeSet<DropMatcher> {
         if !lf.enabled {
             continue;
         }
-        let srcs: &[String] = if !lf.resolved_sources.is_empty() {
+        let srcs: &[String] = if lf.resolved_sources.iter().any(|x| !x.trim().is_empty()) {
             &lf.resolved_sources
         } else {
             &lf.sources
@@ -2241,13 +2375,17 @@ fn early_fragment_path(state_path: &Path) -> PathBuf {
     state_path.with_file_name("firewall-early.nft")
 }
 
-fn write_early_fragment(state_path: &Path, plan: Option<&FirewallPlan>) -> Result<()> {
-    let script = match plan {
+fn early_fragment_script(plan: Option<&FirewallPlan>) -> Result<String> {
+    match plan {
         Some(p) if p.config.enabled => {
-            render_firewall_script(&strip_temporary_managed_ports(p.clone()))?
+            render_firewall_script(&strip_temporary_managed_ports(p.clone()))
         }
-        _ => FLYX_FW_DELETE_SCRIPT.to_string(),
-    };
+        _ => Ok(FLYX_FW_DELETE_SCRIPT.to_string()),
+    }
+}
+
+fn write_early_fragment(state_path: &Path, plan: Option<&FirewallPlan>) -> Result<()> {
+    let script = early_fragment_script(plan)?;
     write_file_atomic(&early_fragment_path(state_path), script.as_bytes())
         .map_err(|e| anyhow!("写入开机早期防火墙片段失败: {e}"))
 }
@@ -2259,10 +2397,34 @@ fn persist_state(path: &Path, state: &PersistedFirewallState) -> Result<()> {
             .clone()
             .map(strip_temporary_managed_ports),
     };
+    // Pre-render the early fragment before touching either
+    // file (FW-21): a render failure changes nothing.
+    let early_script = early_fragment_script(stripped.confirmed_plan.as_ref())?;
     let raw = serde_json::to_vec_pretty(&stripped)?;
+    // Snapshot the old state file so a fragment-write failure
+    // rolls the JSON back instead of leaving state and
+    // fragment describing different plans (reboot would
+    // early-apply one and agent-restore the other).
+    let old_raw = std::fs::read(path).ok();
     write_file_atomic(path, &raw)
         .map_err(|e| anyhow!("保存防火墙持久化状态失败: {e}"))?;
-    write_early_fragment(path, stripped.confirmed_plan.as_ref())
+    if let Err(e) = write_file_atomic(&early_fragment_path(path), early_script.as_bytes())
+        .map_err(|e| anyhow!("写入开机早期防火墙片段失败: {e}"))
+    {
+        let rollback = match &old_raw {
+            Some(old) => write_file_atomic(path, old),
+            None => match std::fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(re) if re.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(re) => Err(re),
+            },
+        };
+        return Err(match rollback {
+            Ok(()) => e,
+            Err(re) => anyhow!("{e}；且回滚防火墙持久化状态失败: {re}"),
+        });
+    }
+    Ok(())
 }
 
 fn random_token_hex() -> String {
@@ -2717,8 +2879,34 @@ fn ensure_sshd_probe_hostkey_existed(dir: &Path) -> Result<(PathBuf, bool), SshA
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let path = dir.join("sshd-probe-hostkey");
-    if path.is_file() {
-        return Ok((path, true));
+    // Validate the existing key's shape (FW-28): a symlink,
+    // empty file, or non-0600 mode is not a usable probe key
+    // (sshd refuses too-open host keys; an empty/symlinked
+    // file is residue or tampering in the data dir). Repair
+    // the mode when possible, otherwise regenerate
+    // atomically instead of handing sshd a broken key and
+    // relying on the failure-retry path.
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_file() && meta.len() > 0 => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o777 != 0o600
+                    && std::fs::set_permissions(
+                        &path,
+                        std::fs::Permissions::from_mode(0o600),
+                    )
+                    .is_err()
+                {
+                    return generate_sshd_probe_hostkey(dir).map(|path| (path, false));
+                }
+            }
+            return Ok((path, true));
+        }
+        Ok(_) => {
+            return generate_sshd_probe_hostkey(dir).map(|path| (path, false));
+        }
+        Err(_) => {}
     }
     generate_sshd_probe_hostkey(dir).map(|path| (path, false))
 }
@@ -2730,30 +2918,25 @@ fn regenerate_sshd_probe_hostkey(dir: &Path) -> Result<PathBuf, SshAuthProbeErro
     let _guard = probe_hostkey_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let path = dir.join("sshd-probe-hostkey");
-    match std::fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(SshAuthProbeError::new(
-                "probe_key_failed",
-                format!(
-                    "无法删除损坏的 sshd 探针 host key {} 以重新生成: {e}",
-                    path.display()
-                ),
-            ));
-        }
-    }
-    let _ = std::fs::remove_file(dir.join("sshd-probe-hostkey.pub"));
+    // Atomic rename-over in generate: no window with the key
+    // missing or half-written (FW-28).
     generate_sshd_probe_hostkey(dir)
 }
 
-/// Generate the probe key; caller holds `probe_hostkey_lock`
-/// and has removed any pre-existing key file (ssh-keygen
-/// would otherwise prompt to overwrite).
+/// Generate the probe key atomically (FW-28): ssh-keygen
+/// writes a unique temp file in the same directory, then it
+/// is chmod 0600 and renamed over the final path, so a crash
+/// or concurrent reader never sees a partial key and an
+/// existing key is replaced without an overwrite prompt.
+/// Caller holds `probe_hostkey_lock`.
 fn generate_sshd_probe_hostkey(dir: &Path) -> Result<PathBuf, SshAuthProbeError> {
     let fail = |message: String| SshAuthProbeError::new("probe_key_failed", message);
     let path = dir.join("sshd-probe-hostkey");
+    let tmp_path = dir.join(format!(
+        ".sshd-probe-hostkey.tmp-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
     std::fs::create_dir_all(dir).map_err(|e| {
         fail(format!(
             "无法创建 agent 数据目录 {} 以生成 sshd 探针 host key: {e}",
@@ -2770,10 +2953,12 @@ fn generate_sshd_probe_hostkey(dir: &Path) -> Result<PathBuf, SshAuthProbeError>
         .args(["-t", "ed25519", "-N", "", "-q", "-C"])
         .arg("flyx sshd -T probe key (not a real host key)")
         .arg("-f")
-        .arg(&path)
+        .arg(&tmp_path)
         .output()
         .map_err(|e| fail(format!("ssh-keygen 无法启动，探针 host key 生成失败: {e}")))?;
-    if !out.status.success() || !path.is_file() {
+    if !out.status.success() || !tmp_path.is_file() {
+        let _ = std::fs::remove_file(&tmp_path);
+        let _ = std::fs::remove_file(format!("{}.pub", tmp_path.display()));
         let stderr = String::from_utf8_lossy(&out.stderr);
         let excerpt: String = stderr
             .lines()
@@ -2798,8 +2983,28 @@ fn generate_sshd_probe_hostkey(dir: &Path) -> Result<PathBuf, SshAuthProbeError>
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        if let Err(e) =
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
+        {
+            let _ = std::fs::remove_file(&tmp_path);
+            let _ = std::fs::remove_file(format!("{}.pub", tmp_path.display()));
+            return Err(fail(format!(
+                "无法将 sshd 探针 host key 权限设为 0600: {e}"
+            )));
+        }
     }
+    if let Err(e) = std::fs::rename(&tmp_path, &path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        let _ = std::fs::remove_file(format!("{}.pub", tmp_path.display()));
+        return Err(fail(format!(
+            "无法原子替换 sshd 探针 host key {}: {e}",
+            path.display()
+        )));
+    }
+    // The .pub beside the temp name is not used; the final
+    // .pub (if any) is refreshed best-effort for operators.
+    let tmp_pub = format!("{}.pub", tmp_path.display());
+    let _ = std::fs::rename(&tmp_pub, dir.join("sshd-probe-hostkey.pub"));
     Ok(path)
 }
 
@@ -2828,6 +3033,40 @@ fn collect_sshd_config_auth_segments() -> Vec<SshdConfigSegment> {
     segments
 }
 
+/// Read an sshd config file bounded and regular-file-only
+/// (FW-36): an `Include` glob hitting a FIFO would hang
+/// `read_to_string` forever and a `/dev/zero` symlink would
+/// OOM the agent — `metadata().len()` is 0 for both, so the
+/// old size pre-check saw nothing. Open first, verify the
+/// opened file is regular, then read at most `max + 1` bytes.
+fn read_sshd_config_file(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read;
+    // O_NONBLOCK: opening a FIFO O_RDONLY otherwise blocks
+    // until a writer appears -- the hang this guard exists to
+    // prevent would happen at open, before the type check.
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .ok()?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 fn walk_sshd_config_file(
     path: &Path,
     initial_in_match: bool,
@@ -2853,11 +3092,7 @@ fn walk_sshd_config_file(
         unreadable(segments);
         return;
     }
-    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
-        unreadable(segments);
-        return;
-    }
-    let Ok(content) = std::fs::read_to_string(path) else {
+    let Some(content) = read_sshd_config_file(path, MAX_FILE_BYTES) else {
         unreadable(segments);
         return;
     };
@@ -2994,7 +3229,17 @@ fn sshd_glob_malformed(pattern: &str) -> bool {
                     j += 1;
                 }
                 let start = j;
+                // `\]` inside a class is a literal member, not
+                // the closer (FW-39): scanning past it as the
+                // closer hid unclosed classes (`[a\]b`) and
+                // diverged from glibc glob / wildcard_match.
                 while j < chars.len() && chars[j] != ']' {
+                    if chars[j] == '\\' {
+                        j += 1;
+                        if j >= chars.len() {
+                            break;
+                        }
+                    }
                     j += 1;
                 }
                 if j >= chars.len() || j == start {
@@ -3050,7 +3295,12 @@ fn glob_hits_from_entries(
             Err(()) => faithful = false,
         }
     }
-    hits.sort();
+    // Byte order = C-locale glob order (FW-48). PathBuf's
+    // component-wise Ord and char order can differ from the
+    // byte order sshd's glob(3) returns under LC_COLLATE=C;
+    // a non-C locale sshd remains a known residual (the
+    // agent cannot know sshd's locale).
+    hits.sort_by(|a, b| a.as_os_str().as_encoded_bytes().cmp(b.as_os_str().as_encoded_bytes()));
     (hits, faithful)
 }
 
@@ -3088,6 +3338,16 @@ fn expand_sshd_include_for_auth(
         unreadable(segments);
         return;
     };
+    // Directory-segment glob check before the literal fast
+    // path (FW-48): `Include /etc/ssh/*.d/sshd.conf` has a
+    // literal filename but a glob directory sshd expands.
+    if path
+        .parent()
+        .is_some_and(|dir| sshd_glob_has_meta(&dir.to_string_lossy()))
+    {
+        unreadable(segments);
+        return;
+    }
     if !sshd_glob_has_meta(name) {
         // Literal target: sshd reads it if present; missing or
         // unreadable is undeterminable here (the file might
@@ -3182,11 +3442,7 @@ fn collect_sshd_config_files_from(main: &Path, seed_dropin_dir: bool) -> SshdCon
             complete = false;
             break;
         }
-        if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
-            complete = false;
-            continue;
-        }
-        let Ok(content) = std::fs::read_to_string(&path) else {
+        let Some(content) = read_sshd_config_file(&path, MAX_FILE_BYTES) else {
             complete = false;
             continue;
         };
@@ -3238,6 +3494,12 @@ fn expand_sshd_include_pattern(pattern: &str) -> (Vec<PathBuf>, bool) {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return (Vec::new(), false);
     };
+    if path
+        .parent()
+        .is_some_and(|dir| sshd_glob_has_meta(&dir.to_string_lossy()))
+    {
+        return (Vec::new(), false);
+    }
     if !sshd_glob_has_meta(name) {
         return (vec![path], true);
     }
@@ -4445,7 +4707,10 @@ Match User backup
         assert!(dir.join("firewall-early.nft").exists());
         let probe = mgr.probe_host().await;
         assert!(probe.confirmed && probe.table_active);
-        assert!(probe.last_error.contains("删除 flyx_fw"));
+        // FW-38: the probe's heal re-applied the confirmed
+        // plan, superseding the clear-failure error instead
+        // of preserving it forever beside the heal notice.
+        assert!(!probe.last_error.contains("删除 flyx_fw"), "{}", probe.last_error);
 
         // FW-01: a successful clear removes BOTH persisted
         // artifacts (state + early-boot fragment) and disarms
@@ -4913,5 +5178,142 @@ Match User backup
             "disable must not delete the table when persist fails (preflight -c excepted)"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn batch4_agent_fixes() {
+        use flyx_common::firewall::FirewallManagedPort;
+        // FW-22/28: reclaim removes only expired, keeps
+        // unexpired, clears its own failure segment, re-arms.
+        let dir = temp_dir("batch4-reclaim");
+        let fake = Arc::new(FakeNft::new());
+        let mgr = FirewallManager::with_executor(&dir, fake.clone());
+        let now = Utc::now().timestamp_millis();
+        let mut plan = enabled_plan(52021, false);
+        plan.config.auto_allow_inbounds = false;
+        plan.managed_ports = vec![
+            FirewallManagedPort {
+                protocol: "both".into(), port: "5201".into(),
+                source: "iperf".into(), allow_sources: vec!["203.0.113.7".into()],
+                expires_at_ms: now - 1000, ..Default::default()
+            },
+            FirewallManagedPort {
+                protocol: "both".into(), port: "5202".into(),
+                source: "iperf".into(), allow_sources: vec!["203.0.113.8".into()],
+                expires_at_ms: now + 3_600_000, ..Default::default()
+            },
+        ];
+        {
+            let mut rt = mgr.runtime.lock().await;
+            rt.confirmed_plan = Some(plan.clone());
+            rt.last_error = "回收过期临时防火墙放行失败: boom".into();
+        }
+        // accept_matchers includes restricted even with
+        // auto_allow_inbounds off, source-scoped.
+        let matchers = accept_matchers(Some(&plan));
+        assert!(matchers.iter().any(|m| m.port_from == 5201 && m.source == "203.0.113.7"));
+        assert!(mgr.reclaim_expired_temporary(None).await);
+        {
+            let rt = mgr.runtime.lock().await;
+            let ports: Vec<&str> = rt.confirmed_plan.as_ref().unwrap()
+                .managed_ports.iter().map(|m| m.port.as_str()).collect();
+            assert_eq!(ports, vec!["5202"], "unexpired opening must survive");
+            assert!(!rt.last_error.contains("回收过期临时"), "{}", rt.last_error);
+            assert!(rt.reaper_armed.is_some(), "remaining opening re-armed");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // FW-21(1): persist rolls JSON back when fragment
+        // write fails (fragment path is a directory).
+        let dir = temp_dir("batch4-persist");
+        let state = dir.join("firewall-state.json");
+        std::fs::write(&state, "{\"confirmedPlan\":null}").unwrap();
+        std::fs::create_dir(dir.join("firewall-early.nft")).unwrap();
+        let plan = enabled_plan(52021, false);
+        assert!(persist_state(&state, &PersistedFirewallState {
+            confirmed_plan: Some(plan),
+        }).is_err());
+        assert_eq!(std::fs::read_to_string(&state).unwrap(), "{\"confirmedPlan\":null}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // FW-38: merge supersedes rollback notice + old errors;
+        // join keeps tail error under cap.
+        let merged = merge_last_error_notices(
+            "旧错误；防火墙变更超时未确认，已自动回滚至上一次确认状态",
+            "检测到 flyx_fw 表缺失/为空，已自动重新应用已确认防火墙规则",
+        );
+        assert!(!merged.contains("旧错误"), "{merged}");
+        assert!(!merged.contains("已自动回滚"), "{merged}");
+        assert!(merged.contains("已自动重新应用"), "{merged}");
+        let long_warning = format!("规则「{}」将 SSH 端口 22 对任意来源放行", "x".repeat(900));
+        let joined = join_warnings_opt(&[
+            Some(long_warning),
+            Some("后台同步防火墙失败：超时".into()),
+        ]).unwrap();
+        assert!(joined.contains("后台同步防火墙失败"), "{joined}");
+        assert!(joined.chars().count() <= 1024);
+
+        // FW-36: FIFO / non-regular rejected without hanging;
+        // oversize rejected.
+        let dir = temp_dir("batch4-read");
+        let fifo = dir.join("fifo.conf");
+        #[cfg(unix)]
+        {
+            let cpath = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+            assert!(read_sshd_config_file(&fifo, 1024).is_none());
+            assert!(read_sshd_config_file(Path::new("/dev/zero"), 1024).is_none());
+        }
+        let big = dir.join("big.conf");
+        std::fs::write(&big, "x".repeat(2048)).unwrap();
+        assert!(read_sshd_config_file(&big, 1024).is_none());
+        let ok = dir.join("ok.conf");
+        std::fs::write(&ok, "Port 22\n").unwrap();
+        assert_eq!(read_sshd_config_file(&ok, 1024).as_deref(), Some("Port 22\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // FW-39: escaped ] in class.
+        assert!(sshd_glob_malformed(r"[a\]b.conf"), "unclosed class");
+        // `[a\]` alone is an unclosed class (the escaped ]
+        // is a member, not the closer): malformed, not a
+        // faithful glob. With a real closer it expands.
+        assert!(sshd_glob_malformed(r"[a\]*.conf"));
+        assert!(!sshd_glob_malformed(r"[a\]]*.conf"));
+        assert!(wildcard_match(r"[a\]]*.conf", "].conf"));
+        assert!(wildcard_match(r"[a\]]*.conf", "ax.conf"));
+        // The escaped ] keeps the class open, so the
+        // [:alpha:] inside it is a POSIX construct the
+        // expander cannot faithfully reproduce: malformed
+        // (the old scan closed at \] and missed it).
+        assert!(sshd_glob_malformed(r"[a\][:alpha:]].conf"));
+
+        // FW-48(2): directory-segment glob not literal.
+        let (_t, faithful) = expand_sshd_include_pattern("/etc/ssh/*.d/sshd.conf");
+        assert!(!faithful);
+        let (targets, faithful) = expand_sshd_include_pattern("/etc/ssh/sshd.conf");
+        assert!(faithful && targets.len() == 1);
+
+        // FW-28(2): empty/symlink probe key regenerated shape;
+        // mode repaired. (ssh-keygen may be absent: skip then.)
+        if crate::privs::trusted_program("ssh-keygen").is_some() {
+            let dir = temp_dir("batch4-hostkey");
+            std::fs::write(dir.join("sshd-probe-hostkey"), "").unwrap();
+            let (key, existed) = ensure_sshd_probe_hostkey_existed(&dir).unwrap();
+            assert!(!existed);
+            assert!(std::fs::metadata(&key).unwrap().len() > 0);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(std::fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
+                std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+                let (key2, existed2) = ensure_sshd_probe_hostkey_existed(&dir).unwrap();
+                assert!(existed2 && key2 == key);
+                assert_eq!(std::fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
+            }
+            // No temp residue.
+            assert!(std::fs::read_dir(&dir).unwrap().flatten()
+                .all(|e| !e.file_name().to_string_lossy().contains(".tmp-")));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
