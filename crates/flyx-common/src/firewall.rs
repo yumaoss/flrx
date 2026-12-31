@@ -212,6 +212,28 @@ pub struct FirewallPlan {
     /// agent fills it from its own detection before applying.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ssh_ports: Vec<u16>,
+    /// Panel HTTP/WS listen port on the panel host
+    /// (`SERVER_ADDR`), threaded by the panel so sensitive-port
+    /// subtraction/warnings follow a custom panel port instead
+    /// of assuming 6365 (FW-25). Absent/0 on old panels and
+    /// persisted plans: `panel_port()` falls back to
+    /// `PANEL_PORT`. Old agents ignore the unknown field.
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub panel_port: u16,
+}
+
+fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
+}
+
+impl FirewallPlan {
+    pub fn panel_port(&self) -> u16 {
+        if self.panel_port == 0 {
+            PANEL_PORT
+        } else {
+            self.panel_port
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -475,11 +497,27 @@ pub fn classify_sshd_t_failure(stderr: &str) -> SshAuthProbeError {
             ),
         );
     }
-    if (lower.contains("sshd_config") || lower.contains("configuration file"))
+    // An unreadable Include target (any config path, not only
+    // ones literally named sshd_config) is config_unreadable,
+    // not generic permission (FW-48): permission allows the
+    // config fallback判定, but a file sshd could not read may
+    // carry the auth directives, so判定 from the rest could
+    // suppress the SSH warning wrongly. Host-key/privsep
+    // paths are classified above; a remaining absolute-path
+    // open failure is a config file.
+    let path_open_failure = lower.lines().any(|line| {
+        line.contains('/')
+            && (line.contains("permission denied")
+                || line.contains("no such file")
+                || line.contains("could not open")
+                || line.contains("cannot open"))
+    });
+    if ((lower.contains("sshd_config") || lower.contains("configuration file"))
         && (lower.contains("permission denied")
             || lower.contains("no such file")
             || lower.contains("could not open")
-            || lower.contains("cannot open"))
+            || lower.contains("cannot open")))
+        || path_open_failure
     {
         return SshAuthProbeError::new(
             "config_unreadable",
@@ -774,26 +812,63 @@ fn parse_sshd_match_line(value: &str) -> Option<bool> {
     if tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("all") {
         return Some(true);
     }
-    const FLAG_CRITERIA: &[&str] = &["all", "canonical", "final", "invalid-user"];
+    // sshd_config(5) criteria only: `all` / `invalid-user`
+    // single-token flags (invalid-user may combine with
+    // criteria-pattern pairs) and the pattern criteria below
+    // (`version` since OpenSSH 10.0). Client-only ssh_config
+    // criteria (`canonical`, `final`, `exec`, `tagged`,
+    // `command`, `sessiontype`, ...) are config sshd rejects,
+    // so accepting them could judge key-only from a file the
+    // running sshd never loaded. Criterion negation is
+    // pattern-level in sshd (`Match User *,!root`); a
+    // `!criterion` prefix is ssh_config syntax sshd rejects,
+    // so it stays invalid here (conservative unknown).
+    // `criterion=pattern` (and `criterion = pattern`) is
+    // accepted by sshd and supported.
     const PATTERN_CRITERIA: &[&str] = &[
         "user", "group", "host", "localaddress", "localport", "address",
-        "rdomain", "exec", "tagged", "command", "sessiontype",
+        "rdomain", "version",
     ];
     let mut i = 0;
+    let mut saw_criterion = false;
     while i < tokens.len() {
-        let crit = tokens[i].to_ascii_lowercase();
-        if FLAG_CRITERIA.contains(&crit.as_str()) {
+        let token = tokens[i].as_str();
+        if token.eq_ignore_ascii_case("invalid-user") {
+            saw_criterion = true;
             i += 1;
-        } else if PATTERN_CRITERIA.contains(&crit.as_str()) {
-            if i + 1 >= tokens.len() {
+            continue;
+        }
+        // `criterion=pattern` in one token.
+        if let Some((crit, pattern)) = token.split_once('=') {
+            if !PATTERN_CRITERIA
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(crit))
+                || pattern.is_empty()
+            {
                 return None;
             }
-            i += 2;
-        } else {
+            saw_criterion = true;
+            i += 1;
+            continue;
+        }
+        if !PATTERN_CRITERIA
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(token))
+        {
             return None;
         }
+        // `criterion pattern` or `criterion = pattern`.
+        let mut j = i + 1;
+        if j < tokens.len() && tokens[j] == "=" {
+            j += 1;
+        }
+        if j >= tokens.len() || tokens[j].is_empty() {
+            return None;
+        }
+        saw_criterion = true;
+        i = j + 1;
     }
-    Some(false)
+    saw_criterion.then_some(false)
 }
 
 /// Resolve effective sshd authentication from config segments
@@ -1242,8 +1317,11 @@ pub fn ssh_source_rules_fingerprint(cfg: &FirewallConfig, ssh_ports: &[u16]) -> 
             )
         })
         .collect();
-    rules.sort();
-    let mut forwards: Vec<String> = cfg
+    // FW-17: rule order is semantic (first match wins): an
+    // accept moved before a covering drop widens SSH
+    // exposure, so the fingerprint keeps configured order
+    // instead of sorting it away.
+    let forwards: Vec<String> = cfg
         .local_forwards
         .iter()
         .filter(|lf| {
@@ -1265,7 +1343,6 @@ pub fn ssh_source_rules_fingerprint(cfg: &FirewallConfig, ssh_ports: &[u16]) -> 
             )
         })
         .collect();
-    forwards.sort();
     let mut ifaces: Vec<String> = cfg
         .custom_interfaces
         .iter()
@@ -1275,7 +1352,7 @@ pub fn ssh_source_rules_fingerprint(cfg: &FirewallConfig, ssh_ports: &[u16]) -> 
     ifaces.sort();
     ifaces.dedup();
     let canonical = format!(
-        "v2|enabled={}|input={}|forward={}|docker={}|auto_in={}|auto_fwd={}|ports={:?}|ifaces={}|{}|{}",
+        "v3|enabled={}|input={}|forward={}|docker={}|auto_in={}|auto_fwd={}|ports={:?}|ifaces={}|{}|{}",
         cfg.enabled,
         cfg.input_policy.trim().to_ascii_lowercase(),
         cfg.forward_policy.trim().to_ascii_lowercase(),
@@ -1666,8 +1743,15 @@ pub fn valid_iface_pattern(raw: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
+fn has_nonblank_source(sources: &[String]) -> bool {
+    sources.iter().any(|s| !s.trim().is_empty())
+}
+
 fn effective_sources<'a>(sources: &'a [String], resolved: &'a [String]) -> &'a [String] {
-    if !resolved.is_empty() {
+    // A resolved list holding only blanks (`[""]`) is no
+    // resolution at all (FW-20): fall back to the entered
+    // sources instead of rendering zero rules.
+    if has_nonblank_source(resolved) {
         resolved
     } else {
         sources
@@ -1766,12 +1850,25 @@ fn sanitize_comment(raw: &str) -> String {
     // Braces are stripped too: a rule name like `a{b` in a
     // comment would corrupt brace-depth accounting when the
     // live listing is parsed back (chain_rule_counts).
-    raw.chars()
-        .filter(|c| {
-            !c.is_control() && !matches!(c, '"' | '\\' | '\n' | '\r' | '{' | '}')
-        })
-        .take(64)
-        .collect()
+    // Corner brackets go as well (FW-37): warning texts quote
+    // names in `「…」`, and an unclosed `「` in a name must
+    // not swallow the segment tail when stored text is split.
+    // Truncation is by UTF-8 bytes on a char boundary
+    // (FW-15): nft caps comments at 128 bytes, and 64 CJK
+    // chars (192 bytes) blew past it and failed the whole
+    // apply. 100 bytes leaves room for the longest prefix
+    // (`flyx_fw_redir: `, 15 bytes) under the cap.
+    let mut out = String::new();
+    for c in raw.chars().filter(|c| {
+        !c.is_control()
+            && !matches!(c, '"' | '\\' | '\n' | '\r' | '{' | '}' | '「' | '」')
+    }) {
+        if out.len() + c.len_utf8() > 100 {
+            break;
+        }
+        out.push(c);
+    }
+    out
 }
 
 pub fn validate_firewall_config(cfg: &FirewallConfig) -> Result<()> {
@@ -1822,6 +1919,15 @@ pub fn validate_firewall_config(cfg: &FirewallConfig) -> Result<()> {
             }
         } else {
             parse_port_expr(&rule.port).map_err(|e| anyhow!("规则 {label} {e}"))?;
+        }
+        // Blank source elements (`[""]`) are rejected, not
+        // silently dropped (FW-20): dropping them rendered
+        // zero nft rules for the rule — a drop rule turned
+        // fail-open with no warning. Empty list = any source.
+        if rule.sources.iter().any(|x| x.trim().is_empty())
+            || rule.resolved_sources.iter().any(|x| x.trim().is_empty())
+        {
+            bail!("规则 {label} 来源 IP/CIDR 含空白项，请删除空白项（任意来源请将来源留空）");
         }
         // Validate user-entered sources and resolved_sources
         split_v4_v6_sources(&rule.sources).map_err(|e| anyhow!("规则 {label} {e}"))?;
@@ -1879,6 +1985,11 @@ pub fn validate_firewall_config(cfg: &FirewallConfig) -> Result<()> {
                 lf.to_port
             );
         }
+        if lf.sources.iter().any(|x| x.trim().is_empty())
+            || lf.resolved_sources.iter().any(|x| x.trim().is_empty())
+        {
+            bail!("本机端口转发 {label} 来源 IP/CIDR 含空白项，请删除空白项（任意来源请将来源留空）");
+        }
         split_v4_v6_sources(&lf.sources).map_err(|e| anyhow!("本机端口转发 {label} {e}"))?;
         split_v4_v6_sources(&lf.resolved_sources)
             .map_err(|e| anyhow!("本机端口转发 {label} {e}"))?;
@@ -1904,6 +2015,21 @@ pub fn validate_firewall_config(cfg: &FirewallConfig) -> Result<()> {
 
 pub fn validate_firewall_plan(plan: &FirewallPlan) -> Result<()> {
     validate_firewall_config(&plan.config)?;
+    // Custom panel port (FW-25): validate_firewall_config only
+    // knows the default 6365; an any-source redirect onto the
+    // actual panel port is rejected here too.
+    for lf in &plan.config.local_forwards {
+        let lf_any_source = (lf.sources.iter().all(|x| x.trim().is_empty())
+            && lf.resolved_sources.iter().all(|x| x.trim().is_empty())
+            && lf.source_node_ids.is_empty())
+            || sources_contain_anywhere(&lf.sources, &lf.resolved_sources);
+        if lf.enabled && lf_any_source && lf.to_port == plan.panel_port() {
+            bail!(
+                "本机端口转发将任意来源重定向到面板端口 {}，已默认拒绝；如确需使用请先限制来源 IP/节点",
+                plan.panel_port()
+            );
+        }
+    }
     for mp in &plan.managed_ports {
         if !matches!(mp.protocol.as_str(), "tcp" | "udp" | "both") {
             bail!("自动放行端口协议无效: {}", mp.protocol);
@@ -1921,6 +2047,9 @@ pub fn validate_firewall_plan(plan: &FirewallPlan) -> Result<()> {
                 Ok(_) => {}
                 Err(_) => bail!("自动放行端口 {} 的监听地址无效: {addr:?}", mp.port),
             }
+        }
+        if mp.allow_sources.iter().any(|x| x.trim().is_empty()) {
+            bail!("自动放行端口 {} 的来源限制含空白项，拒绝渲染", mp.port);
         }
         if !mp.allow_sources.is_empty() {
             // Restricted managed port (temporary iperf3): sources
@@ -2038,8 +2167,7 @@ pub fn unresolved_source_warnings(cfg: &FirewallConfig) -> Vec<String> {
         if !rule.enabled {
             continue;
         }
-        let restricted = !rule.source_node_ids.is_empty()
-            || rule.sources.iter().any(|s| !s.trim().is_empty());
+        let restricted = !rule.source_node_ids.is_empty() || !rule.sources.is_empty();
         if !restricted {
             continue;
         }
@@ -2069,8 +2197,7 @@ pub fn unresolved_source_warnings(cfg: &FirewallConfig) -> Vec<String> {
         if !lf.enabled {
             continue;
         }
-        let restricted = !lf.source_node_ids.is_empty()
-            || lf.sources.iter().any(|s| !s.trim().is_empty());
+        let restricted = !lf.source_node_ids.is_empty() || !lf.sources.is_empty();
         if !restricted {
             continue;
         }
@@ -2101,8 +2228,21 @@ pub fn unresolved_source_warnings(cfg: &FirewallConfig) -> Vec<String> {
 /// source-restricted / rate-limited SSH rule or expose loopback
 /// services. UDP is unaffected (SSH/panel/stats are TCP).
 pub fn sensitive_tcp_ports(ssh_ports: &[u16]) -> BTreeSet<u16> {
+    sensitive_tcp_ports_with_panel(ssh_ports, PANEL_PORT)
+}
+
+/// `sensitive_tcp_ports` with the panel's actual listen port
+/// (FW-25): a custom `SERVER_ADDR` port is subtracted/warned
+/// exactly like the default 6365. The default port stays in
+/// the set too — a node may host a panel on 6365 regardless
+/// of where this panel listens, and subtracting one extra
+/// port from managed ranges is the safe direction.
+pub fn sensitive_tcp_ports_with_panel(ssh_ports: &[u16], panel_port: u16) -> BTreeSet<u16> {
     let mut set: BTreeSet<u16> = ssh_ports.iter().copied().filter(|p| *p != 0).collect();
     set.insert(PANEL_PORT);
+    if panel_port != 0 {
+        set.insert(panel_port);
+    }
     set.extend(STATS_PORT_RANGE_START..=STATS_PORT_RANGE_END);
     set
 }
@@ -2319,18 +2459,40 @@ fn is_warning_continuation(seg: &str) -> bool {
 /// may itself contain `；` (`规则「a；b」将 SSH 端口…`), and
 /// cutting there turned the warning's fragments into errors.
 pub fn split_firewall_segments(text: &str) -> Vec<String> {
+    // Only *paired* `「…」` quotes suppress splitting (FW-37):
+    // a rule/inbound name containing an unclosed `「` used to
+    // keep quote_depth > 0 for the rest of the text, swallowing
+    // the tail (a real Error segment) into the warning segment
+    // where it was silently dropped. Precompute the paired
+    // quote positions with a stack; unpaired brackets are
+    // ordinary characters.
+    let chars: Vec<char> = text.chars().collect();
+    let mut paired = vec![false; chars.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    for (i, c) in chars.iter().enumerate() {
+        match c {
+            '「' => stack.push(i),
+            '」' => {
+                if let Some(open) = stack.pop() {
+                    paired[open] = true;
+                    paired[i] = true;
+                }
+            }
+            _ => {}
+        }
+    }
     let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut quote_depth: usize = 0;
-    for c in text.chars() {
+    for (i, c) in chars.iter().enumerate() {
         match c {
-            '「' => {
+            '「' if paired[i] => {
                 quote_depth += 1;
-                cur.push(c);
+                cur.push(*c);
             }
-            '」' => {
+            '」' if paired[i] => {
                 quote_depth = quote_depth.saturating_sub(1);
-                cur.push(c);
+                cur.push(*c);
             }
             '；' | ';' if quote_depth == 0 => {
                 let seg = cur.trim().to_string();
@@ -2339,7 +2501,7 @@ pub fn split_firewall_segments(text: &str) -> Vec<String> {
                 }
                 cur = String::new();
             }
-            _ => cur.push(c),
+            _ => cur.push(*c),
         }
     }
     let seg = cur.trim().to_string();
@@ -2456,8 +2618,9 @@ fn rule_fingerprint_slice(rule: &FirewallRule) -> String {
         None => "none".to_string(),
     };
     format!(
-        "id={}|action={}|proto={}|port={}|sources={}|nodes={:?}|rate={}",
+        "id={}|name={}|action={}|proto={}|port={}|sources={}|nodes={:?}|rate={}",
         rule.id.trim(),
+        rule.name.trim(),
         rule.action.trim().to_ascii_lowercase(),
         rule.protocol.trim().to_ascii_lowercase(),
         rule.port.trim(),
@@ -2469,8 +2632,9 @@ fn rule_fingerprint_slice(rule: &FirewallRule) -> String {
 
 fn local_forward_fingerprint_slice(lf: &FirewallLocalForward) -> String {
     format!(
-        "id={}|proto={}|in={}|to={}|sources={}|nodes={:?}",
+        "id={}|name={}|proto={}|in={}|to={}|sources={}|nodes={:?}",
         lf.id.trim(),
+        lf.name.trim(),
         lf.protocol.trim().to_ascii_lowercase(),
         lf.in_port,
         lf.to_port,
@@ -2580,11 +2744,14 @@ pub fn firewall_risk_warnings_structured(
                 ));
             }
         }
-        if rule_covers_port(rule, "tcp", PANEL_PORT) {
+        if rule_covers_port(rule, "tcp", plan.panel_port()) {
             out.push(FirewallWarning::ackable(
                 "sensitive_port_any_source",
-                format!("规则「{label}」将面板端口 {PANEL_PORT} 对任意来源放行；面板应只经隧道/反代访问，请确认这是有意为之"),
-                &format!("{slice}|port={PANEL_PORT}"),
+                format!(
+                    "规则「{label}」将面板端口 {} 对任意来源放行；面板应只经隧道/反代访问，请确认这是有意为之",
+                    plan.panel_port()
+                ),
+                &format!("{slice}|port={}", plan.panel_port()),
             ));
         }
         let stats_hit = (STATS_PORT_RANGE_START..=STATS_PORT_RANGE_END)
@@ -2614,7 +2781,7 @@ pub fn firewall_risk_warnings_structured(
         }
         let label = if lf.name.trim().is_empty() { "未命名转发" } else { lf.name.trim() };
         let slice = local_forward_fingerprint_slice(lf);
-        let sensitive = lf.to_port == PANEL_PORT
+        let sensitive = lf.to_port == plan.panel_port()
             || (STATS_PORT_RANGE_START..=STATS_PORT_RANGE_END).contains(&lf.to_port)
             || ssh.contains(&lf.to_port);
         if sensitive {
@@ -2644,7 +2811,7 @@ pub fn firewall_risk_warnings_structured(
                 }
             }
         }
-        if lf.in_port == PANEL_PORT
+        if lf.in_port == plan.panel_port()
             || (STATS_PORT_RANGE_START..=STATS_PORT_RANGE_END).contains(&lf.in_port)
             || ssh.contains(&lf.in_port)
         {
@@ -2658,17 +2825,22 @@ pub fn firewall_risk_warnings_structured(
             ));
         }
     }
-    let sensitive = sensitive_tcp_ports(&ssh);
+    let sensitive = sensitive_tcp_ports_with_panel(&ssh, plan.panel_port());
     // The ACME opening is one standing exposure however many
     // inbounds need it: one warning whose fingerprint covers
     // every ACME managed entry (the panel further binds it to
     // the ACME inbound set, which only it can see).
-    let acme_entries: Vec<String> = plan
+    let mut acme_entries: Vec<String> = plan
         .managed_ports
         .iter()
         .filter(|mp| mp.source.contains("ACME"))
         .map(managed_port_fingerprint_slice)
         .collect();
+    // Order-independent fingerprint (FW-48): managed-port
+    // collection order must not re-prompt an acknowledged
+    // ACME warning.
+    acme_entries.sort();
+    acme_entries.dedup();
     if !acme_entries.is_empty() {
         out.push(FirewallWarning::ackable(
             "acme_http_80",
@@ -2897,7 +3069,7 @@ fn render_strict_docker_rule_lines(
     rule: &FirewallRule,
     rule_idx: usize,
 ) -> Result<Vec<String>> {
-    if !rule.enabled || rule.protocol == "any" {
+    if !rule.enabled {
         return Ok(Vec::new());
     }
     let srcs = effective_sources(&rule.sources, &rule.resolved_sources);
@@ -2908,14 +3080,6 @@ fn render_strict_docker_rule_lines(
     {
         return Ok(Vec::new());
     }
-    let ranges = parse_port_expr(&rule.port)?;
-    let port_expr = format_port_set(&ranges);
-    let protos: &[&str] = match rule.protocol.as_str() {
-        "tcp" => &["tcp"],
-        "udp" => &["udp"],
-        "both" => &["tcp", "udp"],
-        _ => return Ok(Vec::new()),
-    };
     let mut addr_prefixes: Vec<String> = Vec::new();
     if v4_srcs.is_empty() && v6_srcs.is_empty() {
         addr_prefixes.push(String::new());
@@ -2928,6 +3092,33 @@ fn render_strict_docker_rule_lines(
         }
     }
     let mut out = Vec::new();
+    if rule.protocol == "any" {
+        // FW-16: an any-protocol blacklist/allowlist must
+        // mirror onto Docker published ports too — skipping it
+        // left a source drop ineffective for container ports.
+        // No port match (any has none); DNAT + source decide.
+        for oif in ["docker0", "br-*"] {
+            for ap in &addr_prefixes {
+                let prefix = format!("oifname \"{oif}\" ct status dnat {ap}");
+                out.extend(render_rate_limit_action(
+                    &prefix,
+                    &rule.action,
+                    rule_idx,
+                    rule.rate_limit.as_ref(),
+                    "",
+                ));
+            }
+        }
+        return Ok(out);
+    }
+    let ranges = parse_port_expr(&rule.port)?;
+    let port_expr = format_port_set(&ranges);
+    let protos: &[&str] = match rule.protocol.as_str() {
+        "tcp" => &["tcp"],
+        "udp" => &["udp"],
+        "both" => &["tcp", "udp"],
+        _ => return Ok(Vec::new()),
+    };
     for oif in ["docker0", "br-*"] {
         for ap in &addr_prefixes {
             for proto in protos {
@@ -3084,17 +3275,24 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
         // fires (verified in netns). Essential error/PMTUD types
         // below stay unmetered — dropping those blackholes real
         // traffic.
-        out.push_str("    ip protocol icmp icmp type { echo-request, echo-reply } update @icmp_echo_v4 { ip saddr limit rate over 5/second burst 10 packets } drop\n");
-        out.push_str("    ip protocol icmp icmp type { echo-request, echo-reply } accept\n");
-        out.push_str("    ip6 nexthdr icmpv6 icmpv6 type { echo-request, echo-reply } update @icmp_echo_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 5/second burst 10 packets } drop\n");
-        out.push_str("    ip6 nexthdr icmpv6 icmpv6 type { echo-request, echo-reply } accept\n");
+        // Echo-request only (FW-18): metering/accepting
+        // echo-reply here admitted unsolicited replies and
+        // rate-limited replies to our own pings; legitimate
+        // replies ride `ct state established,related` below.
+        // `meta l4proto icmpv6` (not `ip6 nexthdr`) so
+        // packets carrying Hop-by-Hop/extension headers still
+        // match instead of falling to the drop policy.
+        out.push_str("    ip protocol icmp icmp type echo-request update @icmp_echo_v4 { ip saddr limit rate over 5/second burst 10 packets } drop\n");
+        out.push_str("    ip protocol icmp icmp type echo-request accept\n");
+        out.push_str("    meta l4proto icmpv6 icmpv6 type echo-request update @icmp_echo_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 5/second burst 10 packets } drop\n");
+        out.push_str("    meta l4proto icmpv6 icmpv6 type echo-request accept\n");
     }
     out.push_str("    ct state established,related accept\n");
     out.push_str("    ct state invalid drop\n");
     // Essential IPv6 NDP / PMTU / error ICMPv6 + link-local DHCPv6 client,
     // plus IPv4 PMTUD/error ICMP so disabling ping (`allow_icmp = false`)
     // never drops IPv4 frag-needed and causes TCP blackholes.
-    out.push_str("    ip6 nexthdr icmpv6 icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, mld-listener-query, mld-listener-report, mld-listener-done } accept\n");
+    out.push_str("    meta l4proto icmpv6 icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, mld-listener-query, mld-listener-report, mld-listener-done } accept\n");
     out.push_str("    ip6 saddr fe80::/10 udp dport 546 accept\n");
     out.push_str("    ip protocol icmp icmp type { destination-unreachable, time-exceeded, parameter-problem } accept\n");
     // User custom rules in exact configured order. They render
@@ -3127,7 +3325,7 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
         // services (host DNS, host.docker.internal, host reverse
         // proxy) — but never SSH / panel / stats: a compromised
         // container must not get a free path to management ports.
-        let sensitive = sensitive_tcp_ports(&plan.ssh_ports);
+        let sensitive = sensitive_tcp_ports_with_panel(&plan.ssh_ports, plan.panel_port());
         let mut sens_ranges: Vec<PortRange> = sensitive
             .iter()
             .map(|port| PortRange { start: *port, end: *port })
@@ -3163,7 +3361,7 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let sensitive = sensitive_tcp_ports(&plan.ssh_ports);
+        let sensitive = sensitive_tcp_ports_with_panel(&plan.ssh_ports, plan.panel_port());
         let mut lines: BTreeSet<String> = BTreeSet::new();
         for mp in &plan.managed_ports {
             if mp.expires_at_ms > 0 && mp.expires_at_ms <= now_ms {
@@ -3294,7 +3492,21 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
             // arbitrary external traffic toward container IPs).
             out.push_str("    iifname \"docker0\" accept\n");
             out.push_str("    iifname \"br-*\" accept\n");
-            out.push_str("    ct status dnat ct state new accept\n");
+            // Published-port DNAT only toward Docker bridges
+            // (FW-16), and never FLYX's own DNAT forwards when
+            // auto-allow-forwards is off — the unconditional
+            // form re-opened them under standard mode.
+            let flyx_exclude = if cfg.auto_allow_forwards {
+                String::new()
+            } else {
+                format!("ct mark != {FLYX_DNAT_MARK} ")
+            };
+            out.push_str(&format!(
+                "    oifname \"docker0\" ct status dnat {flyx_exclude}ct state new accept\n"
+            ));
+            out.push_str(&format!(
+                "    oifname \"br-*\" ct status dnat {flyx_exclude}ct state new accept\n"
+            ));
         }
         "strict" => {
             // Container outbound + inter-bridge initiated by containers is allowed;
@@ -3311,8 +3523,11 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
     }
     for iface in &cfg.custom_interfaces {
         let trimmed = iface.trim();
+        // Ingress only (FW-19): an `oifname` accept forwarded
+        // unsolicited external traffic INTO the trusted
+        // interface (tailscale0/wg0). Replies to flows the
+        // trusted side initiated ride established,related.
         out.push_str(&format!("    iifname \"{trimmed}\" accept\n"));
-        out.push_str(&format!("    oifname \"{trimmed}\" accept\n"));
     }
     out.push_str("  }\n");
     out.push_str("}\n");
@@ -3597,7 +3812,7 @@ mod tests {
         // ICMP narrowed to echo + per-source meter; no blanket accept.
         assert!(!script.contains("ip protocol icmp accept"), "{script}");
         assert!(script.contains(
-            "icmp type { echo-request, echo-reply } update @icmp_echo_v4 { ip saddr limit rate over 5/second"
+            "icmp type echo-request update @icmp_echo_v4 { ip saddr limit rate over 5/second"
         ), "{script}");
         assert!(script.contains("update @icmp_echo_v6 { ip6 saddr & ffff:ffff:ffff:ffff::"), "{script}");
         // SSH rate-limit v6 meter aggregates by /64.
@@ -4954,6 +5169,14 @@ mod tests {
                 .write_all(script.as_bytes())
                 .unwrap();
             let out = child.wait_with_output().unwrap();
+            if String::from_utf8_lossy(&out.stderr)
+                .contains("Unable to initialize Netlink socket")
+            {
+                // Sandbox without netlink permission: nft
+                // cannot even start the dry-run here (syntax
+                // is still verified on the build machine).
+                return;
+            }
             assert!(
                 out.status.success(),
                 "nft -c -f - failed for {}:\n{}\nstderr: {}",
@@ -4962,5 +5185,154 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    #[test]
+    fn batch4_common_fixes() {
+        // FW-15: 60 CJK chars comment fits nft 128-byte cap.
+        let long_name = "汉".repeat(60);
+        let mut cfg = FirewallConfig {
+            enabled: true,
+            rules: vec![FirewallRule {
+                id: "r".into(), name: long_name.clone(), enabled: true,
+                action: "accept".into(), protocol: "tcp".into(), port: "443".into(),
+                sources: vec![], source_node_ids: vec![], resolved_sources: vec![],
+                rate_limit: None,
+            }],
+            local_forwards: vec![FirewallLocalForward {
+                id: "lf".into(), name: long_name, enabled: true,
+                protocol: "tcp".into(), in_port: 8443, to_port: 443,
+                sources: vec![], source_node_ids: vec![], resolved_sources: vec![],
+            }],
+            ..Default::default()
+        };
+        let script = render_firewall_script(&FirewallPlan { config: cfg.clone(), ..Default::default() }).unwrap();
+        for line in script.lines() {
+            if let Some(idx) = line.find("comment \"") {
+                let comment = &line[idx + 9..line.len() - 1];
+                assert!(comment.len() <= 128, "{} bytes: {comment}", comment.len());
+            }
+        }
+        assert!(sanitize_comment(&"汉".repeat(60)).len() <= 100);
+        assert!(!sanitize_comment("a「b」c").contains('「'));
+
+        // FW-20: blank source elements rejected; blank resolved
+        // falls back to entered sources.
+        cfg.rules[0].sources = vec!["".into()];
+        assert!(validate_firewall_config(&cfg).is_err());
+        cfg.rules[0].sources = vec!["203.0.113.7".into()];
+        cfg.rules[0].resolved_sources = vec![" ".into()];
+        assert!(validate_firewall_config(&cfg).is_err());
+        cfg.rules[0].resolved_sources = vec![];
+        let blank = vec!["".to_string()];
+        let eff = effective_sources(&cfg.rules[0].sources, &blank);
+        assert_eq!(eff, &cfg.rules[0].sources[..]);
+        // Unresolved warning fires for blank-only sources.
+        let mut blank_cfg = cfg.clone();
+        blank_cfg.rules[0].sources = vec!["".into()];
+        blank_cfg.local_forwards.clear();
+        assert!(!unresolved_source_warnings(&blank_cfg).is_empty());
+
+        // FW-17: swapping drop/accept order changes fingerprint.
+        let mk = |action: &str| FirewallRule {
+            id: action.into(), name: action.into(), enabled: true,
+            action: action.into(), protocol: "tcp".into(), port: "22".into(),
+            sources: vec![], source_node_ids: vec![], resolved_sources: vec![],
+            rate_limit: None,
+        };
+        let mut c1 = FirewallConfig { enabled: true, rules: vec![mk("drop"), mk("accept")], ..Default::default() };
+        let fp1 = ssh_source_rules_fingerprint(&c1, &[22]);
+        c1.rules.reverse();
+        assert_ne!(fp1, ssh_source_rules_fingerprint(&c1, &[22]));
+
+        // FW-16/19: strict mirrors any-protocol drop; standard
+        // DNAT scoped to bridges and excludes FLYX mark when
+        // auto_allow_forwards off; trusted iface ingress only.
+        let any_drop = FirewallRule {
+            id: "blk".into(), name: "blk".into(), enabled: true,
+            action: "drop".into(), protocol: "any".into(), port: "".into(),
+            sources: vec!["198.51.100.0/24".into()], source_node_ids: vec![],
+            resolved_sources: vec![], rate_limit: None,
+        };
+        let strict = FirewallPlan { config: FirewallConfig {
+            enabled: true, docker_mode: "strict".into(),
+            custom_interfaces: vec!["tailscale0".into()],
+            rules: vec![any_drop], ..Default::default()
+        }, ..Default::default() };
+        let script = render_firewall_script(&strict).unwrap();
+        assert!(script.contains("oifname \"docker0\" ct status dnat ip saddr 198.51.100.0/24 drop"), "{script}");
+        assert!(script.contains("iifname \"tailscale0\" accept"), "{script}");
+        assert!(!script.contains("oifname \"tailscale0\""), "{script}");
+        let standard = FirewallPlan { config: FirewallConfig {
+            enabled: true, docker_mode: "standard".into(),
+            auto_allow_forwards: false, ..Default::default()
+        }, ..Default::default() };
+        let script = render_firewall_script(&standard).unwrap();
+        assert!(script.contains("oifname \"docker0\" ct status dnat ct mark != 0x464c5958 ct state new accept"), "{script}");
+        assert!(!script.contains("\n    ct status dnat ct state new accept"), "{script}");
+
+        // FW-18: echo-request only, meta l4proto.
+        let icmp = FirewallPlan { config: FirewallConfig {
+            enabled: true, allow_icmp: true, ..Default::default()
+        }, ..Default::default() };
+        let script = render_firewall_script(&icmp).unwrap();
+        assert!(!script.contains("echo-reply"), "{script}");
+        assert!(!script.contains("ip6 nexthdr icmpv6"), "{script}");
+        assert!(script.contains("meta l4proto icmpv6 icmpv6 type { destination-unreachable"), "{script}");
+
+        // FW-37: unclosed corner bracket does not swallow tail.
+        let segs = split_firewall_segments("规则「未闭合 将 SSH 端口 22 对任意来源放行；后台同步防火墙失败：超时");
+        assert_eq!(segs.len(), 2, "{segs:?}");
+        let (errors, _w, _n) = partition_firewall_segments(
+            "规则「未闭合 将 SSH 端口 22 对任意来源放行；后台同步防火墙失败：超时");
+        assert!(errors.iter().any(|e| e.contains("后台同步防火墙失败")), "{errors:?}");
+        // Paired name with ； inside still one segment.
+        assert_eq!(split_firewall_segments("规则「a；b」将 SSH 端口 22 对任意来源放行；建议限制来源").len(), 2);
+
+        // FW-40: sshd Match criteria.
+        assert_eq!(parse_sshd_match_line("all"), Some(true));
+        assert_eq!(parse_sshd_match_line("User alice"), Some(false));
+        assert_eq!(parse_sshd_match_line("User=alice"), Some(false));
+        assert_eq!(parse_sshd_match_line("User = alice"), Some(false));
+        assert_eq!(parse_sshd_match_line("Version OpenSSH_*"), Some(false));
+        assert_eq!(parse_sshd_match_line("invalid-user"), Some(false));
+        assert_eq!(parse_sshd_match_line("invalid-user User alice"), Some(false));
+        assert_eq!(parse_sshd_match_line("User *,!root"), Some(false));
+        for bad in ["canonical", "final", "exec true", "tagged x", "command x",
+                    "sessiontype shell", "!User alice", "User", "User=",
+                    "User \"\"", "all User alice", "bogus x"] {
+            assert_eq!(parse_sshd_match_line(bad), None, "{bad}");
+        }
+
+        // FW-48(3): unreadable non-sshd_config include path.
+        assert_eq!(
+            classify_sshd_t_failure("/etc/ssh/extra.conf: Permission denied").code,
+            "config_unreadable");
+        assert_eq!(classify_sshd_t_failure("open: Permission denied").code, "permission");
+
+        // FW-25(2): custom panel port in sensitive set + lf reject.
+        assert!(sensitive_tcp_ports_with_panel(&[22], 18080).contains(&18080));
+        assert!(sensitive_tcp_ports_with_panel(&[22], 18080).contains(&PANEL_PORT));
+        let plan = FirewallPlan { panel_port: 18080, config: FirewallConfig {
+            enabled: true,
+            local_forwards: vec![FirewallLocalForward {
+                id: "x".into(), name: "x".into(), enabled: true,
+                protocol: "tcp".into(), in_port: 9000, to_port: 18080,
+                sources: vec![], source_node_ids: vec![], resolved_sources: vec![],
+            }], ..Default::default()
+        }, ..Default::default() };
+        assert!(validate_firewall_plan(&plan).is_err());
+        assert_eq!(plan.panel_port(), 18080);
+        assert_eq!(FirewallPlan::default().panel_port(), PANEL_PORT);
+
+        // FW-48(4): empty-id rules with different names get
+        // different warning fingerprints; ACME order-free.
+        let mk_rule = |name: &str| FirewallRule {
+            id: "".into(), name: name.into(), enabled: true,
+            action: "accept".into(), protocol: "tcp".into(), port: "22".into(),
+            sources: vec![], source_node_ids: vec![], resolved_sources: vec![],
+            rate_limit: None,
+        };
+        assert_ne!(rule_fingerprint_slice(&mk_rule("a")), rule_fingerprint_slice(&mk_rule("b")));
     }
 }
