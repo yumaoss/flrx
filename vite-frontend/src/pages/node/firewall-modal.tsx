@@ -13,6 +13,8 @@ import {
   ArrowDown,
   ArrowUp,
   Check,
+  ChevronDown,
+  ChevronRight,
   Code2,
   Copy,
   Plus,
@@ -166,14 +168,20 @@ export function NodeFirewallModal({
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewScript, setPreviewScript] = useState("");
   const [previewSshCovered, setPreviewSshCovered] = useState(true);
-  // Quick-fill management source for SSH rules left any-source.
-  const [sshSourceInput, setSshSourceInput] = useState("");
-  // Manual SSH key-login confirmation (unknown detection only)
-  // and the collapsed optional management-source area shown
-  // once key-only login suppresses the any-source warning.
+  // Manual SSH key-login confirmation (unknown detection only),
+  // offered inside the SSH any-source warning entry itself.
   const [sshKeyLoginBusy, setSshKeyLoginBusy] = useState(false);
   const [warningAckBusy, setWarningAckBusy] = useState<string | null>(null);
-  const [sshSourceOptionalOpen, setSshSourceOptionalOpen] = useState(false);
+  const [ackAllBusy, setAckAllBusy] = useState(false);
+  // Risk-warning summary popup: opens once per modal session
+  // for each unacknowledged warning fingerprint (a config
+  // change producing a new fingerprint re-prompts), then the
+  // warnings collapse to a one-line weak hint.
+  const [warningSummaryOpen, setWarningSummaryOpen] = useState(false);
+  const [warningsExpanded, setWarningsExpanded] = useState(false);
+  const promptedWarningKeysRef = useRef<Set<string>>(new Set());
+  const currentNodeIdRef = useRef<number | null>(null);
+  currentNodeIdRef.current = node?.id ?? null;
 
   // Takeover confirmation guard
   const [takeoverArm, setTakeoverArm] = useState<"ufw" | "firewalld" | null>(
@@ -271,7 +279,10 @@ export function NodeFirewallModal({
     setRollbackAtMs(null);
     setPreviewOpen(false);
     setTakeoverArm(null);
-    setSshSourceOptionalOpen(false);
+    setWarningSummaryOpen(false);
+    setWarningsExpanded(false);
+    promptedWarningKeysRef.current.clear();
+    setAckAllBusy(false);
     if (!node) return;
     void fetchStatus(node.id);
     return () => {
@@ -316,7 +327,6 @@ export function NodeFirewallModal({
   }, [rollbackAtMs, nowMs]);
 
   const probe = data?.probe ?? null;
-  const role = data?.role ?? null;
   const sshPorts = probe?.sshPorts?.length ? probe.sshPorts : [22];
   // Panel-resolved SSH auth state (detected key-only /
   // manually confirmed / password enabled / unknown). Older
@@ -342,32 +352,104 @@ export function NodeFirewallModal({
         !(seg.includes("SSH 端口") && seg.includes("对任意来源放行")),
     )
     .join("；");
-  const firewallWarnings: FirewallWarning[] = data?.warnings ?? [];
+  const backendWarnings: FirewallWarning[] = data?.warnings ?? [];
   const firewallNotices: string[] = data?.notices ?? [];
+  // Locally synthesized entries for risks the backend warning
+  // set cannot see yet: SSH any-source in the (possibly
+  // unapplied / just-revoked-confirmation) local config, and
+  // relay-only inbounds without whitelist while the firewall
+  // is disabled (backend warnings require an enabled config).
+  // Unackable until a refresh replaces them with fingerprinted
+  // backend entries; the SSH one still carries the manual
+  // key-login confirmation.
+  const localSshAnySource =
+    cfg.enabled &&
+    !sshKeyOnly &&
+    cfg.rules.some(
+      (r) =>
+        r.enabled &&
+        r.action === "accept" &&
+        r.protocol !== "udp" &&
+        !(sourcesTextMap[r.id] ?? r.sources.join(",")).trim() &&
+        r.sourceNodeIds.length === 0 &&
+        sshPorts.some((sp) =>
+          r.port.split(",").some((tok) => {
+            const t = tok.trim();
+            if (t.includes("-")) {
+              const [a, b] = t.split("-").map(Number);
+              return sp >= a && sp <= b;
+            }
+            return Number(t) === sp;
+          }),
+        ),
+    );
+  const syntheticWarnings: FirewallWarning[] = [];
+  if (
+    localSshAnySource &&
+    !backendWarnings.some((w) => w.kind === "ssh_any_source")
+  ) {
+    syntheticWarnings.push({
+      kind: "ssh_any_source",
+      fingerprint: "local-unapplied",
+      message: `SSH 端口（${sshPorts.join(", ")}）对任意来源放行（本地配置，应用后生成可已知悉的警告）；建议限制来源 IP/节点，避免全网扫描与爆破`,
+      ackable: false,
+      acked: false,
+    });
+  }
+  const relayOnlyUnprotectedCount = data?.role?.relayOnlyUnprotectedCount ?? 0;
+  if (
+    relayOnlyUnprotectedCount > 0 &&
+    !backendWarnings.some((w) => w.kind === "relay_only_unprotected")
+  ) {
+    syntheticWarnings.push({
+      kind: "relay_only_unprotected",
+      fingerprint: "local-relay-only",
+      message: `有 ${relayOnlyUnprotectedCount} 个仅中转入站未开启中转白名单：订阅里虽不给直连地址，但知道落地地址即可绕过中转直连（防火墙未启用/未自动放行时后端警告不生成）。请到入站设置开启「仅允许中转机访问」，或确认直连可接受`,
+      ackable: false,
+      acked: false,
+    });
+  }
+  const firewallWarnings: FirewallWarning[] = [
+    ...backendWarnings,
+    ...syntheticWarnings,
+  ];
+  const unackedWarnings = firewallWarnings.filter((w) => !w.acked);
+  const ackedWarningCount = firewallWarnings.length - unackedWarnings.length;
+  const warningKey = (w: FirewallWarning) => `${w.kind}:${w.fingerprint}`;
+  const unackedWarningKeys = unackedWarnings.map(warningKey).join("\n");
+  const ackedWarningKeys = firewallWarnings
+    .filter((w) => w.acked)
+    .map(warningKey)
+    .join("\n");
+  // Pop the summary once per unacknowledged fingerprint in
+  // this modal session: acknowledged warnings never pop (their
+  // keys are seeded as prompted, so revoking one in the
+  // expanded list does not immediately re-pop), a fingerprint
+  // change (config slice changed) pops again, and the 60s
+  // confirmation window is never covered by the summary.
+  // Reopening the modal re-prompts.
+  useEffect(() => {
+    if (!node || !data || pendingToken) return;
+    for (const w of firewallWarnings) {
+      if (w.acked) promptedWarningKeysRef.current.add(warningKey(w));
+    }
+    const fresh = unackedWarnings.filter(
+      (w) => !promptedWarningKeysRef.current.has(warningKey(w)),
+    );
+    if (fresh.length > 0) {
+      for (const w of fresh) promptedWarningKeysRef.current.add(warningKey(w));
+      setWarningSummaryOpen(true);
+    }
+  }, [unackedWarningKeys, ackedWarningKeys, node?.id, Boolean(data), pendingToken]);
+  // Close the summary by itself once nothing unacknowledged
+  // remains (row-by-row ack / SSH manual confirmation inside).
+  useEffect(() => {
+    if (warningSummaryOpen && data && unackedWarnings.length === 0 && !ackAllBusy) {
+      setWarningSummaryOpen(false);
+    }
+  }, [warningSummaryOpen, Boolean(data), unackedWarnings.length, ackAllBusy]);
   const sshProbeError = probe?.sshAuthProbeError ?? null;
   const sshAuthFromConfig = probe?.sshAuthSource === "config";
-  const ruleCoversSshPort = (r: FirewallRule): boolean =>
-    sshPorts.some((sp) =>
-      r.port.split(",").some((tok) => {
-        const t = tok.trim();
-        if (t.includes("-")) {
-          const [a, b] = t.split("-").map(Number);
-          return sp >= a && sp <= b;
-        }
-        return Number(t) === sp;
-      }),
-    );
-  const isSshAnySourceRule = (r: FirewallRule): boolean =>
-    r.enabled &&
-    r.action === "accept" &&
-    r.protocol !== "udp" &&
-    !(sourcesTextMap[r.id] ?? r.sources.join(",")).trim() &&
-    r.sourceNodeIds.length === 0 &&
-    ruleCoversSshPort(r);
-  const sshAnySourceRules = cfg.rules.filter(isSshAnySourceRule);
-  const sshAnySourceRateLimited =
-    sshAnySourceRules.length > 0 &&
-    sshAnySourceRules.every((r) => r.rateLimit != null);
   const sourceNodes = data?.sourceNodes ?? [];
   const managedPorts = data?.managedPorts ?? [];
 
@@ -750,33 +832,89 @@ export function NodeFirewallModal({
     }
   };
 
-  const handleWarningAck = async (warning: FirewallWarning, acked: boolean) => {
-    if (!node) return;
-    setWarningAckBusy(`${warning.kind}:${warning.fingerprint}`);
+  const ackOneWarning = async (
+    warning: FirewallWarning,
+    acked: boolean,
+    nodeId: number,
+  ): Promise<{ ok: boolean; msg?: string }> => {
     try {
       const res = await setNodeFirewallWarningAck(
-        node.id,
+        nodeId,
         warning.kind,
         warning.fingerprint,
         acked,
       );
       if (res.code !== 0 || !res.data) {
-        toast.error(res.msg || "保存已知悉确认失败");
-        return;
+        return { ok: false, msg: res.msg || undefined };
       }
-      // Merge in place: unapplied rule edits in the modal must
-      // not be overwritten by a refetch.
-      setData((d) => (d ? { ...d, warnings: res.data!.warnings } : d));
-      toast.success(
-        acked
-          ? "已确认已知悉，该警告降为弱提示（相关配置变化后会重新提示）"
-          : "已撤销已知悉确认",
-      );
+      // Merge in place only if the modal still shows this
+      // node: a slow ack must not write one node's warnings
+      // into another node's panel. Unapplied rule edits in
+      // the modal are not overwritten by a refetch.
+      if (currentNodeIdRef.current === nodeId) {
+        setData((d) => (d ? { ...d, warnings: res.data!.warnings } : d));
+      }
+      return { ok: true };
     } catch {
-      toast.error("保存已知悉确认失败");
-    } finally {
-      setWarningAckBusy(null);
+      return { ok: false };
     }
+  };
+
+  const handleWarningAck = async (warning: FirewallWarning, acked: boolean) => {
+    if (!node || ackAllBusy) return;
+    setWarningAckBusy(`${warning.kind}:${warning.fingerprint}`);
+    const { ok, msg } = await ackOneWarning(warning, acked, node.id);
+    setWarningAckBusy(null);
+    if (!ok) {
+      toast.error(msg || "保存已知悉确认失败");
+      return;
+    }
+    toast.success(
+      acked
+        ? "已确认已知悉，该警告降为弱提示（相关配置变化后会重新提示）"
+        : "已撤销已知悉确认",
+    );
+  };
+
+  // Acknowledge every ackable unacknowledged warning on this
+  // node in one action (per-warning endpoint, sequentially so
+  // each response's warning set stays authoritative).
+  // Unackable entries stay listed as 需修复后消失.
+  const handleAckAllWarnings = async () => {
+    if (!node || ackAllBusy) return;
+    const nodeId = node.id;
+    const targets = unackedWarnings.filter((w) => w.ackable);
+    if (targets.length === 0) {
+      setWarningSummaryOpen(false);
+      return;
+    }
+    setAckAllBusy(true);
+    let failed = 0;
+    let firstMsg: string | undefined;
+    for (const w of targets) {
+      if (currentNodeIdRef.current !== nodeId) break;
+      const { ok, msg } = await ackOneWarning(w, true, nodeId);
+      if (!ok) {
+        failed++;
+        firstMsg ??= msg;
+      }
+    }
+    setAckAllBusy(false);
+    if (currentNodeIdRef.current !== nodeId) return;
+    if (failed > 0) {
+      toast.error(
+        firstMsg
+          ? `${failed} 项已知悉确认保存失败：${firstMsg}`
+          : `${failed} 项已知悉确认保存失败，请重试`,
+      );
+      return;
+    }
+    setWarningSummaryOpen(false);
+    toast.success(
+      unackedWarnings.some((w) => !w.ackable)
+        ? "可确认项已全部已知悉；不可确认项仍需修复后消失"
+        : "已全部确认已知悉，警告收起为弱提示（相关配置变化后会重新提示）",
+    );
   };
 
   const handleTakeover = async (target: "ufw" | "firewalld") => {
@@ -805,49 +943,73 @@ export function NodeFirewallModal({
       probe?.canTakeoverExternal,
   );
 
-  // Management-source quick-fill: prominent under the red
-  // any-source warning, collapsed/optional once key-only
-  // login suppresses that warning (still reachable to tighten).
-  const sshSourceFillRow = (
-    <div className="flex flex-wrap items-end gap-2">
-      <Input
-        className="min-w-56 flex-1"
-        classNames={{ input: "font-mono" }}
-        label={
-          sshKeyOnly
-            ? "可选：管理来源 IP/CIDR（快捷填充到 SSH 规则）"
-            : "管理来源 IP/CIDR（快捷填充到 SSH 规则）"
-        }
-        placeholder="如 203.0.113.10 或 2001:db8::/64"
-        size="sm"
-        value={sshSourceInput}
-        variant="bordered"
-        onChange={(e) => setSshSourceInput(e.target.value)}
-      />
-      <Button
-        isDisabled={!sshSourceInput.trim()}
-        size="sm"
-        variant="flat"
-        onPress={() => {
-          const value = sshSourceInput.trim();
-          setSourcesTextMap((m) => {
-            const next = { ...m };
-            for (const r of cfg.rules) {
-              if (isSshAnySourceRule(r)) {
-                next[r.id] = value;
-              }
-            }
-            return next;
-          });
-          toast.success("已填入 SSH 规则来源，应用前请核对");
-        }}
-      >
-        填入 SSH 规则
-      </Button>
+  // One standing risk-warning entry, shared by the summary
+  // popup and the expanded weak-hint list. The SSH any-source
+  // warning lives here like every other warning: tightening
+  // the source happens on the SSH row of the custom rules
+  // below, and the manual key-login confirmation (unknown
+  // detection only) is offered inside the entry.
+  const renderWarningRow = (w: FirewallWarning) => (
+    <div
+      key={`${w.kind}:${w.fingerprint}:${w.message}`}
+      className="flex flex-wrap items-start justify-between gap-2"
+    >
+      <div className="min-w-0 flex-1 space-y-1">
+        <p
+          className={`text-xs leading-relaxed ${
+            w.acked ? "text-default-400" : "text-default-600"
+          }`}
+        >
+          {w.acked ? "（已确认已知悉）" : ""}
+          {w.message}
+        </p>
+        {w.kind === "ssh_any_source" && !w.acked && (
+          <p className="text-[11px] text-default-500 leading-relaxed">
+            {sshAuthState === "password_enabled"
+              ? `已检测到 SSH 密码/键盘交互登录开启${sshAuthFromConfig ? "（sshd -T 不可用，已按 sshd 配置文件判定）" : ""}，不能用手动确认盖过；请在 sshd 禁用密码登录（PasswordAuthentication no 且 KbdInteractiveAuthentication no）后刷新检测，或收紧来源。`
+              : sshConfirmationStale
+                ? "此前手动确认的密钥登录已因 SSH 端口集或来源规则变化失效，请重新确认。"
+                : sshProbeError
+                  ? `agent 未能通过 sshd -T 检测 sshd 认证方式：${sshProbeError.message}；按配置文件也未能确判。若已禁用密码登录，可手动确认密钥登录。`
+                  : "agent 未能检测 sshd 认证方式（旧 agent 或 sshd -T 不可用）；若已禁用密码登录，可手动确认密钥登录。"}
+            收紧来源：在下方自定义规则的 SSH 行填写来源 IP/CIDR 或关联节点白名单。
+          </p>
+        )}
+      </div>
+      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+        {w.kind === "ssh_any_source" &&
+          !w.acked &&
+          sshAuthState === "unknown" && (
+            <Button
+              color="primary"
+              isDisabled={ackAllBusy}
+              isLoading={sshKeyLoginBusy}
+              size="sm"
+              variant="flat"
+              onPress={() => void handleSshKeyLoginConfirm(true)}
+            >
+              已确认密钥登录
+            </Button>
+          )}
+        {w.ackable ? (
+          <Button
+            isDisabled={ackAllBusy}
+            isLoading={warningAckBusy === `${w.kind}:${w.fingerprint}`}
+            size="sm"
+            variant="flat"
+            onPress={() => void handleWarningAck(w, !w.acked)}
+          >
+            {w.acked ? "撤销已知悉" : "已知悉"}
+          </Button>
+        ) : (
+          <span className="text-[11px] text-default-400">{w.fingerprint.startsWith("local-") ? "应用/刷新后可已知悉" : "需修复后消失"}</span>
+        )}
+      </div>
     </div>
   );
 
   return (
+    <>
     <Modal
       classNames={{
         base: "!w-[calc(100%-32px)] !mx-auto sm:!w-full overflow-hidden",
@@ -986,125 +1148,100 @@ export function NodeFirewallModal({
                 />
               )}
 
-              {/* Standing risk warnings: weak hint tier with
-                  per-warning 已知悉 acknowledgement bound to the
-                  config slice (change re-prompts). */}
-              {firewallWarnings.length > 0 && (
-                <div className="rounded-lg border border-warning/40 bg-warning-50/40 dark:bg-warning-900/10 px-3 py-2.5 space-y-2">
-                  <p className="text-xs font-semibold text-warning-700 dark:text-warning-400">
-                    风险警告（已知悉后降为弱提示且不再徽标提示，相关配置变化后重新提示）
-                  </p>
-                  {firewallWarnings.map((w) => (
-                    <div
-                      key={`${w.kind}:${w.fingerprint}:${w.message}`}
-                      className="flex flex-wrap items-start justify-between gap-2"
+              {/* Standing risk warnings collapse to a one-line
+                  weak hint once acknowledged (the summary popup
+                  handles unacknowledged ones on open); notices
+                  fold into the same expandable area. Real faults
+                  stay in the red error box above, never here. */}
+              {(firewallWarnings.length > 0 ||
+                firewallNotices.length > 0 ||
+                sshAuthState === "key_only_confirmed") && (
+                <div className="rounded-lg border border-divider bg-default-50/70 dark:bg-default-100/30 px-3 py-2">
+                  <button
+                    aria-expanded={warningsExpanded}
+                    className="flex w-full items-center gap-1.5 text-left text-xs text-default-500 hover:text-foreground transition-colors"
+                    type="button"
+                    onClick={() => setWarningsExpanded((v) => !v)}
+                  >
+                    {warningsExpanded ? (
+                      <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+                    )}
+                    <span
+                      className={
+                        unackedWarnings.length > 0
+                          ? "font-medium text-warning-700 dark:text-warning-400"
+                          : ""
+                      }
                     >
-                      <p
-                        className={`min-w-0 flex-1 text-xs leading-relaxed ${
-                          w.acked
-                            ? "text-default-400"
-                            : "text-default-600"
-                        }`}
-                      >
-                        {w.acked ? "（已确认已知悉）" : ""}
-                        {w.message}
-                      </p>
-                      {w.ackable ? (
-                        <Button
-                          isLoading={
-                            warningAckBusy === `${w.kind}:${w.fingerprint}`
-                          }
-                          size="sm"
-                          variant="flat"
-                          onPress={() => void handleWarningAck(w, !w.acked)}
-                        >
-                          {w.acked ? "撤销已知悉" : "已知悉"}
-                        </Button>
-                      ) : (
-                        <span className="shrink-0 text-[11px] text-default-400">
-                          需修复后消失
-                        </span>
+                      {[
+                        unackedWarnings.length > 0
+                          ? `未确认 ${unackedWarnings.length} 项风险`
+                          : "",
+                        ackedWarningCount > 0
+                          ? `已确认 ${ackedWarningCount} 项风险`
+                          : "",
+                        firewallNotices.length > 0
+                          ? `${firewallNotices.length} 项提示`
+                          : "",
+                        sshAuthState === "key_only_confirmed" &&
+                        firewallWarnings.length === 0 &&
+                        firewallNotices.length === 0
+                          ? "SSH 密钥登录已确认"
+                          : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </span>
+                  </button>
+                  {warningsExpanded && (
+                    <div className="mt-2 space-y-2 border-t border-divider pt-2">
+                      {firewallWarnings.map(renderWarningRow)}
+                      {sshAuthState === "key_only_confirmed" && (
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p className="min-w-0 flex-1 text-xs text-default-400 leading-relaxed">
+                            SSH 密钥登录已手动确认（任意来源警告已关闭；端口集或 SSH
+                            来源规则变化后需重新确认，检测到密码登录开启时确认自动失效）
+                          </p>
+                          <Button
+                            isLoading={sshKeyLoginBusy}
+                            size="sm"
+                            variant="flat"
+                            onPress={() =>
+                              void handleSshKeyLoginConfirm(false)
+                            }
+                          >
+                            撤销确认
+                          </Button>
+                        </div>
                       )}
+                      {sshKeyOnly && sshAuthFromConfig && (
+                        <p className="text-xs text-default-500 leading-relaxed">
+                          SSH 密钥登录按 sshd 配置文件判定（sshd -T
+                          不可用{sshProbeError ? `：${sshProbeError.message}` : ""}）
+                        </p>
+                      )}
+                      {firewallNotices.map((notice) => (
+                        <p
+                          key={notice}
+                          className="text-xs text-default-500 leading-relaxed"
+                        >
+                          {notice}
+                        </p>
+                      ))}
                     </div>
-                  ))}
-                </div>
-              )}
-              {firewallNotices.length > 0 && (
-                <div className="rounded-lg border border-divider bg-default-50/70 dark:bg-default-100/30 px-3 py-2.5 space-y-1">
-                  {firewallNotices.map((notice) => (
-                    <p
-                      key={notice}
-                      className="text-xs text-default-500 leading-relaxed"
-                    >
-                      {notice}
-                    </p>
-                  ))}
-                </div>
-              )}
-
-              {/* Role guidance: landing / relay / panel-channel */}
-              {role && (role.landing || role.relay || role.panelChannel) && (
-                <div className="rounded-lg border border-divider bg-default-50/70 dark:bg-default-100/30 px-3 py-2.5 space-y-1 text-xs text-default-600 leading-relaxed">
-                  <p className="font-semibold text-foreground">
-                    本机角色：
-                    {[
-                      role.landing ? `落地（${role.inboundCount} 个入站）` : "",
-                      role.relay ? `中转入口（${role.forwardCount} 条转发）` : "",
-                      role.panelChannel ? "面板通道（受限/国内机形态）" : "",
-                    ]
-                      .filter(Boolean)
-                      .join(" · ")}
-                  </p>
-                  {role.landing && (
-                    <p>
-                      落地机：入站端口由下方「自动放行」对任意来源开放（客户端直连需要）；仅中转入站请在入站设置开启「仅允许中转机访问」白名单，否则知道落地地址即可绕过中转直连。
-                      {role.relayWhitelistCount > 0
-                        ? `已有 ${role.relayWhitelistCount} 个入站开启中转白名单（内核层限制来源）。`
-                        : ""}
-                    </p>
-                  )}
-                  {role.relay && (
-                    <p>
-                      中转机：转发入口端口对任意来源开放是客户端接入需要（由「自动放行
-                      FLYX
-                      转发」放行 DNAT 流量）；如需限制来源，请在转发规则里配置允许来源，关闭自动放行转发会中断全部中转。
-                    </p>
-                  )}
-                  {role.panelChannel && (
-                    <p>
-                      面板通道机：agent
-                      经面板通道下载/连接，防火墙不要拦截出站连接（本防火墙不限制出站）；ACME
-                      HTTP-01 的 80 端口在此类机器上通常不可用，证书请用 DNS-01。
-                    </p>
                   )}
                 </div>
               )}
-              {role && role.relayOnlyUnprotectedCount > 0 && (
-                <Alert
-                  color="warning"
-                  description={`有 ${role.relayOnlyUnprotectedCount} 个仅中转入站未开启中转白名单：订阅里虽不给直连地址，但宿主机防火墙自动放行对任意来源开放，知道落地地址即可绕过中转直连。请到入站设置开启「仅允许中转机访问」，或确认直连可接受。`}
-                  title="仅中转入站可被绕过直连"
-                />
-              )}
-
-              {/* Cloud security-group layering */}
-              <div className="rounded-lg border border-divider bg-default-50/70 dark:bg-default-100/30 px-3 py-2.5 text-xs text-default-600 leading-relaxed">
-                <span className="font-semibold text-foreground">
-                  防护分层（都要放行才通）：
-                </span>
-                云安全组（最外层，面板看不到也改不了）→ 本宿主机防火墙（nftables）→
-                入站中转白名单（内核层）。端口不通时先查云厂商安全组是否放行
-                SSH、入站、转发入口、端口跳跃 UDP 范围与 ACME 80（IPv4/IPv6
-                安全组通常分开配置）；安全组放行不等于宿主机已放行，反之亦然。本防火墙只管入站/转发，不限制出站。
-              </div>
 
               {data && !data.enabled && !data.confirmed && !pendingToken && (
                 <Alert
                   color="warning"
                   description={
                     sshKeyOnly
-                      ? `宿主机防火墙默认关闭：当前所有监听端口（SSH ${sshPorts.join(", ")}、面板/内核端口等）都未受 flrx 防火墙保护。首次启用引导：打开下方开关会自动预填检测到的全部 SSH 端口规则（按来源限流，IPv6 按 /64 聚合）；${sshAuthState === "key_only_confirmed" ? "已确认" : "已检测到"} SSH 密钥登录（密码登录已禁用），预填规则对任意来源开放可直接应用，也可填管理 IP/CIDR 进一步收紧。入站/转发默认 drop，Docker 默认严格模式；点击应用后有 60 秒确认窗口，失联会自动回滚，不会无确认自动启用。`
-                      : `宿主机防火墙默认关闭：当前所有监听端口（SSH ${sshPorts.join(", ")}、面板/内核端口等）都未受 flrx 防火墙保护。首次启用引导：打开下方开关会自动预填检测到的全部 SSH 端口规则（按来源限流，IPv6 按 /64 聚合）；预填规则默认对任意来源开放，应用前请务必在 SSH 规则来源里填你的管理 IP/CIDR（或下方快捷填充），否则全网可扫描爆破 SSH。入站/转发默认 drop，Docker 默认严格模式；点击应用后有 60 秒确认窗口，失联会自动回滚，不会无确认自动启用。`
+                      ? `宿主机防火墙默认关闭：当前所有监听端口（SSH ${sshPorts.join(", ")}、面板/内核端口等）都未受 flrx 防火墙保护。首次启用引导：打开下方开关会自动预填检测到的全部 SSH 端口规则（按来源限流，IPv6 按 /64 聚合）；${sshAuthState === "key_only_confirmed" ? "已确认" : "已检测到"} SSH 密钥登录（密码登录已禁用），预填规则对任意来源开放可直接应用，也可在 SSH 规则行填来源 IP/CIDR 进一步收紧。入站/转发默认 drop，Docker 默认严格模式；点击应用后有 60 秒确认窗口，失联会自动回滚，不会无确认自动启用。`
+                      : `宿主机防火墙默认关闭：当前所有监听端口（SSH ${sshPorts.join(", ")}、面板/内核端口等）都未受 flrx 防火墙保护。首次启用引导：打开下方开关会自动预填检测到的全部 SSH 端口规则（按来源限流，IPv6 按 /64 聚合）；预填规则默认对任意来源开放，应用前请务必在 SSH 规则行来源里填你的管理 IP/CIDR，否则全网可扫描爆破 SSH。入站/转发默认 drop，Docker 默认严格模式；点击应用后有 60 秒确认窗口，失联会自动回滚，不会无确认自动启用。`
                   }
                   title="防火墙未启用（新节点首次上线请配置）"
                 />
@@ -1395,89 +1532,6 @@ export function NodeFirewallModal({
                         title="Docker 标准放行范围过宽"
                       />
                     )}
-                    {sshAnySourceRules.length > 0 &&
-                      (sshKeyOnly ? (
-                        <div className="space-y-2">
-                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border border-divider bg-default-50/70 dark:bg-default-100/30 px-3 py-2 text-xs text-default-600 leading-relaxed">
-                            <span className="inline-flex items-center gap-1.5">
-                              <ShieldCheck className="h-3.5 w-3.5 text-success shrink-0" />
-                              {sshAuthState === "key_only_confirmed"
-                                ? "已确认 SSH 密钥登录（密码登录已禁用）"
-                                : sshAuthFromConfig
-                                  ? "已按 sshd 配置文件判定 SSH 密钥登录（密码登录已禁用；sshd -T 不可用）"
-                                  : "已检测到 SSH 密钥登录（密码登录已禁用）"}
-                              {sshAuthFromConfig && sshProbeError
-                                ? ` sshd -T 失败原因：${sshProbeError.message}。`
-                                : ""}
-                              ，SSH 端口（{sshPorts.join(", ")}）任意来源放行
-                              {sshAnySourceRateLimited
-                                ? "+限流"
-                                : "（未配置限流，建议在 SSH 规则开启限流）"}
-                              ；管理来源限制为可选收紧项。
-                            </span>
-                            <Button
-                              size="sm"
-                              variant="light"
-                              onPress={() =>
-                                setSshSourceOptionalOpen((v) => !v)
-                              }
-                            >
-                              {sshSourceOptionalOpen
-                                ? "收起管理来源"
-                                : "可选：填管理来源进一步收紧"}
-                            </Button>
-                            {sshAuthState === "key_only_confirmed" && (
-                              <Button
-                                isLoading={sshKeyLoginBusy}
-                                size="sm"
-                                variant="light"
-                                onPress={() =>
-                                  void handleSshKeyLoginConfirm(false)
-                                }
-                              >
-                                撤销确认
-                              </Button>
-                            )}
-                          </div>
-                          {sshSourceOptionalOpen && sshSourceFillRow}
-                        </div>
-                      ) : (
-                        <div className="space-y-2">
-                          <Alert
-                            color="danger"
-                            description={`SSH 端口（${sshPorts.join(", ")}）当前对任意来源放行：全网可扫描并尝试爆破（限流按来源 IP 分桶、IPv6 按 /64 聚合，只能减速不能替代来源限制）。应用前请填管理来源 IP/CIDR，或选择节点白名单；动态 IP 可填运营商网段并配合密钥登录。${
-                              sshAuthState === "password_enabled"
-                                ? `已检测到 SSH 密码/键盘交互登录开启${sshAuthFromConfig ? "（sshd -T 不可用，已按 sshd 配置文件判定）" : ""}，不能用手动确认盖过；请在 sshd 禁用密码登录（PasswordAuthentication no 且 KbdInteractiveAuthentication no）后刷新检测，或填管理来源。`
-                                : sshConfirmationStale
-                                  ? "此前手动确认的密钥登录已因 SSH 端口集或来源规则变化失效，请重新确认。"
-                                  : sshProbeError
-                                    ? `agent 未能通过 sshd -T 检测 sshd 认证方式：${sshProbeError.message}；按配置文件也未能确判。若已禁用密码登录，可手动确认密钥登录。`
-                                    : "agent 未能检测 sshd 认证方式（旧 agent 或 sshd -T 不可用）；若已禁用密码登录，可手动确认密钥登录。"
-                            }`}
-                            title="SSH 对任意来源开放（首次启用请先填管理来源）"
-                          />
-                          {sshSourceFillRow}
-                          {sshAuthState === "unknown" && (
-                            <div className="flex flex-wrap items-center gap-2">
-                              <Button
-                                color="primary"
-                                isLoading={sshKeyLoginBusy}
-                                size="sm"
-                                variant="flat"
-                                onPress={() =>
-                                  void handleSshKeyLoginConfirm(true)
-                                }
-                              >
-                                已确认密钥登录
-                              </Button>
-                              <span className="text-[11px] text-default-500 leading-snug">
-                                确认后关闭任意来源警告；SSH
-                                端口集或来源规则变化后需重新确认，检测到密码登录开启时确认自动失效。
-                              </span>
-                            </div>
-                          )}
-                        </div>
-                      ))}
                     {cfg.rules.some(
                       (r) =>
                         r.enabled &&
@@ -2302,5 +2356,62 @@ export function NodeFirewallModal({
         </ModalFooter>
       </ModalContent>
     </Modal>
+
+    {/* Risk-warning summary: pops on open only while
+        unacknowledged warnings exist; 全部已知悉 confirms
+        every ackable one on this node at once, after which
+        they collapse to the one-line weak hint. */}
+    <Modal
+      isOpen={warningSummaryOpen && Boolean(node)}
+      placement="center"
+      scrollBehavior="inside"
+      size="lg"
+      onOpenChange={(open) => {
+        if (!open && !ackAllBusy) setWarningSummaryOpen(false);
+      }}
+    >
+      <ModalContent>
+        <ModalHeader className="flex flex-col gap-1">
+          <div className="flex items-center gap-2 pr-8">
+            <ShieldAlert className="h-4 w-4 text-warning shrink-0" />
+            <h2 className="text-base font-semibold tracking-tight">
+              风险警告（{unackedWarnings.length} 项未确认）
+            </h2>
+          </div>
+          <p className="text-xs font-normal text-default-500">
+            {node?.name} ·
+            已知悉后降为弱提示且不再徽标提示，相关配置变化后重新提示；真故障不在此列，仍会在防火墙面板红框与列表徽标提示。
+          </p>
+        </ModalHeader>
+        <ModalBody className="space-y-3">
+          {unackedWarnings.length > 0 ? (
+            unackedWarnings.map(renderWarningRow)
+          ) : (
+            <p className="text-xs text-default-500">已全部确认。</p>
+          )}
+        </ModalBody>
+        <ModalFooter className="flex flex-wrap items-center justify-end gap-2">
+          <Button
+            isDisabled={ackAllBusy}
+            size="sm"
+            variant="flat"
+            onPress={() => setWarningSummaryOpen(false)}
+          >
+            稍后处理
+          </Button>
+          <Button
+            color="primary"
+            isLoading={ackAllBusy}
+            size="sm"
+            onPress={() => void handleAckAllWarnings()}
+          >
+            {unackedWarnings.some((w) => w.ackable)
+              ? "全部已知悉"
+              : "知道了"}
+          </Button>
+        </ModalFooter>
+      </ModalContent>
+    </Modal>
+    </>
   );
 }
