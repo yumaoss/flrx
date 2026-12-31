@@ -15,6 +15,10 @@ pub const MAX_FIREWALL_LOCAL_FORWARDS: usize = 64;
 pub const MAX_FIREWALL_SOURCES_PER_RULE: usize = 64;
 pub const MAX_FIREWALL_PORTS_PER_RULE: usize = 16;
 pub const MAX_FIREWALL_CUSTOM_IFACES: usize = 16;
+/// Detected SSH ports are few; cap the plan-supplied list so a
+/// client-provided preview `sshPorts` array cannot force
+/// quadratic validation/warning work.
+pub const MAX_FIREWALL_SSH_PORTS: usize = 64;
 pub const DEFAULT_CONFIRM_TIMEOUT_SECS: u64 = 60;
 pub const MIN_CONFIRM_TIMEOUT_SECS: u64 = 15;
 pub const MAX_CONFIRM_TIMEOUT_SECS: u64 = 300;
@@ -116,6 +120,12 @@ pub struct FirewallManagedPort {
     /// reboot or a dead panel. 0 = no expiry (standing inbound).
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub expires_at_ms: i64,
+    /// Relative lifetime (seconds) for temporary openings. The
+    /// agent converts this to its own clock on receipt, avoiding
+    /// panel/agent wall-clock skew extending or shortening the
+    /// opening. 0 = legacy absolute `expires_at_ms` only.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub ttl_secs: u32,
     /// Inbound is relay-only in subscriptions (no direct entry
     /// published). Without `relay_whitelist` the auto-allowed
     /// port is still reachable from any source, so anyone who
@@ -135,6 +145,10 @@ fn is_false(v: &bool) -> bool {
 }
 
 fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
 
@@ -720,6 +734,12 @@ pub fn split_sshd_arguments(value: &str) -> Option<Vec<String>> {
         } else if c == '"' {
             in_quotes = true;
             in_token = true;
+        } else if c == '#' && !in_token {
+            // sshd treats an unquoted '#' at the start of an
+            // argument (after whitespace) as a comment: stop
+            // tokenizing instead of turning the comment text
+            // into bogus arguments/directives.
+            break;
         } else if c.is_whitespace() {
             if in_token {
                 out.push(std::mem::take(&mut cur));
@@ -927,6 +947,7 @@ pub fn resolve_sshd_config_auth(segments: &[SshdConfigSegment]) -> SshdConfigAut
     let mut challenge_direct: Option<bool> = None;
     let mut pubkey: Option<bool> = None;
     let mut permit_root: Option<String> = None;
+    let mut methods_password_path = false;
     let mut unknown = segments.is_empty();
     for segment in segments {
         let (content, initial_in_match, outer_conditional) = match segment {
@@ -1056,6 +1077,7 @@ pub fn resolve_sshd_config_auth(segments: &[SshdConfigSegment]) -> SshdConfigAut
                                 .to_string();
                             match base.as_str() {
                                 "any" | "password" | "keyboard-interactive" => {
+                                    methods_password_path = true;
                                     unknown = true;
                                 }
                                 "publickey" | "hostbased" | "gssapi-with-mic" => {}
@@ -1079,7 +1101,36 @@ pub fn resolve_sshd_config_auth(segments: &[SshdConfigSegment]) -> SshdConfigAut
         (Some(v), None) | (None, Some(v)) => Some(v),
         (None, None) => None,
     };
+    // If any password path is positively known (explicit
+    // PasswordAuthentication yes, keyboard/challenge yes, or
+    // AuthenticationMethods allowing password unless both
+    // toggles are explicitly off), an otherwise-unknown config
+    // must still report password-enabled: manual key-only
+    // confirmation must never cover it.
+    let password_toggled_off = password == Some(false) && kbd == Some(false);
+    if methods_password_path && !password_toggled_off {
+        outcome.match_password_enabled = true;
+    }
     if unknown {
+        // Only explicit positive toggles prove a password path
+        // here; a conditional Match enable stays in
+        // `match_password_enabled` with auth None (callers
+        // treat that flag as proof too).
+        let password_known = password == Some(true)
+            || kbd == Some(true)
+            || kbd_direct == Some(true)
+            || challenge_direct == Some(true);
+        if password_known {
+            let mut probe = SshAuthProbe {
+                password_authentication: Some(true),
+                ..Default::default()
+            };
+            probe.kbd_interactive_authentication = kbd;
+            probe.pubkey_authentication = pubkey;
+            probe.permit_root_login =
+                permit_root.unwrap_or_else(|| "prohibit-password".to_string());
+            outcome.auth = Some(probe);
+        }
         return outcome;
     }
     let mut auth = SshAuthProbe {
@@ -1404,7 +1455,18 @@ pub fn ssh_key_login_confirmation_valid(
 /// warnings mentioning SSH (lockout, port-set change,
 /// local-forward redirect, trusted interface) stay visible.
 pub fn is_ssh_any_source_warning(segment: &str) -> bool {
-    segment.contains("SSH 端口") && segment.contains("对任意来源放行")
+    // Match only the fixed message shape `规则「…」将 SSH 端口 … 对任意来源放行`
+    // so an operator-controlled rule name containing these words cannot
+    // masquerade as (or filter out) this warning.
+    let seg = segment.trim();
+    let Some(rest) = seg.strip_prefix("规则「") else {
+        return false;
+    };
+    let Some(end) = rest.find('」') else {
+        return false;
+    };
+    let body = &rest[end + '」'.len_utf8()..];
+    body.starts_with("将 SSH 端口 ") && body.contains("对任意来源放行")
 }
 
 /// Whole seconds remaining until `rollback_at_ms` on the
@@ -1648,77 +1710,180 @@ pub fn parse_port_expr(raw: &str) -> Result<Vec<PortRange>> {
 /// sensitive-port local-forward rejection, high-risk warnings,
 /// SSH drop-shadow lockout check).
 pub fn parse_cidr_or_ip(raw: &str) -> Result<(String, bool)> {
-    let s = raw.trim().trim_start_matches('[').trim_end_matches(']');
-    if s.is_empty() {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         bail!("来源 IP/CIDR 不能为空");
     }
-    if let Some((ip_part, prefix_part)) = s.split_once('/') {
-        let ip: IpAddr = ip_part
-            .trim()
-            .parse()
-            .map_err(|_| anyhow!("无效的来源 IP/CIDR: {raw:?}"))?;
-        let prefix: u8 = prefix_part
-            .trim()
-            .parse()
-            .map_err(|_| anyhow!("无效的 CIDR 掩码: {raw:?}"))?;
-        if prefix == 0 {
-            bail!(
-                "来源 CIDR 不能为 /0（任意来源）: {raw:?}；任意来源请留空来源，全部协议（any）规则必须限制具体来源网段"
-            );
-        }
-        match ip {
-            IpAddr::V4(v4) => {
-                if prefix > 32 {
-                    bail!("IPv4 CIDR 掩码超出 0..=32: {raw:?}");
-                }
-                let masked = mask_ipv4(v4, prefix);
-                if prefix == 32 {
-                    Ok((masked.to_string(), false))
-                } else {
-                    Ok((format!("{masked}/{prefix}"), false))
-                }
+    let (ip_part, prefix_part): (&str, Option<&str>) =
+        if let Some(rest) = trimmed.strip_prefix('[') {
+            let Some((inside, after)) = rest.split_once(']') else {
+                bail!("无效的来源 IP/CIDR: {raw:?}");
+            };
+            let after = after.trim();
+            let prefix = if after.is_empty() {
+                None
+            } else {
+                Some(
+                    after
+                        .strip_prefix('/')
+                        .ok_or_else(|| anyhow!("无效的来源 IP/CIDR: {raw:?}"))?
+                        .trim(),
+                )
+            };
+            (inside.trim(), prefix)
+        } else {
+            if trimmed.contains('[') || trimmed.contains(']') {
+                bail!("无效的来源 IP/CIDR: {raw:?}");
             }
-            IpAddr::V6(v6) => {
-                if prefix > 128 {
-                    bail!("IPv6 CIDR 掩码超出 0..=128: {raw:?}");
-                }
-                let masked = mask_ipv6(v6, prefix);
-                if prefix == 128 {
-                    Ok((masked.to_string(), true))
-                } else {
-                    Ok((format!("{masked}/{prefix}"), true))
-                }
+            match trimmed.split_once('/') {
+                Some((ip, p)) => (ip.trim(), Some(p.trim())),
+                None => (trimmed, None),
+            }
+        };
+    let ip: IpAddr = ip_part
+        .parse()
+        .map_err(|_| anyhow!("无效的来源 IP/CIDR: {raw:?}"))?;
+    let Some(prefix_part) = prefix_part else {
+        return Ok((ip.to_string(), ip.is_ipv6()));
+    };
+    let prefix: u8 = prefix_part
+        .parse()
+        .map_err(|_| anyhow!("无效的 CIDR 掩码: {raw:?}"))?;
+    if prefix == 0 {
+        bail!(
+            "来源 CIDR 不能为 /0（任意来源）: {raw:?}；任意来源请留空来源，全部协议（any）规则必须限制具体来源网段"
+        );
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            if prefix > 32 {
+                bail!("IPv4 CIDR 掩码超出 0..=32: {raw:?}");
+            }
+            let masked = mask_ipv4(v4, prefix);
+            if prefix == 32 {
+                Ok((masked.to_string(), false))
+            } else {
+                Ok((format!("{masked}/{prefix}"), false))
             }
         }
-    } else {
-        let ip: IpAddr = s
-            .parse()
-            .map_err(|_| anyhow!("无效的来源 IP/CIDR: {raw:?}"))?;
-        Ok((ip.to_string(), ip.is_ipv6()))
+        IpAddr::V6(v6) => {
+            if prefix > 128 {
+                bail!("IPv6 CIDR 掩码超出 0..=128: {raw:?}");
+            }
+            let masked = mask_ipv6(v6, prefix);
+            if prefix == 128 {
+                Ok((masked.to_string(), true))
+            } else {
+                Ok((format!("{masked}/{prefix}"), true))
+            }
+        }
     }
 }
 
-/// Whether one listed source is a `/0` (any source of its
-/// family). Validation rejects these, but the any-source
-/// guards below also treat them as any-source so a stock
-/// config carrying one still warns / still shadows SSH in the
-/// lockout check instead of slipping past on a technicality.
-fn source_is_anywhere(raw: &str) -> bool {
-    let s = raw.trim().trim_start_matches('[').trim_end_matches(']');
-    match s.split_once('/') {
-        Some((ip_part, prefix_part)) => {
-            ip_part.trim().parse::<IpAddr>().is_ok()
-                && prefix_part.trim().parse::<u8>() == Ok(0)
-        }
-        None => false,
+/// Inclusive bounds of one source entry without canonicalizing
+/// the textual form. `/0` is included here (validation rejects
+/// it, but the any-source guards still need to see it).
+fn source_family_bounds(raw: &str) -> Option<(bool, u128, u128)> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
     }
+    let (ip_part, prefix_part): (&str, Option<&str>) =
+        if let Some(rest) = s.strip_prefix('[') {
+            let (inside, after) = rest.split_once(']')?;
+            let after = after.trim();
+            let prefix = if after.is_empty() {
+                None
+            } else {
+                Some(after.strip_prefix('/')?.trim())
+            };
+            (inside.trim(), prefix)
+        } else {
+            if s.contains('[') || s.contains(']') {
+                return None;
+            }
+            match s.split_once('/') {
+                Some((ip, p)) => (ip.trim(), Some(p.trim())),
+                None => (s, None),
+            }
+        };
+    if let Ok(ip) = ip_part.parse::<Ipv4Addr>() {
+        let p: u8 = match prefix_part {
+            Some(p) => p.parse().ok()?,
+            None => 32,
+        };
+        if p > 32 {
+            return None;
+        }
+        let start = u32::from(mask_ipv4(ip, p));
+        let host_mask = if p == 0 {
+            u32::MAX
+        } else if p == 32 {
+            0
+        } else {
+            !0u32 >> p
+        };
+        return Some((false, start as u128, (start | host_mask) as u128));
+    }
+    if let Ok(ip) = ip_part.parse::<Ipv6Addr>() {
+        let p: u8 = match prefix_part {
+            Some(p) => p.parse().ok()?,
+            None => 128,
+        };
+        if p > 128 {
+            return None;
+        }
+        let start = u128::from(mask_ipv6(ip, p));
+        let host_mask = if p == 0 {
+            u128::MAX
+        } else if p == 128 {
+            0
+        } else {
+            !0u128 >> p
+        };
+        return Some((true, start, start | host_mask));
+    }
+    None
 }
 
+fn ranges_cover_family(ranges: &mut Vec<(u128, u128)>, family_max: u128) -> bool {
+    if ranges.is_empty() {
+        return false;
+    }
+    ranges.sort_by_key(|(lo, _)| *lo);
+    let mut next: u128 = 0;
+    for (lo, hi) in ranges.iter().copied() {
+        if lo > next {
+            return false;
+        }
+        if hi >= next {
+            if hi >= family_max {
+                return true;
+            }
+            next = hi + 1;
+        }
+    }
+    false
+}
+
+/// Whether the source list covers all of IPv4 or all of IPv6.
+/// Split prefixes such as `0.0.0.0/1` + `128.0.0.0/1` (or
+/// `::/1` + `8000::/1`) are just as unrestricted as `/0` and
+/// must trip the same guards.
 fn sources_contain_anywhere(sources: &[String], resolved: &[String]) -> bool {
-    sources
-        .iter()
-        .chain(resolved.iter())
-        .any(|s| source_is_anywhere(s))
+    let mut v4: Vec<(u128, u128)> = Vec::new();
+    let mut v6: Vec<(u128, u128)> = Vec::new();
+    for raw in sources.iter().chain(resolved.iter()) {
+        if let Some((is_v6, lo, hi)) = source_family_bounds(raw) {
+            if is_v6 {
+                v6.push((lo, hi));
+            } else {
+                v4.push((lo, hi));
+            }
+        }
+    }
+    ranges_cover_family(&mut v4, u32::MAX as u128)
+        || ranges_cover_family(&mut v6, u128::MAX)
 }
 
 fn mask_ipv4(ip: Ipv4Addr, prefix: u8) -> Ipv4Addr {
@@ -1772,7 +1937,13 @@ fn parse_v4_cidr_bounds(canon: &str) -> Option<(u32, u32)> {
         let ip: Ipv4Addr = ip_s.parse().ok()?;
         let p: u8 = p_s.parse().ok()?;
         let start = u32::from(mask_ipv4(ip, p));
-        let host_mask = if p == 0 { u32::MAX } else { !0u32 >> p };
+        let host_mask = if p == 0 {
+            u32::MAX
+        } else if p == 32 {
+            0
+        } else {
+            !0u32 >> p
+        };
         Some((start, start | host_mask))
     } else {
         let ip: Ipv4Addr = canon.parse().ok()?;
@@ -1786,7 +1957,13 @@ fn parse_v6_cidr_bounds(canon: &str) -> Option<(u128, u128)> {
         let ip: Ipv6Addr = ip_s.parse().ok()?;
         let p: u8 = p_s.parse().ok()?;
         let start = u128::from(mask_ipv6(ip, p));
-        let host_mask = if p == 0 { u128::MAX } else { !0u128 >> p };
+        let host_mask = if p == 0 {
+            u128::MAX
+        } else if p == 128 {
+            0
+        } else {
+            !0u128 >> p
+        };
         Some((start, start | host_mask))
     } else {
         let ip: Ipv6Addr = canon.parse().ok()?;
@@ -1905,6 +2082,12 @@ pub fn validate_firewall_config(cfg: &FirewallConfig) -> Result<()> {
         bail!("防火墙规则数量超过上限 {MAX_FIREWALL_RULES}");
     }
     for (idx, rule) in cfg.rules.iter().enumerate() {
+        // Disabled rules are never rendered; allow saving an
+        // incomplete draft while it is switched off (enabling it
+        // re-runs full validation).
+        if !rule.enabled {
+            continue;
+        }
         let label = if rule.name.trim().is_empty() {
             format!("#{}", idx + 1)
         } else {
@@ -1961,6 +2144,9 @@ pub fn validate_firewall_config(cfg: &FirewallConfig) -> Result<()> {
     }
     let mut seen_lf: BTreeSet<(String, u16)> = BTreeSet::new();
     for (idx, lf) in cfg.local_forwards.iter().enumerate() {
+        if !lf.enabled {
+            continue;
+        }
         let label = if lf.name.trim().is_empty() {
             format!("#{}", idx + 1)
         } else {
@@ -2024,10 +2210,20 @@ pub fn validate_firewall_config(cfg: &FirewallConfig) -> Result<()> {
 
 pub fn validate_firewall_plan(plan: &FirewallPlan) -> Result<()> {
     validate_firewall_config(&plan.config)?;
+    if plan.ssh_ports.len() > MAX_FIREWALL_SSH_PORTS {
+        bail!(
+            "SSH 端口数量超过上限 {}（收到 {} 个）",
+            MAX_FIREWALL_SSH_PORTS,
+            plan.ssh_ports.len()
+        );
+    }
     // Custom panel port (FW-25): validate_firewall_config only
     // knows the default 6365; an any-source redirect onto the
     // actual panel port is rejected here too.
     for lf in &plan.config.local_forwards {
+        if !lf.enabled {
+            continue;
+        }
         let lf_any_source = (lf.sources.iter().all(|x| x.trim().is_empty())
             && lf.resolved_sources.iter().all(|x| x.trim().is_empty())
             && lf.source_node_ids.is_empty())
@@ -2086,8 +2282,26 @@ pub fn config_uncovered_ssh_ports(cfg: &FirewallConfig, ssh_ports: &[u16]) -> Ve
     if !cfg.enabled || cfg.input_policy == "accept" || ssh_ports.is_empty() {
         return Vec::new();
     }
+    // Enabled local forwards redirect traffic to these local
+    // ports in prerouting (before input), so an accept rule for
+    // the SSH port never sees that traffic. Treat the hijacked
+    // port as uncovered regardless of the input rules.
+    let hijacked: BTreeSet<u16> = cfg
+        .local_forwards
+        .iter()
+        .filter(|lf| lf.enabled && matches!(lf.protocol.as_str(), "tcp" | "both"))
+        .map(|lf| lf.in_port)
+        .collect();
     let mut uncovered = Vec::new();
+    let mut seen: BTreeSet<u16> = BTreeSet::new();
     for &ssh_port in ssh_ports {
+        if !seen.insert(ssh_port) {
+            continue;
+        }
+        if hijacked.contains(&ssh_port) {
+            uncovered.push(ssh_port);
+            continue;
+        }
         let mut covered = false;
         for rule in &cfg.rules {
             if !rule.enabled {
@@ -2187,18 +2401,19 @@ pub fn unresolved_source_warnings(cfg: &FirewallConfig) -> Vec<String> {
         if resolved_any {
             continue;
         }
-        let label = if rule.name.trim().is_empty() {
+        let raw_label = if rule.name.trim().is_empty() {
             format!("#{}", idx + 1)
         } else {
             rule.name.trim().to_string()
         };
+        let label = warning_label(&raw_label);
         if rule.action == "drop" {
             out.push(format!(
-                "规则 {label}（drop）的来源节点/IP 解析为空，该 drop 规则未生效（fail-open，流量按默认策略/其他规则放行）；请检查引用节点是否已登记 IP"
+                "规则「{label}」（drop）的来源节点/IP 解析为空，该 drop 规则未生效（fail-open，流量按默认策略/其他规则放行）；请检查引用节点是否已登记 IP"
             ));
         } else {
             out.push(format!(
-                "规则 {label}（accept）的来源节点/IP 解析为空，该放行规则未生效；请检查引用节点是否已登记 IP"
+                "规则「{label}」（accept）的来源节点/IP 解析为空，该放行规则未生效；请检查引用节点是否已登记 IP"
             ));
         }
     }
@@ -2217,13 +2432,14 @@ pub fn unresolved_source_warnings(cfg: &FirewallConfig) -> Vec<String> {
         if resolved_any {
             continue;
         }
-        let label = if lf.name.trim().is_empty() {
+        let raw_label = if lf.name.trim().is_empty() {
             format!("#{}", idx + 1)
         } else {
             lf.name.trim().to_string()
         };
+        let label = warning_label(&raw_label);
         out.push(format!(
-            "本机端口转发 {label} 的来源节点/IP 解析为空，该转发未生效；请检查引用节点是否已登记 IP"
+            "本机端口转发「{label}」的来源节点/IP 解析为空，该转发未生效；请检查引用节点是否已登记 IP"
         ));
     }
     out
@@ -2385,27 +2601,47 @@ pub enum FirewallSegmentClass {
     Notice,
 }
 
+/// Remove operator-supplied text inside 「…」 quotes before
+/// matching fixed message phrases, so a rule named
+/// `已采纳 agent` cannot make a real failure classify as a notice.
+fn strip_quoted_labels(segment: &str) -> String {
+    let mut out = String::new();
+    let mut in_quote = false;
+    for c in segment.chars() {
+        if c == '「' {
+            in_quote = true;
+        } else if c == '」' {
+            in_quote = false;
+        } else if !in_quote {
+            out.push(c);
+        }
+    }
+    out
+}
+
 pub fn classify_firewall_segment(segment: &str) -> FirewallSegmentClass {
     let seg = segment.trim();
     if seg.is_empty() {
         return FirewallSegmentClass::Notice;
     }
+    let notice_text = strip_quoted_labels(seg);
     // Notices: something changed under the operator and was
     // handled; visible in the modal, never a badge. The
     // conntrack-tightening family (policy flip / Docker mode /
     // auto-allow off / trusted iface removed) warns that
     // established flows survive until timeout — a notice, not
     // a failure; an actual cleanup failure stays an error.
-    if seg.contains("已采纳 agent")
-        || seg.contains("确认后将自动按最新 IP 重新同步")
-        || seg.contains("防火墙变更超时未确认，已自动回滚")
-        || seg.contains("已回滚至上一次确认状态")
-        || seg.contains("已接管外部防火墙")
-        || seg.contains("已自动重新应用已确认")
-        || (seg.contains("存量连接")
-            && (seg.contains("不受新策略影响") || seg.contains("可能持续到超时"))
-            && !seg.contains("清理未完全完成")
-            && !seg.contains("清理失败"))
+    if notice_text.contains("已采纳 agent")
+        || notice_text.contains("确认后将自动按最新 IP 重新同步")
+        || notice_text.contains("防火墙变更超时未确认，已自动回滚")
+        || notice_text.contains("已回滚至上一次确认状态")
+        || notice_text.contains("已接管外部防火墙")
+        || notice_text.contains("已自动重新应用已确认")
+        || (notice_text.contains("存量连接")
+            && (notice_text.contains("不受新策略影响")
+                || notice_text.contains("可能持续到超时"))
+            && !notice_text.contains("清理未完全完成")
+            && !notice_text.contains("清理失败"))
     {
         return FirewallSegmentClass::Notice;
     }
@@ -2900,10 +3136,20 @@ pub fn firewall_risk_warnings_structured(
     // inbounds need it: one warning whose fingerprint covers
     // every ACME managed entry (the panel further binds it to
     // the ACME inbound set, which only it can see).
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let renders_unrestricted = |mp: &FirewallManagedPort| -> bool {
+        if mp.expires_at_ms > 0 && mp.expires_at_ms <= now_ms {
+            return false;
+        }
+        !mp.allow_sources.is_empty() || cfg.auto_allow_inbounds
+    };
     let mut acme_entries: Vec<String> = plan
         .managed_ports
         .iter()
-        .filter(|mp| mp.source.contains("ACME"))
+        .filter(|mp| mp.source.contains("ACME") && renders_unrestricted(mp))
         .map(managed_port_fingerprint_slice)
         .collect();
     // Order-independent fingerprint (FW-48): managed-port
@@ -2919,6 +3165,9 @@ pub fn firewall_risk_warnings_structured(
         ));
     }
     for mp in &plan.managed_ports {
+        if !renders_unrestricted(mp) {
+            continue;
+        }
         if mp.relay_only && !mp.relay_whitelist && cfg.auto_allow_inbounds && mp.allow_sources.is_empty() {
             out.push(FirewallWarning::ackable(
                 "relay_only_unprotected",
@@ -3138,10 +3387,16 @@ fn render_input_rule_lines(rule: &FirewallRule, rule_idx: usize) -> Result<Vec<S
 fn render_strict_docker_rule_lines(
     rule: &FirewallRule,
     rule_idx: usize,
+    exclude_flyx_dnat: bool,
 ) -> Result<Vec<String>> {
     if !rule.enabled {
         return Ok(Vec::new());
     }
+    let flyx_exclude = if exclude_flyx_dnat {
+        format!("ct mark != {FLYX_DNAT_MARK} ")
+    } else {
+        String::new()
+    };
     let srcs = effective_sources(&rule.sources, &rule.resolved_sources);
     let (v4_srcs, v6_srcs) = split_v4_v6_sources(srcs)?;
     if (!rule.source_node_ids.is_empty() || !rule.sources.is_empty())
@@ -3169,7 +3424,7 @@ fn render_strict_docker_rule_lines(
         // No port match (any has none); DNAT + source decide.
         for oif in ["docker0", "br-*"] {
             for ap in &addr_prefixes {
-                let prefix = format!("oifname \"{oif}\" ct status dnat {ap}");
+                let prefix = format!("oifname \"{oif}\" ct status dnat {flyx_exclude}{ap}");
                 out.extend(render_rate_limit_action(
                     &prefix,
                     &rule.action,
@@ -3193,7 +3448,7 @@ fn render_strict_docker_rule_lines(
         for ap in &addr_prefixes {
             for proto in protos {
                 let prefix = format!(
-                    "oifname \"{oif}\" ct status dnat {ap}meta l4proto {proto} ct original proto-dst {port_expr} "
+                    "oifname \"{oif}\" ct status dnat {flyx_exclude}{ap}meta l4proto {proto} ct original proto-dst {port_expr} "
                 );
                 out.extend(render_rate_limit_action(
                     &prefix,
@@ -3587,7 +3842,9 @@ pub fn render_firewall_script(plan: &FirewallPlan) -> Result<String> {
             out.push_str("    iifname \"docker0\" accept\n");
             out.push_str("    iifname \"br-*\" accept\n");
             for (idx, rule) in cfg.rules.iter().enumerate() {
-                for line in render_strict_docker_rule_lines(rule, idx)? {
+                for line in
+                    render_strict_docker_rule_lines(rule, idx, !cfg.auto_allow_forwards)?
+                {
                     out.push_str(&line);
                 }
             }
@@ -5329,8 +5586,10 @@ mod tests {
                 .write_all(script.as_bytes())
                 .unwrap();
             let out = child.wait_with_output().unwrap();
-            if String::from_utf8_lossy(&out.stderr)
-                .contains("Unable to initialize Netlink socket")
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if stderr.contains("Unable to initialize Netlink socket")
+                || stderr.contains("cache initialization failed")
+                || stderr.contains("Operation not permitted")
             {
                 // Sandbox without netlink permission: nft
                 // cannot even start the dry-run here (syntax

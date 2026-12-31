@@ -286,6 +286,12 @@ enum CommandClass {
     Probe,
 }
 
+/// Terminal uninstall in progress: reject any subsequent
+/// mutation/control command (especially FirewallApply on its
+/// separate lane) so rules/state cannot be resurrected after
+/// teardown.
+static UNINSTALLING: AtomicBool = AtomicBool::new(false);
+
 fn classify_command(cmd_type: &str) -> CommandClass {
     match cmd_type {
         "NftForwardApply" | "NftForwardSetBlocked" | "NftForwardClear" | "UninstallAgent"
@@ -991,6 +997,13 @@ async fn dispatch_command(
     panel_http_base: Option<&str>,
 ) -> CommandResponse {
     let cmd_type = cmd.r#type.as_str();
+    if UNINSTALLING.load(Ordering::SeqCst) && cmd_type != "UninstallAgent" {
+        return err_resp(
+            format!("{cmd_type}Response"),
+            "agent 正在卸载，已拒绝后续命令",
+            cmd.request_id,
+        );
+    }
     match cmd_type {
         "ping" => CommandResponse {
             r#type: "pong".into(),
@@ -1328,6 +1341,8 @@ async fn dispatch_command(
             Err(e) => err_resp("IperfClientResponse", format!("参数错误: {e}"), cmd.request_id),
         },
         "UninstallAgent" => {
+            // From here on reject any other command on every lane.
+            UNINSTALLING.store(true, Ordering::SeqCst);
             // Restore kernel tuning first (runtime values +
             // truncating 99-flyx-tune.conf via the shared restore
             // path): if that fails, abort before anything else is
@@ -1336,6 +1351,7 @@ async fn dispatch_command(
             let tune_status = match tune::restore_tune().await {
                 Ok(v) => v,
                 Err(e) => {
+                    UNINSTALLING.store(false, Ordering::SeqCst);
                     return err_resp(
                         "UninstallAgentResponse",
                         format!("卸载已中止：恢复内核调优失败: {e}"),
@@ -1347,6 +1363,7 @@ async fn dispatch_command(
             // uninstalling anyway would strand drop/DNAT/guard rules
             // with no agent left to clean them up.
             if let Err(e) = nft.clear().await {
+                UNINSTALLING.store(false, Ordering::SeqCst);
                 return err_resp(
                     "UninstallAgentResponse",
                     format!("卸载已中止：清理转发 nft 表失败: {e}"),
@@ -1354,6 +1371,7 @@ async fn dispatch_command(
                 );
             }
             if let Err(e) = firewall.clear().await {
+                UNINSTALLING.store(false, Ordering::SeqCst);
                 return err_resp(
                     "UninstallAgentResponse",
                     format!("卸载已中止：清理宿主防火墙失败: {e}"),
@@ -1361,6 +1379,7 @@ async fn dispatch_command(
                 );
             }
             if let Err(e) = kernel.clear_nft().await {
+                UNINSTALLING.store(false, Ordering::SeqCst);
                 return err_resp(
                     "UninstallAgentResponse",
                     format!("卸载已中止：清理内核 nft 表失败: {e}"),

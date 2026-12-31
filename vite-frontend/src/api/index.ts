@@ -1356,18 +1356,24 @@ export const getNodeFirewall = (nodeId: number) =>
   Network.post<NodeFirewallApiData>(
     "/node/firewall/get",
     { nodeId },
-    { timeout: 25 * 1000 },
+    // Per-node lock may be held by a background sync/probe; budget
+    // for lock wait + 15s probe + reconnect retries.
+    { timeout: 60 * 1000 },
   );
 export const previewNodeFirewall = (
   nodeId: number,
   config: FirewallConfig,
   sshPorts: number[] = [],
 ) =>
-  Network.post<NodeFirewallPreviewResult>("/node/firewall/preview", {
-    nodeId,
-    config,
-    sshPorts,
-  });
+  Network.post<NodeFirewallPreviewResult>(
+    "/node/firewall/preview",
+    {
+      nodeId,
+      config,
+      sshPorts,
+    },
+    { timeout: 60 * 1000 },
+  );
 export const applyNodeFirewall = (
   nodeId: number,
   config: FirewallConfig,
@@ -1392,10 +1398,14 @@ export const confirmNodeFirewall = (nodeId: number, token: string) =>
     { timeout: 45 * 1000 },
   );
 export const rollbackNodeFirewall = (nodeId: number, token?: string) =>
-  Network.post<{ rolledBack: boolean }>("/node/firewall/rollback", {
-    nodeId,
-    token,
-  });
+  Network.post<{ rolledBack: boolean }>(
+    "/node/firewall/rollback",
+    {
+      nodeId,
+      token,
+    },
+    { timeout: 60 * 1000 },
+  );
 export const setNodeFirewallSshKeyLoginConfirmed = (
   nodeId: number,
   confirmed: boolean,
@@ -1404,7 +1414,7 @@ export const setNodeFirewallSshKeyLoginConfirmed = (
   Network.post<SshKeyLoginConfirmResult>(
     "/node/firewall/ssh-key-login-confirm",
     { nodeId, confirmed, config },
-    { timeout: 25 * 1000 },
+    { timeout: 60 * 1000 },
   );
 export const setNodeFirewallWarningAck = (
   nodeId: number,

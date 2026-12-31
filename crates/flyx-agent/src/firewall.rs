@@ -11,7 +11,7 @@ use flyx_common::firewall::{
     parse_cidr_or_ip, parse_port_expr, parse_sshd_t_ssh_auth, partition_firewall_segments,
     render_firewall_script, resolve_sshd_config_auth, rollback_in_secs_from,
     sanitize_stderr_excerpt, scan_sshd_config_match_password, split_firewall_segments,
-    split_sshd_arguments, sshd_t_fallback_allowed,
+    split_sshd_arguments, split_sshd_directive, sshd_t_fallback_allowed,
     sshd_t_failure_allows_config_fallback, ssh_auth_key_only, unresolved_source_warnings,
     validate_firewall_plan, FirewallApplyResult, FirewallConfig, FirewallHostProbe,
     FirewallPlan, SshAuthProbe, SshAuthProbeError, SshdConfigSegment,
@@ -59,6 +59,11 @@ struct FirewallRuntime {
     /// armed for, so heartbeat background syncs do not spawn a
     /// sleeper task per sync.
     reaper_armed: Option<(String, i64)>,
+    /// The persisted state file exists but could not be read or
+    /// parsed. Startup must not treat this as "no confirmed
+    /// plan" (which would delete the live table and overwrite
+    /// the early-boot fragment with the delete script).
+    state_load_failed: bool,
 }
 
 #[derive(Clone)]
@@ -76,7 +81,7 @@ impl FirewallManager {
 
     pub fn with_executor(data_dir: &Path, executor: Arc<dyn NftCommandExecutor>) -> Self {
         let state_path = data_dir.join("firewall-state.json");
-        let mut persisted = load_persisted_state(&state_path);
+        let (mut persisted, state_load_failed) = persisted_state_load_status(&state_path);
         // Temporary openings (iperf3 / expiring) never survive a
         // restart, including ones persisted by older agents.
         if let Some(plan) = persisted.confirmed_plan.take() {
@@ -91,6 +96,7 @@ impl FirewallManager {
                 last_error: String::new(),
                 persist_dirty: false,
                 reaper_armed: None,
+                state_load_failed,
             })),
             apply_mu: Arc::new(Mutex::new(())),
         }
@@ -115,14 +121,44 @@ impl FirewallManager {
     /// rules nobody confirmed.
     pub async fn restore_on_startup(&self) {
         let _guard = self.apply_mu.lock().await;
-        let plan_opt = { self.runtime.lock().await.confirmed_plan.clone() };
+        if self.runtime.lock().await.state_load_failed {
+            warn!(
+                "persisted firewall state is unreadable/corrupt; keeping live table and early-boot fragment untouched"
+            );
+            self.runtime.lock().await.last_error = format!(
+                "读取防火墙持久化状态失败（文件损坏或不可读），已保留当前内核规则与开机早期片段；请检查 {} 后重新应用并确认防火墙",
+                self.state_path.display()
+            );
+            return;
+        }
+        let mut plan_opt = { self.runtime.lock().await.confirmed_plan.clone() };
+        // Plans persisted by older versions omitted ssh_ports.
+        // Rendering them without SSH-port subtraction / Docker
+        // sensitive-port protection would open SSH to any source
+        // until the next panel sync, so detect it once here.
+        if let Some(plan) = plan_opt.as_mut() {
+            if plan.config.enabled && plan.ssh_ports.is_empty() {
+                let probe_dir = self.ssh_probe_dir();
+                let ports = tokio::task::spawn_blocking(move || {
+                    detect_ssh_with_source(&probe_dir).ports
+                })
+                .await
+                .ok()
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| vec![22]);
+                plan.ssh_ports = ports;
+                self.runtime.lock().await.confirmed_plan = plan_opt.clone();
+            }
+        }
         // Keep the early-boot nft fragment in step with the
         // confirmed plan (covers upgrades where the plan was
         // confirmed before the fragment existed).
+        let mut fragment_error: Option<String> = None;
         if let Err(e) = write_early_fragment(&self.state_path, plan_opt.as_ref()) {
             warn!(%e, "failed to sync early-boot firewall fragment on startup");
-            self.runtime.lock().await.last_error =
-                format!("同步开机早期防火墙片段失败: {e}");
+            let msg = format!("同步开机早期防火墙片段失败: {e}");
+            self.runtime.lock().await.last_error = msg.clone();
+            fragment_error = Some(msg);
         }
         let Some(plan) = plan_opt.filter(|p| p.config.enabled) else {
             self.delete_residual_table_on_startup().await;
@@ -132,7 +168,12 @@ impl FirewallManager {
             Ok(script) => {
                 if let Err(e) = self.executor.run(Some(&script), &["-f", "-"]).await {
                     warn!(%e, "failed to restore persisted flyx_fw table on startup");
-                    self.runtime.lock().await.last_error = format!("启动恢复防火墙失败: {e}");
+                    let msg = format!("启动恢复防火墙失败: {e}");
+                    let mut rt = self.runtime.lock().await;
+                    rt.last_error = match fragment_error {
+                        Some(fe) => format!("{fe}；{msg}"),
+                        None => msg,
+                    };
                 } else {
                     info!("restored persisted flyx_fw host firewall on startup");
                     let warning = self.cleanup_confirmed_flows(&plan).await;
@@ -140,13 +181,29 @@ impl FirewallManager {
                     let mut rt = self.runtime.lock().await;
                     // Startup restore may retain a rollback
                     // notice from before the restart (R-07).
-                    rt.last_error =
-                        merge_last_error_notices(&rt.last_error, &text, false);
+                    let merged = merge_last_error_notices(&rt.last_error, &text, false);
+                    // merge_last_error_notices drops old error segments on
+                    // success; a failed early-fragment write is still a live
+                    // boot-window protection gap, so keep it visible.
+                    rt.last_error = match fragment_error {
+                        Some(fe) if !merged.contains(&fe) => {
+                            if merged.trim().is_empty() {
+                                fe
+                            } else {
+                                format!("{fe}；{merged}")
+                            }
+                        }
+                        _ => merged,
+                    };
                 }
             }
             Err(e) => {
                 warn!(%e, "invalid persisted firewall plan skipped on startup");
-                self.runtime.lock().await.last_error = format!("持久化防火墙规则无效: {e}");
+                let msg = format!("持久化防火墙规则无效: {e}");
+                self.runtime.lock().await.last_error = match fragment_error {
+                    Some(fe) => format!("{fe}；{msg}"),
+                    None => msg,
+                };
             }
         }
     }
@@ -686,6 +743,20 @@ impl FirewallManager {
     pub async fn apply_plan(&self, mut plan: FirewallPlan) -> Result<FirewallApplyResult> {
         validate_firewall_plan(&plan)?;
         let _guard = self.apply_mu.lock().await;
+        // Convert relative temporary-port TTLs onto the agent's
+        // own clock so panel/agent wall-clock skew (up to ±5 min
+        // on the WS auth check) cannot extend or pre-expire an
+        // opening. Legacy absolute timestamps are clamped to at
+        // most 180s from receipt for the same reason.
+        let now_ms = Utc::now().timestamp_millis();
+        for mp in &mut plan.managed_ports {
+            if mp.ttl_secs > 0 {
+                mp.expires_at_ms =
+                    now_ms + i64::from(mp.ttl_secs.min(3600)) * 1000;
+            } else if mp.expires_at_ms > 0 {
+                mp.expires_at_ms = mp.expires_at_ms.min(now_ms + 180_000);
+            }
+        }
 
         // The SSH lockout guard may only be waived by an explicit
         // interactive apply that carries the dead-man confirm
@@ -1399,10 +1470,18 @@ impl FirewallManager {
             pending.abort_handle.abort();
         }
         // Rollback notice + cleanup errors/notices, merged
-        // with prior notices instead of replacing them.
+        // with prior notices instead of replacing them. The
+        // restored confirmed plan's unresolved-source errors must
+        // stay visible too (they were dropped by the candidate's
+        // apply response).
+        let restored_unresolved = rollback_plan
+            .as_ref()
+            .map(|p| unresolved_source_warnings(&p.config).join("；"))
+            .filter(|s| !s.is_empty());
         let rollback_text = join_warnings_opt(&[
             Some("已回滚至上一次确认状态".to_string()),
             cleanup_warning,
+            restored_unresolved,
         ])
         .unwrap_or_default();
         let rollback_text = error_and_notice_text(&rollback_text);
@@ -1456,12 +1535,17 @@ impl FirewallManager {
                                 rt.pending = None;
                             }
                         }
+                        let restored_unresolved = rollback_plan
+                            .as_ref()
+                            .map(|p| unresolved_source_warnings(&p.config).join("；"))
+                            .filter(|s| !s.is_empty());
                         let rollback_text = join_warnings_opt(&[
                             Some(
                                 "防火墙变更超时未确认，已自动回滚至上一次确认状态"
                                     .to_string(),
                             ),
                             cleanup_warning,
+                            restored_unresolved,
                         ])
                         .unwrap_or_default();
                         let rollback_text = error_and_notice_text(&rollback_text);
@@ -1485,7 +1569,21 @@ impl FirewallManager {
 
     async fn apply_rollback_plan(&self, rollback_plan: Option<&FirewallPlan>) -> Result<()> {
         let script = match rollback_plan {
-            Some(plan) if plan.config.enabled => render_firewall_script(plan)?,
+            Some(plan) if plan.config.enabled => match render_firewall_script(plan) {
+                Ok(script) => script,
+                // A persisted confirmed plan can become unrepresentable
+                // after an upgrade (tightened validation). Retrying its
+                // render forever would strand the unconfirmed candidate
+                // and defeat the dead-man rollback, so fail closed by
+                // removing the flyx_fw table instead.
+                Err(e) => {
+                    warn!(
+                        %e,
+                        "rollback plan failed validation/render; falling back to deleting flyx_fw table"
+                    );
+                    FLYX_FW_DELETE_SCRIPT.to_string()
+                }
+            },
             _ => FLYX_FW_DELETE_SCRIPT.to_string(),
         };
         self.executor
@@ -1555,12 +1653,14 @@ esac
         let script_result = tokio::task::spawn_blocking(move || -> Result<()> {
             let is_root = unsafe { libc::geteuid() } == 0;
             if is_root {
-                let status = std::process::Command::new("/bin/sh")
-                    .args(["-c", TAKEOVER_SCRIPT, "sh", &target_arg])
-                    .status()
+                let mut cmd = std::process::Command::new("/bin/sh");
+                cmd.args(["-c", TAKEOVER_SCRIPT, "sh", &target_arg])
+                    .env_clear()
+                    .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
+                let out = output_with_timeout(&mut cmd, Duration::from_secs(30))
                     .map_err(|e| anyhow!("执行外部防火墙接管失败: {e}"))?;
-                if !status.success() {
-                    bail!("外部防火墙接管脚本退出异常: {status}");
+                if !out.status.success() {
+                    bail!("外部防火墙接管脚本退出异常: {}", out.status);
                 }
                 Ok(())
             } else {
@@ -1832,6 +1932,19 @@ esac
                 }
             }
         }
+        // The kernel table is gone: clear runtime confirmed/pending
+        // state before reporting file-removal errors, otherwise the
+        // next probe/reconcile would heal and resurrect the firewall.
+        {
+            let mut rt = self.runtime.lock().await;
+            if let Some(old) = rt.pending.take() {
+                old.abort_handle.abort();
+            }
+            rt.confirmed_plan = None;
+            rt.persist_dirty = false;
+            rt.reaper_armed = None;
+            rt.last_error.clear();
+        }
         if let Some(e) = remove_error {
             let msg = format!(
                 "flyx_fw 表已删除，但删除持久化状态/开机早期片段失败，重启后可能恢复旧规则: {e}"
@@ -1839,14 +1952,6 @@ esac
             self.runtime.lock().await.last_error = msg.clone();
             bail!("{msg}");
         }
-        let mut rt = self.runtime.lock().await;
-        if let Some(old) = rt.pending.take() {
-            old.abort_handle.abort();
-        }
-        rt.confirmed_plan = None;
-        rt.persist_dirty = false;
-        rt.reaper_armed = None;
-        rt.last_error.clear();
         Ok(())
     }
 }
@@ -2135,6 +2240,11 @@ fn flyx_fw_listing_healthy(listing: &str, plan: Option<&FirewallPlan>) -> bool {
             }
             return true;
         }
+        // An enabled plan that fails validation/render is not
+        // healthy; never fall through to the generic rule-count
+        // fallback (which would mask a broken persisted plan and
+        // let takeover stop the external firewall before failing).
+        return false;
     }
     let counts = chain_rule_counts(listing);
     counts.get("input").is_some_and(|n| *n > 0)
@@ -2496,11 +2606,21 @@ fn conntrack_delete_calls(
     (calls, truncated)
 }
 
+fn persisted_state_load_status(path: &Path) -> (PersistedFirewallState, bool) {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => match serde_json::from_str::<PersistedFirewallState>(&raw) {
+            Ok(state) => (state, false),
+            Err(_) => (PersistedFirewallState::default(), true),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            (PersistedFirewallState::default(), false)
+        }
+        Err(_) => (PersistedFirewallState::default(), true),
+    }
+}
+
 fn load_persisted_state(path: &Path) -> PersistedFirewallState {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+    persisted_state_load_status(path).0
 }
 
 /// Plan as persisted: temporary managed openings (source-
@@ -2610,20 +2730,21 @@ pub fn parse_nft_tables(output: &str) -> (bool, Vec<String>) {
 pub fn parse_sshd_config_ports(content: &str) -> Vec<u16> {
     let mut ports = BTreeSet::new();
     for raw in content.lines() {
-        let line = raw.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
+        let Some((key, value)) = split_sshd_directive(raw) else {
             continue;
-        }
-        let mut parts = line.split_whitespace();
-        let Some(key) = parts.next() else { continue };
-        if key.eq_ignore_ascii_case("match") {
+        };
+        if key == "match" {
             break;
         }
-        if key.eq_ignore_ascii_case("port") {
-            if let Some(val) = parts.next() {
-                if let Ok(p) = val.parse::<u16>() {
-                    if p > 0 {
-                        ports.insert(p);
+        if key == "port" {
+            // Supports `Port 2222`, `Port=2222`, `Port "2222"`
+            // and trailing comments the same way sshd does.
+            if let Some(tokens) = split_sshd_arguments(&value) {
+                for tok in tokens {
+                    if let Ok(p) = tok.parse::<u16>() {
+                        if p > 0 {
+                            ports.insert(p);
+                        }
                     }
                 }
             }
@@ -2759,7 +2880,7 @@ fn run_sshd_t(probe_key: Option<&Path>) -> Result<String, SshAuthProbeError> {
     if let Some(key) = probe_key {
         cmd.arg("-h").arg(key);
     }
-    match cmd.output() {
+    match output_with_timeout(&mut cmd, Duration::from_secs(10)) {
         Ok(out) if out.status.success() => {
             Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         }
@@ -2948,10 +3069,10 @@ fn detect_ssh_with_source(probe_dir: &Path) -> SshDetection {
     // 2. Ubuntu 22.10+/24.04 systemd socket-activated ssh.socket
     let mut socket_ports = Vec::new();
     if let Some(mut cmd) = crate::privs::helper_std("systemctl", crate::privs::MASK_NONE) {
-        if let Ok(out) = cmd
-            .args(["show", "-p", "Listen", "ssh.socket", "sshd.socket"])
-            .output()
-        {
+        if let Ok(out) = output_with_timeout(
+            cmd.args(["show", "-p", "Listen", "ssh.socket", "sshd.socket"]),
+            Duration::from_secs(5),
+        ) {
             if out.status.success()
                 && (systemd_unit_active("ssh.socket") || systemd_unit_active("sshd.socket"))
             {
@@ -3500,10 +3621,17 @@ fn expand_sshd_include_for_auth(
         return;
     }
     if !sshd_glob_has_meta(name) {
-        // Literal target: sshd reads it if present; missing or
-        // unreadable is undeterminable here (the file might
-        // carry the auth directives), never silently skipped.
-        walk_sshd_config_file(&path, false, conditional, depth + 1, stack, segments);
+        // Literal target: sshd ignores an Include target that
+        // does not exist (verified against OpenSSH), while an
+        // existing-but-unreadable file leaves the chain
+        // undeterminable. Mirror that distinction.
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {
+                walk_sshd_config_file(&path, false, conditional, depth + 1, stack, segments);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => unreadable(segments),
+        }
         return;
     }
     let Some(dir) = path.parent() else {
@@ -3553,7 +3681,11 @@ struct SshdConfigScan {
 }
 
 fn collect_sshd_config_files() -> SshdConfigScan {
-    collect_sshd_config_files_from(Path::new("/etc/ssh/sshd_config"), true)
+    // Only files reachable from the main config (via Include)
+    // are read by sshd; do not seed stale drop-ins from
+    // /etc/ssh/sshd_config.d when sshd_config never includes
+    // them.
+    collect_sshd_config_files_from(Path::new("/etc/ssh/sshd_config"), false)
 }
 
 fn collect_sshd_config_files_from(main: &Path, seed_dropin_dir: bool) -> SshdConfigScan {
@@ -3612,7 +3744,14 @@ fn collect_sshd_config_files_from(main: &Path, seed_dropin_dir: bool) -> SshdCon
                     complete = false;
                 }
                 for target in targets {
-                    queue.push((target, *include_conditional, depth + 1));
+                    // sshd silently ignores a missing Include target
+                    // (literal or vanished glob hit); only an existing
+                    // but unreadable path makes the scan incomplete.
+                    match std::fs::symlink_metadata(&target) {
+                        Ok(_) => queue.push((target, *include_conditional, depth + 1)),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(_) => complete = false,
+                    }
                 }
             }
         }
@@ -3848,13 +3987,56 @@ fn bin_exists(paths: &[&str]) -> bool {
     paths.iter().any(|p| Path::new(p).is_file())
 }
 
+/// Run a short diagnostic command with a hard timeout so a hung
+/// sshd/systemctl cannot pin `apply_mu` and defeat the dead-man
+/// rollback. Output is collected after process exit (small
+/// diagnostic outputs only).
+fn output_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            if let Some(mut out) = child.stdout.take() {
+                let _ = out.read_to_end(&mut stdout);
+            }
+            if let Some(mut err) = child.stderr.take() {
+                let _ = err.read_to_end(&mut stderr);
+            }
+            return Ok(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            });
+        }
+        if start.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "command timed out",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn systemd_unit_failed(unit: &str) -> bool {
     let Some(mut cmd) = crate::privs::helper_std("systemctl", crate::privs::MASK_NONE) else {
         return false;
     };
-    cmd.args(["is-failed", "--quiet", unit])
-        .status()
-        .is_ok_and(|s| s.success())
+    cmd.args(["is-failed", "--quiet", unit]);
+    output_with_timeout(&mut cmd, Duration::from_secs(5))
+        .is_ok_and(|o| o.status.success())
 }
 
 fn systemd_unit_enabled(unit: &str) -> bool {
@@ -3862,7 +4044,7 @@ fn systemd_unit_enabled(unit: &str) -> bool {
     else {
         return false;
     };
-    match cmd.args(["is-enabled", unit]).output() {
+    match output_with_timeout(cmd.args(["is-enabled", unit]), Duration::from_secs(5)) {
         Ok(out) => matches!(
             String::from_utf8_lossy(&out.stdout).trim(),
             "enabled" | "enabled-runtime"
@@ -3892,9 +4074,9 @@ fn systemd_unit_active(unit: &str) -> bool {
     let Some(mut cmd) = crate::privs::helper_std("systemctl", crate::privs::MASK_NONE) else {
         return false;
     };
-    cmd.args(["is-active", "--quiet", unit])
-        .status()
-        .is_ok_and(|s| s.success())
+    cmd.args(["is-active", "--quiet", unit]);
+    output_with_timeout(&mut cmd, Duration::from_secs(5))
+        .is_ok_and(|o| o.status.success())
 }
 
 fn detect_ufw_active(has_ufw_nft_chain: bool) -> bool {
@@ -4107,7 +4289,8 @@ mod tests {
         assert_eq!(auth.password_authentication, Some(true));
         assert_eq!(auth.kbd_interactive_authentication, Some(false));
 
-        // Missing literal Include target: undeterminable.
+        // Missing literal Include target: sshd silently ignores it,
+        // so the remaining directives determine the verdict.
         std::fs::write(
             &main,
             format!(
@@ -4118,7 +4301,12 @@ mod tests {
         .unwrap();
         let mut segments = Vec::new();
         walk_sshd_config_file(&main, false, false, 0, &mut stack, &mut segments);
-        assert!(resolve_sshd_config_auth(&segments).auth.is_none(), "{segments:?}");
+        assert!(
+            flyx_common::firewall::ssh_auth_key_only(
+                resolve_sshd_config_auth(&segments).auth.as_ref()
+            ),
+            "{segments:?}"
+        );
 
         // Glob matching nothing is normal (empty drop-in dir).
         let empty = dir.join("empty.d");

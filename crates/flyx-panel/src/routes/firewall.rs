@@ -202,6 +202,7 @@ const FIREWALL_FAILURE_MARKERS: &[&str] = &[
     // manual-apply failures, carry these verbatim.
     "nftables 规则预检失败",
     "应用防火墙规则失败",
+    "手动应用防火墙失败",
     "安全拦截：",
     "已暂停同步",
 ];
@@ -804,10 +805,9 @@ fn merge_warning_snapshot(
     unackable_recomputed: bool,
 ) -> Vec<FirewallWarning> {
     for w in snapshot {
-        if warnings
-            .iter()
-            .any(|c| c.kind == w.kind && c.message == w.message)
-        {
+        if warnings.iter().any(|c| {
+            c.kind == w.kind && c.fingerprint == w.fingerprint && c.message == w.message
+        }) {
             continue;
         }
         let ssh_dependent = SSH_DEPENDENT_WARNING_KINDS.contains(&w.kind.as_str());
@@ -835,8 +835,15 @@ fn merge_warning_snapshot(
             warnings.push(w.clone());
         }
     }
-    warnings.sort_by(|a, b| a.message.cmp(&b.message).then(a.kind.cmp(&b.kind)));
-    warnings.dedup_by(|a, b| a.kind == b.kind && a.message == b.message);
+    warnings.sort_by(|a, b| {
+        a.message
+            .cmp(&b.message)
+            .then(a.kind.cmp(&b.kind))
+            .then(a.fingerprint.cmp(&b.fingerprint))
+    });
+    warnings.dedup_by(|a, b| {
+        a.kind == b.kind && a.fingerprint == b.fingerprint && a.message == b.message
+    });
     warnings
 }
 
@@ -873,10 +880,9 @@ fn retain_unprobed_ssh_snapshot_entries(
         if w.ackable || !SSH_DEPENDENT_WARNING_KINDS.contains(&w.kind.as_str()) {
             continue;
         }
-        if warnings
-            .iter()
-            .any(|c| c.kind == w.kind && c.message == w.message)
-        {
+        if warnings.iter().any(|c| {
+            c.kind == w.kind && c.fingerprint == w.fingerprint && c.message == w.message
+        }) {
             continue;
         }
         let instance = warning_instance_key(&w.kind, &w.message);
@@ -889,8 +895,15 @@ fn retain_unprobed_ssh_snapshot_entries(
         }
         warnings.push(w.clone());
     }
-    warnings.sort_by(|a, b| a.message.cmp(&b.message).then(a.kind.cmp(&b.kind)));
-    warnings.dedup_by(|a, b| a.kind == b.kind && a.message == b.message);
+    warnings.sort_by(|a, b| {
+        a.message
+            .cmp(&b.message)
+            .then(a.kind.cmp(&b.kind))
+            .then(a.fingerprint.cmp(&b.fingerprint))
+    });
+    warnings.dedup_by(|a, b| {
+        a.kind == b.kind && a.fingerprint == b.fingerprint && a.message == b.message
+    });
     warnings
 }
 
@@ -1005,6 +1018,24 @@ async fn wait_for_node_online(state: &AppState, node_id: i64, max_wait: Duration
 }
 
 fn load_firewall_row(conn: &Connection, node_id: i64) -> Result<StoredFirewallRow> {
+    load_firewall_row_inner(conn, node_id, true)
+}
+
+/// Read the row without applying panel wall-clock expiry/pruning
+/// side effects. Used after an agent-confirmed transition so a
+/// skewed panel clock cannot discard just-confirmed acks.
+fn load_firewall_row_without_expiry(
+    conn: &Connection,
+    node_id: i64,
+) -> Result<StoredFirewallRow> {
+    load_firewall_row_inner(conn, node_id, false)
+}
+
+fn load_firewall_row_inner(
+    conn: &Connection,
+    node_id: i64,
+    expire_pending: bool,
+) -> Result<StoredFirewallRow> {
     let row: Option<(
         i32,
         i32,
@@ -1077,7 +1108,8 @@ fn load_firewall_row(conn: &Connection, node_id: i64) -> Result<StoredFirewallRo
     };
     let config: FirewallConfig = serde_json::from_str(&cfg_json).unwrap_or_default();
     let now = Utc::now().timestamp_millis();
-    let pending_expired = pending_expires_at > 0 && now > pending_expires_at + 5_000;
+    let pending_expired =
+        expire_pending && pending_expires_at > 0 && now > pending_expires_at + 5_000;
     let mut warning_acks = parse_warning_acks(&warning_acks_json);
     let last_warnings = parse_warning_snapshot(&last_warnings_json);
     let pending_config = if pending_json.trim().is_empty() || pending_expired {
@@ -1095,7 +1127,7 @@ fn load_firewall_row(conn: &Connection, node_id: i64) -> Result<StoredFirewallRo
             let acks_json =
                 serde_json::to_string(&warning_acks).unwrap_or_else(|_| "[]".into());
             let _ = conn.execute(
-                "UPDATE node_firewall SET pending_config_json = '', pending_expires_at = 0, warning_acks_json = ?2 WHERE node_id = ?1",
+                "UPDATE node_firewall SET pending_config_json = '', pending_expires_at = 0, warning_acks_json = ?2, last_error = '' WHERE node_id = ?1",
                 params![node_id, acks_json],
             );
         }
@@ -2011,7 +2043,7 @@ pub fn collect_managed_ports_for_node(
             let kind = inbound_protocol_transport_kind(&proto, &transport, &settings, &security);
             let public_listen = inbound_listen_is_public(&proto, &listen, &settings);
             let listen_addrs = managed_listen_addrs(&proto, &listen, &settings);
-            if public_listen && mux_port == 0 && (1..=65535).contains(&port) {
+            if public_listen && mux_port <= 0 && (1..=65535).contains(&port) {
                 if let Some(kind) = kind {
                 ports.push(FirewallManagedPort {
                     protocol: kind.to_string(),
@@ -2186,6 +2218,7 @@ pub fn collect_managed_ports_for_node(
                 // agent's persisted plan, so it cannot survive
                 // a reboot or a dead panel.
                 expires_at_ms: Utc::now().timestamp_millis() + 180 * 1000,
+                ttl_secs: 180,
                 relay_only: false,
                 relay_whitelist: false,
             });
@@ -2511,19 +2544,22 @@ fn background_sync_block_reason(
             );
         }
     }
-    if p.has_confirmed_state == Some(true) {
-        if !p.confirmed || !p.table_active {
-            return Some(
-                "agent 防火墙未处于已确认启用状态（表未生效或未确认），已暂停免确认后台同步；请在防火墙页手动应用并确认一次"
-                    .to_string(),
-            );
-        }
-        if p.active_config.is_none() {
-            return Some(
-                "agent 未报告已确认配置，无法核对与面板是否一致，已暂停免确认后台同步；请在防火墙页手动应用并确认一次"
-                    .to_string(),
-            );
-        }
+    // Check confirmed/table_active for every probed agent,
+    // including older agents that do not send has_confirmed_state
+    // (None): otherwise a wiped/reinstalled old agent reports
+    // confirmed=false on a drop config and gets a
+    // require_confirm=false apply with no dead-man rollback.
+    if !p.confirmed || !p.table_active {
+        return Some(
+            "agent 防火墙未处于已确认启用状态（表未生效或未确认），已暂停免确认后台同步；请在防火墙页手动应用并确认一次"
+                .to_string(),
+        );
+    }
+    if p.has_confirmed_state == Some(true) && p.active_config.is_none() {
+        return Some(
+            "agent 未报告已确认配置，无法核对与面板是否一致，已暂停免确认后台同步；请在防火墙页手动应用并确认一次"
+                .to_string(),
+        );
     }
     // SSH port-set change under a confirmed plan: pause +
     // notify (the paused last_error is a firewall_error failure
@@ -3508,10 +3544,48 @@ pub async fn node_firewall_get(
             }
             None
         } else {
-            effective_row
-                .pending_config
+            // The agent holds a pending candidate. The live
+            // candidate/token is the agent's; if the panel's
+            // stored pending config is missing or different
+            // (interrupted apply, DB write failed), trust the
+            // agent and persist its candidate so confirmation
+            // and warning-ack operate on what will actually be
+            // confirmed.
+            let agent_pending = p
+                .active_config
                 .clone()
-                .or_else(|| p.active_config.clone())
+                .filter(|c| c.enabled)
+                .map(|c| strip_resolved_sources(&c));
+            let panel_pending = effective_row.pending_config.clone();
+            let mismatch = match (&panel_pending, &agent_pending) {
+                (Some(panel), Some(agent)) => !firewall_configs_match(panel, agent),
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            if mismatch {
+                if let Some(agent) = agent_pending.clone() {
+                    let now = Utc::now().timestamp_millis();
+                    let relative = p
+                        .rollback_in_secs
+                        .map(|s| (s as i64) * 1000)
+                        .unwrap_or(DEFAULT_CONFIRM_TIMEOUT_SECS as i64 * 1000);
+                    let expires = now + relative.max(0);
+                    if let Ok(conn) = state.db.get() {
+                        let cfg_json = serde_json::to_string(&agent)
+                            .unwrap_or_else(|_| "{}".into());
+                        let _ = conn.execute(
+                            "INSERT INTO node_firewall (node_id, pending_config_json, pending_expires_at, updated_time) VALUES (?1, ?2, ?3, ?4)
+                             ON CONFLICT(node_id) DO UPDATE SET
+                                pending_config_json = excluded.pending_config_json,
+                                pending_expires_at = excluded.pending_expires_at,
+                                updated_time = excluded.updated_time",
+                            params![node_id, cfg_json, expires, now],
+                        );
+                    }
+                    effective_row.pending_config = Some(agent);
+                }
+            }
+            effective_row.pending_config.clone().or(agent_pending)
         }
     } else {
         effective_row.pending_config.clone()
@@ -4203,9 +4277,15 @@ pub async fn node_firewall_apply(
             ssh_key_only,
         ));
         if apply_res.pending_confirm {
-            let expires_at = apply_res
-                .rollback_at_ms
-                .unwrap_or_else(|| now + (timeout_secs as i64) * 1000);
+            // Store a panel-clock deadline derived from the agent's
+            // relative rollback_in_secs, never the agent wall-clock
+            // timestamp, so clock skew cannot expire a live pending
+            // candidate early.
+            let expires_at = now
+                + apply_res
+                    .rollback_in_secs
+                    .map(|s| (s as i64) * 1000)
+                    .unwrap_or((timeout_secs as i64) * 1000);
             // Keep confirmed config_json intact until user explicitly confirms!
             let _ = conn.execute(
                 "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, pending_config_json, pending_expires_at, last_applied_hash, last_error, updated_time)
@@ -4436,8 +4516,10 @@ pub async fn node_firewall_confirm(
         let pending_cfg: Option<FirewallConfig> = pending_raw
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|s| serde_json::from_str::<FirewallConfig>(s).ok());
+            .filter(|s| !s.is_empty() && *s != "{}")
+            .and_then(|s| serde_json::from_str::<FirewallConfig>(s).ok())
+            .filter(|c| c.enabled);
+        let agent_confirmed_cfg = agent_confirmed_cfg.filter(|c| c.enabled);
         // Divergence: the agent confirmed a different (newer)
         // config than the panel candidate (e.g. a confirm retry
         // reconciled against a change already confirmed on the
@@ -4450,10 +4532,17 @@ pub async fn node_firewall_confirm(
             (Some(pending), Some(agent_cfg)) if !firewall_configs_match(pending, agent_cfg)
         );
         adopted_agent_outer = adopted_agent;
+        // Last-resort fallback: the live probe taken after confirm.
+        let probed_cfg = confirm_probe
+            .as_ref()
+            .and_then(|p| p.active_config.clone())
+            .filter(|c| c.enabled);
         let effective_cfg: Option<FirewallConfig> = if adopted_agent {
             agent_confirmed_cfg.map(|c| strip_resolved_sources(&c))
         } else {
-            pending_cfg.or_else(|| agent_confirmed_cfg.map(|c| strip_resolved_sources(&c)))
+            pending_cfg
+                .or_else(|| agent_confirmed_cfg.map(|c| strip_resolved_sources(&c)))
+                .or_else(|| probed_cfg.map(|c| strip_resolved_sources(&c)))
         };
         if let Some(confirmed_cfg) = effective_cfg {
             let confirmed_json =
@@ -4462,7 +4551,7 @@ pub async fn node_firewall_confirm(
             // pending candidate must survive the confirm (and
             // the background re-sync it spawns) instead of being
             // cleared before anyone saw it.
-            let existing_row = load_firewall_row(&conn, node_id).ok();
+            let existing_row = load_firewall_row_without_expiry(&conn, node_id).ok();
             let existing_last_error = existing_row
                 .as_ref()
                 .map(|r| r.last_error.clone())
@@ -4651,34 +4740,15 @@ pub async fn node_firewall_confirm(
                 );
             }
         } else {
-            let existing_last_error = load_firewall_row(&conn, node_id)
-                .map(|r| r.last_error)
-                .unwrap_or_default();
-            // No confirmed config and no snapshot stored:
-            // retain legacy warning segments alongside the
-            // preserved notices.
-            let preserved = retain_legacy_warning_segments(
-                &error_tier_text(&merge_preserved_notices(
-                    String::new(),
-                    &existing_last_error,
-                )),
-                &existing_last_error,
-                false,
-            );
-            let _ = conn.execute(
-                "INSERT INTO node_firewall (node_id, enabled, confirmed, config_json, pending_config_json, pending_expires_at, last_applied_hash, last_error, updated_time)
-                 VALUES (?1, 1, 1, '{}', '', 0, '', ?3, ?2)
-                 ON CONFLICT(node_id) DO UPDATE SET
-                    confirmed = 1,
-                    pending_config_json = '',
-                    pending_expires_at = 0,
-                    last_error = excluded.last_error,
-                    updated_time = excluded.updated_time",
-                params![
-                    node_id,
-                    now,
-                    cap_last_error(&preserved)
-                ],
+            // The agent said the token was confirmed, but neither
+            // the panel's pending JSON nor the agent response/probe
+            // gave us an enabled config. Writing a `{}` row here
+            // would deserialize to a disabled config and let the
+            // next background sync delete the live firewall while
+            // the panel claims it is confirmed. Fail loudly and
+            // leave the row/pending state untouched for a refresh.
+            return err_msg(
+                "Agent 已确认变更，但无法确定已确认的防火墙配置（面板待确认配置缺失且 Agent 未返回配置）；请刷新防火墙状态核对",
             );
         }
         record_audit(
@@ -4803,7 +4873,7 @@ fn apply_rollback_to_row(conn: &Connection, node_id: i64, now: i64) {
     });
     let acks_json = serde_json::to_string(&acks).unwrap_or_else(|_| "[]".into());
     let _ = conn.execute(
-        "UPDATE node_firewall SET pending_config_json = '', pending_expires_at = 0, warning_acks_json = ?3, updated_time = ?1 WHERE node_id = ?2",
+        "UPDATE node_firewall SET pending_config_json = '', pending_expires_at = 0, warning_acks_json = ?3, last_error = '', updated_time = ?1 WHERE node_id = ?2",
         params![now, node_id, acks_json],
     );
 }
@@ -4841,6 +4911,21 @@ pub async fn node_firewall_rollback(
     if !resp.success {
         return err_msg(resp.message);
     }
+    let rolled_back = resp
+        .data
+        .as_ref()
+        .and_then(|d| d.get("rolledBack"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !rolled_back {
+        // Agent had no pending candidate (already confirmed or
+        // already rolled back). Do not clear panel pending state
+        // or claim success — the agent may be running a newer
+        // confirmed config that the panel has not recorded yet.
+        return err_msg(
+            "Agent 当前没有待确认的防火墙变更（可能已确认或已回滚）；未清除面板状态，请刷新防火墙页核对",
+        );
+    }
 
     if let Ok(conn) = state.db.get() {
         apply_rollback_to_row(&conn, node_id, Utc::now().timestamp_millis());
@@ -4853,6 +4938,9 @@ pub async fn node_firewall_rollback(
             &format!("node_id={node_id}"),
         );
     }
+    // Source-node IP changes skipped during the pending window
+    // must be applied to the restored confirmed config now.
+    spawn_sync_node_firewall_if_confirmed(state.clone(), node_id);
 
     ok(resp.data.unwrap_or_else(|| json!({ "rolledBack": true })))
 }
@@ -4949,7 +5037,13 @@ fn refresh_warning_snapshot_after_ssh_state_change(
         panel_port,
     )
     .ok()?;
-    let ssh_ports: Vec<u16> = probe.map(|p| p.ssh_ports.clone()).unwrap_or_default();
+    // Without a live probe (offline clear of a manual key-only
+    // confirmation), use the stored confirmed SSH port set so
+    // the recomputed snapshot can bring the SSH warning back.
+    let ssh_ports: Vec<u16> = probe
+        .map(|p| p.ssh_ports.clone())
+        .filter(|ports| !ports.is_empty())
+        .unwrap_or_else(|| row.ssh_key_login.ports.clone());
     plan.ssh_ports = ssh_ports.clone();
     let mut computed =
         compute_structured_warnings(conn, node_id, &plan, &ssh_ports, ssh_state);
