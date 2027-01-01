@@ -2051,6 +2051,18 @@ fn prune_old_history(state: &AppState) {
         prune_table_chunked(&conn, "node_traffic_sample", "bucket", now_sec - 180 * 86_400);
         prune_table_chunked(&conn, "subscription_traffic", "hour", now_sec - 180 * 86_400);
         prune_table_chunked(&conn, "statistics_flow", "created_time", now - 180 * 86_400_000);
+        prune_table_chunked(
+            &conn,
+            "pending_agent_uninstall",
+            "created_time",
+            now - crate::pending_uninstall::TOMBSTONE_TTL_MS,
+        );
+        prune_table_chunked(
+            &conn,
+            "pending_agent_teardown",
+            "created_time",
+            now - crate::pending_teardown::TOMBSTONE_TTL_MS,
+        );
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
     }
 }

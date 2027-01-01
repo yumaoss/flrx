@@ -36,6 +36,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 use tracing::warn;
 
 const PURPOSE: &str = "pending-uninstall";
+/// Tombstones older than 30 days are expired: they are not used to
+/// authenticate/uninstall a returning agent and are pruned in the
+/// background, so stale encrypted secrets cannot linger forever.
+pub const TOMBSTONE_TTL_MS: i64 = 30 * 86_400_000;
 
 fn aad(node_id: i64) -> Vec<u8> {
     format!("pending-uninstall:{node_id}").into_bytes()
@@ -150,9 +154,10 @@ pub fn still_pending_without_live_node(conn: &Connection, node_id: i64, key_id: 
     if key_id.is_empty() {
         return false;
     }
+    let min_created = Utc::now().timestamp_millis() - TOMBSTONE_TTL_MS;
     let tombstone_exists: bool = match conn.query_row(
-        "SELECT COUNT(*) FROM pending_agent_uninstall WHERE node_id = ?1 AND key_id = ?2",
-        params![node_id, key_id],
+        "SELECT COUNT(*) FROM pending_agent_uninstall WHERE node_id = ?1 AND key_id = ?2 AND created_time >= ?3",
+        params![node_id, key_id, min_created],
         |r| r.get::<_, i64>(0),
     ) {
         Ok(n) => n > 0,
@@ -204,10 +209,11 @@ pub fn lookup_by_key_id(
     jwt_secret: &str,
     key_id: &str,
 ) -> Option<Tombstone> {
+    let min_created = Utc::now().timestamp_millis() - TOMBSTONE_TTL_MS;
     let row: Option<(i64, String, i64)> = conn
         .query_row(
-            "SELECT node_id, secret_enc, last_attempt_time FROM pending_agent_uninstall WHERE key_id = ?1",
-            params![key_id],
+            "SELECT node_id, secret_enc, last_attempt_time FROM pending_agent_uninstall WHERE key_id = ?1 AND created_time >= ?2",
+            params![key_id, min_created],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()

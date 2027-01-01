@@ -462,18 +462,18 @@ pub async fn public_status(
     State(state): State<AppState>,
     headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
-) -> ApiResult {
+) -> axum::response::Response {
     let client_ip = extract_client_ip(&headers, peer.map(|Extension(ConnectInfo(a))| a));
     if !state
         .check_rate_limit_ns("status_page_ip", &client_ip, 60, 60)
         .await
     {
-        return err_code(429, "请求过于频繁");
+        return crate::routes::helpers::api_error_response(429, "请求过于频繁");
     }
 
     if let Some((cached_at, payload)) = state.public_status_cache.read().await.as_ref() {
         if cached_at.elapsed() < std::time::Duration::from_secs(5) {
-            return ok(payload.clone());
+            return ok(payload.clone()).into_response();
         }
     }
 
@@ -493,13 +493,13 @@ pub async fn public_status(
 
     let (title, show_traffic, show_host, show_expiry, show_price, group_mode_raw, rows_data, mut ping_by_node) = {
         let Ok(conn) = state.db.get() else {
-            return err_code(-2, "数据库错误");
+            return crate::routes::helpers::api_error_response(-2, "数据库错误");
         };
         let enabled = get_config_value(&conn, "status_page_enabled")
             .map(|v| v == "true")
             .unwrap_or(false);
         if !enabled {
-            return err_code(404, "状态页未启用");
+            return crate::routes::helpers::api_error_response(404, "状态页未启用");
         }
         let title = resolve_status_title(
             get_config_value(&conn, "status_page_title").as_deref(),
@@ -520,7 +520,7 @@ pub async fn public_status(
             "SELECT id, name, region, region_detected, group_name, public_note, host_os, host_kernel, host_arch, host_cpu_name, host_virtualization, status_visible, price, currency, renewal_cycle, traffic_quota_gb, expiry_time, traffic_reset_day, traffic_adjust_up, traffic_adjust_down, traffic_calc, COALESCE(traffic_adjust_period, 0)
              FROM node WHERE COALESCE(forward_mode, 'agent') != 'external' ORDER BY inx ASC, id ASC",
         ) else {
-            return err_code(-2, "数据库错误");
+            return crate::routes::helpers::api_error_response(-2, "数据库错误");
         };
         let rows: Vec<_> = stmt
             .query_map([], |r| {
@@ -855,7 +855,7 @@ pub async fn public_status(
         },
     });
     *state.public_status_cache.write().await = Some((std::time::Instant::now(), payload.clone()));
-    ok(payload)
+    ok(payload).into_response()
 }
 
 #[derive(Deserialize)]
@@ -922,24 +922,24 @@ pub async fn public_status_history(
     headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
     Query(q): Query<StatusHistoryQuery>,
-) -> ApiResult {
+) -> axum::response::Response {
     let client_ip = extract_client_ip(&headers, peer.map(|Extension(ConnectInfo(a))| a));
     if !state
         .check_rate_limit_ns("status_hist_ip", &client_ip, 60, 60)
         .await
     {
-        return err_code(429, "请求过于频繁");
+        return crate::routes::helpers::api_error_response(429, "请求过于频繁");
     }
     let nid = if q.node > 0 { q.node } else { q.node_id };
     let (range_str, window_ms, bucket_sec, _) = status_range(&q.range);
     let Ok(conn) = state.db.get() else {
-        return err_code(-2, "数据库错误");
+        return crate::routes::helpers::api_error_response(-2, "数据库错误");
     };
     let enabled = get_config_value(&conn, "status_page_enabled")
         .map(|v| v == "true")
         .unwrap_or(false);
     if !enabled {
-        return err_code(404, "状态页未启用");
+        return crate::routes::helpers::api_error_response(404, "状态页未启用");
     }
     let show_traffic = read_status_bool(&conn, "status_page_show_traffic", "status_show_traffic", true);
     let hidden_nodes = get_config_value(&conn, "status_page_hidden_nodes")
@@ -957,14 +957,14 @@ pub async fn public_status_history(
             .ok()
             .flatten();
         if visible != Some(1) || hidden_nodes.contains(&nid) {
-            return err_code(404, "服务器不存在或未公开");
+            return crate::routes::helpers::api_error_response(404, "服务器不存在或未公开");
         }
     }
 
     let hidden_key = hidden_nodes_key(&hidden_nodes);
     let cache_key = format!("hist:{nid}:{range_str}:{show_traffic}:{hidden_key}");
     if let Some(cached) = status_history_cache_get(&cache_key) {
-        return ok(cached);
+        return ok(cached).into_response();
     }
 
     let since = Utc::now().timestamp_millis() - window_ms;
@@ -992,7 +992,7 @@ pub async fn public_status_history(
          ORDER BY bucket_ts DESC LIMIT 1000"
     );
     let Ok(mut stmt) = conn.prepare(&sql) else {
-        return err_code(-2, "数据库错误");
+        return crate::routes::helpers::api_error_response(-2, "数据库错误");
     };
     let mut points: Vec<Value> = stmt
         .query_map(params![nid, since, bucket_ms], |r| {
@@ -1045,7 +1045,7 @@ pub async fn public_status_history(
         "points": points,
     });
     status_history_cache_put(cache_key, body.clone());
-    ok(body)
+    ok(body).into_response()
 }
 
 pub async fn public_status_ping_history(
@@ -1053,7 +1053,7 @@ pub async fn public_status_ping_history(
     headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
     Query(q): Query<StatusHistoryQuery>,
-) -> ApiResult {
+) -> axum::response::Response {
     // Same gate as public_status_history: rate limit, page switch,
     // and a named node must be visible and not hidden.
     let client_ip = extract_client_ip(&headers, peer.map(|Extension(ConnectInfo(a))| a));
@@ -1061,18 +1061,18 @@ pub async fn public_status_ping_history(
         .check_rate_limit_ns("status_ping_ip", &client_ip, 60, 60)
         .await
     {
-        return err_code(429, "请求过于频繁");
+        return crate::routes::helpers::api_error_response(429, "请求过于频繁");
     }
     let nid = if q.node > 0 { q.node } else { q.node_id };
     let (range_str, window_ms, _, bucket_sec) = status_range(&q.range);
     let Ok(conn) = state.db.get() else {
-        return err_code(-2, "数据库错误");
+        return crate::routes::helpers::api_error_response(-2, "数据库错误");
     };
     let enabled = get_config_value(&conn, "status_page_enabled")
         .map(|v| v == "true")
         .unwrap_or(false);
     if !enabled {
-        return err_code(404, "状态页未启用");
+        return crate::routes::helpers::api_error_response(404, "状态页未启用");
     }
     let hidden_nodes = get_config_value(&conn, "status_page_hidden_nodes")
         .map(|s| parse_hidden_node_ids(&s))
@@ -1088,12 +1088,12 @@ pub async fn public_status_ping_history(
             .ok()
             .flatten();
         if visible != Some(1) || hidden_nodes.contains(&nid) {
-            return err_code(404, "服务器不存在或未公开");
+            return crate::routes::helpers::api_error_response(404, "服务器不存在或未公开");
         }
     }
     let cache_key = format!("ping:{nid}:{range_str}:{}", hidden_nodes_key(&hidden_nodes));
     if let Some(cached) = status_history_cache_get(&cache_key) {
-        return ok(cached);
+        return ok(cached).into_response();
     }
     let since = Utc::now().timestamp_millis() - window_ms;
     let points = load_ping_history(&conn, nid, &hidden_nodes, since, bucket_sec * 1000);
@@ -1104,7 +1104,7 @@ pub async fn public_status_ping_history(
         "points": points,
     });
     status_history_cache_put(cache_key, body.clone());
-    ok(body)
+    ok(body).into_response()
 }
 
 // ---- Status page themes -------------------------------------------------
@@ -2280,16 +2280,16 @@ pub async fn public_status_theme_config(
     State(state): State<AppState>,
     headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
-) -> ApiResult {
+) -> axum::response::Response {
     let client_ip = extract_client_ip(&headers, peer.map(|Extension(ConnectInfo(a))| a));
     if !state.check_rate_limit_ns("status_cfg_ip", &client_ip, 60, 60).await {
-        return err_code(429, "请求过于频繁");
+        return crate::routes::helpers::api_error_response(429, "请求过于频繁");
     }
     let Ok(conn) = state.db.get() else {
-        return err_code(-2, "数据库错误");
+        return crate::routes::helpers::api_error_response(-2, "数据库错误");
     };
     if !status_page_enabled(&state) {
-        return err_code(404, "状态页未启用");
+        return crate::routes::helpers::api_error_response(404, "状态页未启用");
     }
     let selected = selected_theme_short(&state);
     // A selected theme that was deleted out from under us serves the
@@ -2308,7 +2308,7 @@ pub async fn public_status_theme_config(
         .filter(|v: &Value| v.is_object())
         .unwrap_or_else(|| json!({}));
     let values = filter_theme_config_values(&config, &stored);
-    ok(json!({ "theme": theme, "values": values, "config": config }))
+    ok(json!({ "theme": theme, "values": values, "config": config })).into_response()
 }
 
 pub async fn status_theme_list(State(state): State<AppState>) -> ApiResult {

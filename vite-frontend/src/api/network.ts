@@ -146,6 +146,25 @@ async function runWithRetry<T>(
         };
       }
 
+      // 后端 4xx/5xx 仍返回标准 ApiResponse；保留其业务 code/msg，
+      // 避免 HTTP 状态码改造后把 403/404 等语义吞成 -1。
+      if (axios.isAxiosError(error)) {
+        const payload = error.response?.data as Partial<ApiResponse<T>> | undefined;
+
+        if (
+          payload &&
+          typeof payload === "object" &&
+          typeof payload.code === "number" &&
+          typeof payload.msg === "string"
+        ) {
+          if (payload.code === 401) {
+            handleTokenExpired();
+          }
+
+          return payload as ApiResponse<T>;
+        }
+      }
+
       return {
         code: -1,
         msg: errorMessage,

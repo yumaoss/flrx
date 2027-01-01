@@ -2747,6 +2747,44 @@ impl RemoteSyncOutcome {
     }
 }
 
+fn validate_remote_source_url_literal(raw: &str, allow_local: bool) -> Result<String, String> {
+    let url = reqwest::Url::parse(raw.trim()).map_err(|e| format!("订阅源地址无效: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("订阅源地址仅支持 http/https".to_string());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("订阅源地址不得包含用户名或密码".to_string());
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| "订阅源地址缺少主机名".to_string())?
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if !flyx_common::netsec::fetch_target_ip_allowed(ip, allow_local) {
+            return Err("订阅源地址不允许内网、回环或保留 IP".to_string());
+        }
+    } else {
+        let h = host.trim_end_matches('.').to_ascii_lowercase();
+        let metadata = matches!(
+            h.as_str(),
+            "metadata" | "metadata.google" | "metadata.google.internal" | "instance-data"
+        );
+        let local_name = h == "localhost"
+            || h.ends_with(".localhost")
+            || h.ends_with(".local")
+            || h.ends_with(".internal")
+            || h.ends_with(".lan")
+            || h.ends_with(".home")
+            || h.ends_with(".corp")
+            || h.ends_with(".intranet");
+        if metadata || (local_name && !allow_local) {
+            return Err("订阅源地址不允许本地/内网主机名".to_string());
+        }
+    }
+    Ok(raw.trim().to_string())
+}
+
 pub async fn remote_source_save(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let id = i64_field(&req, &["id"], 0);
     let name = str_field(&req, &["name"]);
@@ -2766,6 +2804,11 @@ pub async fn remote_source_save(State(state): State<AppState>, Json(req): Json<V
     };
     if name.is_empty() || (kind != "file" && url.is_empty()) {
         return err_msg("订阅源名称和地址不能为空");
+    }
+    if kind != "file" {
+        if let Err(e) = validate_remote_source_url_literal(&url, fetch_allow_local(&state)) {
+            return err_msg(e);
+        }
     }
     let Ok(conn) = state.db.get() else {
         return err_code(-2, "数据库错误");
@@ -4519,6 +4562,33 @@ fn load_subscription_item_cached(
 mod tests {
     use super::*;
     use crate::kernel::share::ShareNode;
+
+    #[test]
+    fn remote_source_url_literal_rejects_private_targets_before_save() {
+        assert!(validate_remote_source_url_literal("https://example.com/sub", false).is_ok());
+        for bad in [
+            "http://127.0.0.1/sub",
+            "http://10.0.0.5/sub",
+            "http://192.168.1.2:8080/sub",
+            "http://[::1]/sub",
+            "http://169.254.169.254/latest/meta-data",
+            "http://metadata.google.internal/x",
+            "http://localhost/sub",
+            "http://foo.local/sub",
+            "http://user:pass@example.com/sub",
+            "ftp://example.com/sub",
+        ] {
+            assert!(
+                validate_remote_source_url_literal(bad, false).is_err(),
+                "accepted {bad}"
+            );
+        }
+        // Admin fetch_allow_local allows explicit local addresses, but
+        // cloud metadata names remain forbidden.
+        assert!(validate_remote_source_url_literal("http://127.0.0.1:8080/sub", true).is_ok());
+        assert!(validate_remote_source_url_literal("http://localhost:8080/sub", true).is_ok());
+        assert!(validate_remote_source_url_literal("http://metadata.google.internal/x", true).is_err());
+    }
 
     fn node(name: &str, server: &str, port: u16, uuid: &str) -> ShareNode {
         ShareNode {

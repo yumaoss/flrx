@@ -43,7 +43,7 @@ pub const ROOT_DAEMON_SOCKET: &str = "/run/flyx-agent-rootd/helper.sock";
 /// request variants/fields are introduced in a way the agent must know
 /// about; agents negotiate via `Hello` (legacy protocol 1 daemons close
 /// the connection on the unknown request and are treated as compatible).
-pub(crate) const ROOT_DAEMON_PROTOCOL: u32 = 2;
+pub(crate) const ROOT_DAEMON_PROTOCOL: u32 = 3;
 const LEGACY_DAEMON_PROTOCOL: u32 = 1;
 const MAX_MSG_BYTES: usize = 32 * 1024 * 1024;
 const MAX_NFT_SCRIPT_BYTES: usize = 16 * 1024 * 1024;
@@ -806,6 +806,9 @@ pub(crate) fn validate_conntrack_args(args: &[String]) -> Result<()> {
             }
             _ => bail!("conntrack 参数不在允许范围内"),
         }
+    }
+    if !(saw_port || saw_source || saw_dest || saw_mark) {
+        bail!("conntrack 删除请求必须限定端口、源/目标地址或 FLYX mark");
     }
     Ok(())
 }
@@ -2182,6 +2185,7 @@ delete table inet flyx_check_guard
             assert!(validate_conntrack_args(&args).is_ok(), "{args:?}");
         }
         for args in [
+            s(&["-D", "-f", "ipv4", "-p", "tcp"]),
             s(&["-D", "-f", "ipv4", "-p", "tcp", "-m", "0x1"]),
             s(&["-D", "-f", "ipv4", "-p", "tcp", "--orig-port-dst", "99999"]),
             s(&["-D", "-f", "ipv4", "-p", "tcp", "-s", "not-an-ip"]),

@@ -2,7 +2,7 @@
 
 ## v4.4.0 (未发布)
 
-- **安全加固与实机复查修复**：root daemon 增加受管调优配置落盘 RPC（`/etc/sysctl.d/99-zz-flyx-tune.conf` 与旧镜像 root:root 0644，agent unit 不再放行写入，daemon 仅接受受管键/类型校验后的内容）；调优 restore 接受内核 u32 上限及 tab 分隔值；Cookie `Secure`/HSTS 仅信任可信反代对端；发布清单签名绑定版本标记并支持多公钥钉选，安装脚本校验包内版本并默认拒绝静默降级；用户流量配额覆盖已计量订阅/内核流量并驱动订阅与转发双侧停用；WireGuard 撤销时轮换密钥/PSK；SNI mux 路由/fallback 自动镜像后端入站白名单并按 agent 版本门控 `fallbackAllow`（显式 allow 取交集、剔除回环）；conntrack 清理限定本机目的地址；计数每次上报变化持久化基线并在优雅停机时补抓尾部；订阅 token/uuid/password 主密钥加密落库；降级标记/本地私网授权要求 root 所有且组/其他不可写；节点到期/配额字段明示仅用于展示提醒。
+- **安全加固与实机复查修复**：root daemon 增加受管调优配置落盘 RPC（`/etc/sysctl.d/99-zz-flyx-tune.conf` 与旧镜像 root:root 0644，agent unit 不再放行写入，daemon 仅接受受管键/类型校验后的内容）；调优 restore 接受内核 u32 上限及 tab 分隔值；Cookie `Secure`/HSTS 仅信任可信反代对端；发布清单签名绑定版本标记并支持多公钥钉选，安装脚本校验包内版本并默认拒绝静默降级；用户流量配额覆盖已计量订阅/内核流量并驱动订阅与转发双侧停用；WireGuard 撤销时轮换密钥/PSK；SNI mux 路由/fallback 自动镜像后端入站白名单并按 agent 版本门控 `fallbackAllow`（显式 allow 取交集、剔除回环）；conntrack 清理限定本机目的地址；计数每次上报变化持久化基线并在优雅停机时补抓尾部；订阅 token/uuid/password 主密钥加密落库；降级标记/本地私网授权要求 root 所有且组/其他不可写；节点到期/配额字段明示仅用于展示提醒；远程订阅源保存前拒绝私网字面地址、批量转发全部无权时返回 403、forward 更新先校验所有权再做 DNS/SSRF、conntrack 清理无法枚举本机地址时 fail-closed 且 RPC 必须带范围、待处理 tombstone 30 天 TTL 清理、安装面板备份改为 0600 root 并补齐 WAL/SHM（无 sqlite3 时）、root daemon 协议升至 3 显式拒绝版本偏斜、未登录/越权 API 与公开状态页返回真实 HTTP 状态码、前端错误响应保留后端业务 code。
 
 ## v4.3.40 (2026-12-31)
 

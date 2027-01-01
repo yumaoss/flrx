@@ -961,6 +961,31 @@ pub async fn forward_update(
     if id <= 0 || name.is_empty() || remote_addr.is_empty() {
         return err_msg("转发参数不完整");
     }
+    // Ownership check before DNS/SSRF validation so a non-owner cannot
+    // use update as a DNS/SSRF oracle (or trigger resolution for
+    // another user's forward).
+    if auth.role_id != 0 {
+        let owner: Option<i64> = {
+            let Ok(conn) = state.db.get() else {
+                return err_code(-2, "数据库错误");
+            };
+            conn.query_row(
+                "SELECT user_id FROM forward WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        };
+        match owner {
+            None => return err_msg("转发不存在"),
+            Some(owner_id) if owner_id != auth.user_id => {
+                return err_code(403, "无权操作此转发")
+            }
+            Some(_) => {}
+        }
+    }
     let (remote_addr, strategy, targets) =
         match validate_forward_targets(&remote_addr, &str_field(&req, &["strategy"])) {
             Ok(v) => v,
@@ -1823,6 +1848,9 @@ pub async fn forward_batch_delete(
             return err_code(-2, "提交批量删除失败");
         }
     }
+    if ok_cnt == 0 && fail_cnt > 0 {
+        return err_code(403, "无权操作所选转发或转发不存在");
+    }
     let _ = sync_nodes_after_write(&state, &auth, nodes_to_sync).await;
     ok(json!({ "successCount": ok_cnt, "failCount": fail_cnt }))
 }
@@ -1951,6 +1979,9 @@ async fn batch_toggle_forwards(
             return err_code(-2, "提交批量状态更新失败");
         }
     }
+    if ok_cnt == 0 && fail_cnt > 0 {
+        return err_code(403, "无权操作所选转发或转发不存在");
+    }
     // On batch resume, also clear quota_blocked_ports so forwards
     // previously paused via single-pause or quota enforcement are
     // actually unblocked on the agent.
@@ -2007,6 +2038,9 @@ pub async fn forward_batch_redeploy(
         }
     }
     if auth.role_id != 0 {
+        if fwd_nodes.is_empty() && fail_cnt > 0 {
+            return err_code(403, "无权操作所选转发或转发不存在");
+        }
         // Non-admin redeploy goes through per-node sync debouncing
         // so tenants cannot trigger repeated full-table nft rebuilds.
         let _ = sync_nodes_after_write(&state, &auth, nodes).await;

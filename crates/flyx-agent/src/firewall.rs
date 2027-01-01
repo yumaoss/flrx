@@ -1809,12 +1809,32 @@ impl FirewallManager {
         report_tightening: bool,
     ) -> Option<String> {
         let local_ips = local_ip_addresses();
-        let (calls, partial) = conntrack_delete_calls(old_plan, new_plan, &local_ips);
         let tightening = if report_tightening {
             tightening_warnings(old_plan, new_plan)
         } else {
             Vec::new()
         };
+        if local_ips.is_empty() {
+            let (would_clean, _) = conntrack_delete_calls(
+                old_plan,
+                new_plan,
+                &[std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+            );
+            if would_clean.is_empty() {
+                return if tightening.is_empty() {
+                    None
+                } else {
+                    Some(tightening.join("；"))
+                };
+            }
+            let mut parts = tightening;
+            parts.push(
+                "无法枚举本机地址，未执行 conntrack 清理（避免误删出站/转发连接），已建立连接可能持续到超时"
+                    .to_string(),
+            );
+            return Some(parts.join("；"));
+        }
+        let (calls, partial) = conntrack_delete_calls(old_plan, new_plan, &local_ips);
         if calls.is_empty() && !partial {
             return if tightening.is_empty() {
                 None
@@ -1825,9 +1845,6 @@ impl FirewallManager {
         let mut problems: Vec<String> = Vec::new();
         if partial {
             problems.push("drop 规则范围过大，仅清理了部分端口".to_string());
-        }
-        if local_ips.is_empty() {
-            problems.push("无法枚举本机地址，按端口清理可能误删出站/转发连接".to_string());
         }
         // Bounded total time: cleanup runs under the apply lock, so a
         // hanging conntrack must not stall confirm/rollback handling.
@@ -2629,6 +2646,11 @@ fn conntrack_delete_calls(
     new_plan: &FirewallPlan,
     local_ips: &[std::net::IpAddr],
 ) -> (Vec<Vec<String>>, bool) {
+    if local_ips.is_empty() {
+        // Fail closed: without local destination addresses a port-only
+        // conntrack delete would also kill outbound/forwarded flows.
+        return (Vec::new(), false);
+    }
     let old = drop_matchers(old_plan);
     let new = drop_matchers(Some(new_plan));
     let mut targets: BTreeSet<DropMatcher> = new.difference(&old).cloned().collect();
@@ -5267,6 +5289,9 @@ Match User backup
         // Same plan again: nothing new to clean.
         old = new.clone();
         let (calls, _) = conntrack_delete_calls(Some(&old), &new, &local_ips);
+        assert!(calls.is_empty());
+        // Unknown local addresses: fail closed instead of broad port-only delete.
+        let (calls, _) = conntrack_delete_calls(None, &new, &[]);
         assert!(calls.is_empty());
         // Unresolved source-node drop renders nothing and cleans nothing.
         let mut unresolved = enabled_plan(52021, false);

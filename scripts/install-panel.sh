@@ -242,6 +242,10 @@ chown root:flyx "$CONFIG_DIR"
 chmod 750 "$CONFIG_DIR"
 
 if [ -f "$DATA_DIR/flyx.db" ]; then
+  if [ -L "$DATA_DIR" ] || [ -L "$DATA_DIR/flyx.db" ]; then
+    echo "Refusing symlink at $DATA_DIR or $DATA_DIR/flyx.db" >&2
+    exit 1
+  fi
   BK_TS="$(date +%Y%m%d%H%M%S)"
   BK_SUFFIX="$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   BK_PATH="$DATA_DIR/flyx.db.bak-${BK_TS}-${BK_SUFFIX}"
@@ -250,14 +254,20 @@ if [ -f "$DATA_DIR/flyx.db" ]; then
   if command -v sqlite3 >/dev/null 2>&1; then
     sqlite3 "$DATA_DIR/flyx.db" ".backup '$BK_TMP_DIR/flyx.db'"
   else
+    # No sqlite3 CLI: stop the panel and copy the WAL/SHM sidecars too,
+    # otherwise committed transactions still in flyx.db-wal are lost.
     systemctl stop flyx-panel 2>/dev/null || true
     cp -p "$DATA_DIR/flyx.db" "$BK_TMP_DIR/flyx.db"
+    [ -f "$DATA_DIR/flyx.db-wal" ] && cp -p "$DATA_DIR/flyx.db-wal" "$BK_TMP_DIR/flyx.db-wal"
+    [ -f "$DATA_DIR/flyx.db-shm" ] && cp -p "$DATA_DIR/flyx.db-shm" "$BK_TMP_DIR/flyx.db-shm"
   fi
-  if [ -L "$DATA_DIR" ] || [ -L "$DATA_DIR/flyx.db" ]; then
-    echo "Refusing symlink at $DATA_DIR or $DATA_DIR/flyx.db" >&2
-    exit 1
+  install -m 0600 -o root -g root "$BK_TMP_DIR/flyx.db" "$BK_PATH"
+  if [ -f "$BK_TMP_DIR/flyx.db-wal" ]; then
+    install -m 0600 -o root -g root "$BK_TMP_DIR/flyx.db-wal" "$BK_PATH-wal"
   fi
-  install -m 0640 -o flyx -g flyx "$BK_TMP_DIR/flyx.db" "$BK_PATH"
+  if [ -f "$BK_TMP_DIR/flyx.db-shm" ]; then
+    install -m 0600 -o root -g root "$BK_TMP_DIR/flyx.db-shm" "$BK_PATH-shm"
+  fi
   rm -rf "$BK_TMP_DIR"
 fi
 

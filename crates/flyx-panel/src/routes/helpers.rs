@@ -172,7 +172,7 @@ pub fn ndjson_response(rx: tokio::sync::mpsc::UnboundedReceiver<String>) -> Resp
 /// Pre-stream validation failure: real HTTP status + JSON body so the
 /// frontend falls back to the non-streaming endpoint (which re-runs the
 /// same validation and surfaces the message through the normal envelope).
-pub fn diagnosis_stream_error(code: i32, msg: impl Into<String>) -> Response {
+pub fn api_error_response(code: i32, msg: impl Into<String>) -> Response {
     let status = match code {
         401 => StatusCode::UNAUTHORIZED,
         403 => StatusCode::FORBIDDEN,
@@ -182,6 +182,10 @@ pub fn diagnosis_stream_error(code: i32, msg: impl Into<String>) -> Response {
         _ => StatusCode::BAD_REQUEST,
     };
     (status, Json(ApiResponse::<Value>::err(code, msg))).into_response()
+}
+
+pub fn diagnosis_stream_error(code: i32, msg: impl Into<String>) -> Response {
+    api_error_response(code, msg)
 }
 
 pub fn str_field(v: &Value, keys: &[&str]) -> String {

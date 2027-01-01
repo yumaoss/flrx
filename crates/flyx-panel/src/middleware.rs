@@ -1,7 +1,7 @@
 use crate::state::AppState;
 use axum::{
     extract::{Request, State},
-    http::HeaderMap,
+    http::{HeaderMap, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
     Json,
@@ -232,6 +232,15 @@ pub(crate) fn build_clear_session_cookie(secure: bool) -> String {
     cookie
 }
 
+
+fn auth_reject(status: StatusCode, code: i32, msg: impl Into<String>) -> Response {
+    (
+        status,
+        Json(ApiResponse::<serde_json::Value>::err(code, msg)),
+    )
+        .into_response()
+}
+
 pub async fn jwt_middleware(
     State(state): State<AppState>,
     mut req: Request,
@@ -256,10 +265,10 @@ pub async fn jwt_middleware(
             .check_rate_limit_ns("cf_access_ip", &client_ip, 60, 60)
             .await
         {
-            return Json(ApiResponse::<serde_json::Value>::err(429, "请求过于频繁")).into_response();
+            return auth_reject(StatusCode::TOO_MANY_REQUESTS, 429, "请求过于频繁");
         }
         if let Err(msg) = crate::cf_access::verify_request(&state, req.headers()).await {
-            return Json(ApiResponse::<serde_json::Value>::err(403, msg)).into_response();
+            return auth_reject(StatusCode::FORBIDDEN, 403, msg);
         }
     }
 
@@ -289,60 +298,43 @@ pub async fn jwt_middleware(
         && !request_origin_allowed(&req, &state.cfg.cors_allowed_origins)
         && cookie_csrf_rejected(&req)
     {
-        return Json(ApiResponse::<serde_json::Value>::err(403, "跨站请求被拒绝")).into_response();
+        return auth_reject(StatusCode::FORBIDDEN, 403, "跨站请求被拒绝");
     }
 
     if token.is_empty() {
         if allows_optional_auth(&path) {
             return next.run(req).await;
         }
-        return Json(ApiResponse::<serde_json::Value>::err(401, "未登录或token已过期"))
-            .into_response();
+        return auth_reject(StatusCode::UNAUTHORIZED, 401, "未登录或token已过期");
     }
 
     let Some(claims) = validate_token(&token, &state.jwt_secret) else {
         if allows_optional_auth(&path) {
             return next.run(req).await;
         }
-        return Json(ApiResponse::<serde_json::Value>::err(
-            401,
-            "无效的token或token已过期",
-        ))
-        .into_response();
+        return auth_reject(StatusCode::UNAUTHORIZED, 401, "无效的token或token已过期");
     };
 
     let Ok(user_id) = claims.sub.parse::<i64>() else {
         if allows_optional_auth(&path) {
             return next.run(req).await;
         }
-        return Json(ApiResponse::<serde_json::Value>::err(
-            401,
-            "无效的token或token已过期",
-        ))
-        .into_response();
+        return auth_reject(StatusCode::UNAUTHORIZED, 401, "无效的token或token已过期");
     };
 
     let Some(pwd_changed_at) = check_user_auth_state(&state, user_id, &claims) else {
         if allows_optional_auth(&path) {
             return next.run(req).await;
         }
-        return Json(ApiResponse::<serde_json::Value>::err(
-            401,
-            "无效的token或token已过期",
-        ))
-        .into_response();
+        return auth_reject(StatusCode::UNAUTHORIZED, 401, "无效的token或token已过期");
     };
 
     if claims.role_id == 0 && pwd_changed_at == 0 && !allows_unchanged_admin_password(&path) {
-        return Json(ApiResponse::<serde_json::Value>::err(
-            403,
-            "请先修改默认管理员密码",
-        ))
-        .into_response();
+        return auth_reject(StatusCode::FORBIDDEN, 403, "请先修改默认管理员密码");
     }
 
     if claims.role_id != 0 && !allows_non_admin(&path) {
-        return Json(ApiResponse::<serde_json::Value>::err(403, "权限不足")).into_response();
+        return auth_reject(StatusCode::FORBIDDEN, 403, "权限不足");
     }
 
     req.extensions_mut().insert(AuthUser {
@@ -461,6 +453,18 @@ mod tests {
         assert!(!should_skip("/api/v1/captcha/verify"));
         assert!(!should_skip("/api/v1/captcha/check/extra"));
         assert!(!should_skip("/api/v1/captcha/"));
+    }
+
+    #[test]
+    fn auth_reject_uses_matching_http_status() {
+        assert_eq!(
+            super::auth_reject(axum::http::StatusCode::UNAUTHORIZED, 401, "x").status(),
+            axum::http::StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            super::auth_reject(axum::http::StatusCode::FORBIDDEN, 403, "x").status(),
+            axum::http::StatusCode::FORBIDDEN
+        );
     }
 
     #[test]

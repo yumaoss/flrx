@@ -152,6 +152,8 @@ panel.example.com {
 - 在线 IP 统计暂不支持（内核不提供 per-user 源 IP）：在线 IP 上限不会触发暂停/停用；24 小时订阅拉取 IP 限制与拉取记录可用。
 - 用户级流量配额（`flow` / `flowMiB`）同时统计转发与已计量协议的订阅/内核流量；未计量协议（见下条）不计入，因此不触发配额。用户级到期/禁用会停止转发并撤销订阅内核访问。
 - 节点级 `expiryTime` / `trafficQuotaGb` 仅用于服务器续费、成本与用量展示/提醒，不会自动停用节点或中断服务；如需按节点停服请由管理员禁用/删除相关入站、转发或节点。
+- Snell 内核没有已验证的 `--version` 参数，内核列表的实测二进制版本会显示 `unknown`（不会误报为版本漂移）；默认 Snell 入站版本为 v5，与默认 5.0.1 内核匹配，若升级到 6.0.0 内核请在入站中选择 v6（不匹配会明确提示同步错误）。
+- 删除/停用订阅或用户时，若存在离线节点，响应会带 `syncError` 提示旧凭据/旧配置在未同步节点上仍可用；这是真实状态提示，请在节点恢复在线后确认同步完成或重新下发。
 - 备份导入为两步流程（预览 → 确认敏感项后落库）；SNI mux 路由与 fallback 仅允许 loopback 目标，面板同步时会把后端入站的中转白名单/额外白名单镜像为 mux 的源 IP allow 列表（含 fallbackAllow），并按后端入站 `acceptProxyProtocol` 设置 `proxyProtocol`；后端白名单或 proxy 标志变更会随内核同步重新下发 mux。
 - 外部内核下载镜像需在 agent 本地配置 `download_hosts`（官方 GitHub 直连与面板通道不受影响）。
 - 发布包完整性：面板/Agent/安装脚本除 SHA-256 外强制校验 `checksums.txt.sig`（离线 Ed25519 私钥签名，公钥内置于 `release-public-key.hex` 与脚本中）；未签名或验签失败的发布包一律拒绝安装/升级。发布时用 `scripts/sign-release.sh checksums.txt <离线私钥> <版本号>` 写入并签名 `# flyx-release-version:` 版本标记后上传；安装脚本与面板/Agent 升级会校验签名、版本标记与包内二进制 `--version` 一致，默认拒绝静默降级（需显式 `FLYX_ALLOW_DOWNGRADE=1` / root 本地降级标记）。
