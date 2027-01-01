@@ -1990,7 +1990,13 @@ fn apply_request_inner(
         .map_err(|e| fail(format!("创建 root 临时目录失败: {e}")))?;
     agent_cache::set_perms(&tmp_root, 0o700);
     let root_package = tmp_root.join(STAGED_PACKAGE_FILE);
-    let copy_res = copy_regular_nofollow_capped(&package_path, &root_package, MAX_PACKAGE_BYTES);
+    let copy_res = copy_regular_nofollow_capped(
+        &package_path,
+        &root_package,
+        MAX_PACKAGE_BYTES,
+        "staging 发布包",
+        None,
+    );
     if let Err(e) = copy_res {
         let _ = std::fs::remove_dir_all(&tmp_root);
         return Err(fail(e));
@@ -2026,10 +2032,16 @@ fn apply_request_inner(
 /// Copy a regular file without following a final-component symlink,
 /// enforcing a strict byte cap so an unprivileged stager cannot swap
 /// the file between check and use or point root at a special file.
-fn copy_regular_nofollow_capped(src: &Path, dst: &Path, max_bytes: u64) -> Result<(), String> {
+fn copy_regular_nofollow_capped(
+    src: &Path,
+    dst: &Path,
+    max_bytes: u64,
+    label: &str,
+    required_uid: Option<u32>,
+) -> Result<(), String> {
     use std::io::{Read, Write};
     #[cfg(unix)]
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     const O_NOFOLLOW: i32 = 0o100000;
@@ -2044,12 +2056,18 @@ fn copy_regular_nofollow_capped(src: &Path, dst: &Path, max_bytes: u64) -> Resul
     opts.custom_flags(O_NOFOLLOW);
     let mut in_f = opts
         .open(src)
-        .map_err(|e| format!("打开 staging 发布包失败（禁止符号链接）: {e}"))?;
+        .map_err(|e| format!("打开 {label} 失败（禁止符号链接）: {e}"))?;
     let meta = in_f
         .metadata()
-        .map_err(|e| format!("读取 staging 发布包元数据失败: {e}"))?;
+        .map_err(|e| format!("读取 {label} 元数据失败: {e}"))?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > max_bytes {
-        return Err("staging 发布包异常，拒绝升级".to_string());
+        return Err(format!("{label} 异常，拒绝升级"));
+    }
+    #[cfg(unix)]
+    if let Some(uid) = required_uid {
+        if meta.uid() != uid {
+            return Err(format!("{label} 必须由 uid {uid} 所有，拒绝操作"));
+        }
     }
     let mut out_f = std::fs::OpenOptions::new()
         .write(true)
@@ -2061,20 +2079,20 @@ fn copy_regular_nofollow_capped(src: &Path, dst: &Path, max_bytes: u64) -> Resul
     loop {
         let n = in_f
             .read(&mut buf)
-            .map_err(|e| format!("读取 staging 发布包失败: {e}"))?;
+            .map_err(|e| format!("读取 {label} 失败: {e}"))?;
         if n == 0 {
             break;
         }
         total = total.saturating_add(n as u64);
         if total > max_bytes {
-            return Err("staging 发布包超过体积上限，拒绝升级".to_string());
+            return Err(format!("{label} 超过体积上限，拒绝升级"));
         }
         out_f
             .write_all(&buf[..n])
             .map_err(|e| format!("写入 root 临时包失败: {e}"))?;
     }
     if total == 0 {
-        return Err("staging 发布包为空，拒绝升级".to_string());
+        return Err(format!("{label} 为空，拒绝升级"));
     }
     out_f
         .sync_all()
@@ -2429,6 +2447,18 @@ impl BackupState {
                     ));
                 }
             }
+            if let Ok(meta) = std::fs::symlink_metadata(&agent_bin_dir) {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.uid() != 0 {
+                        return Err(format!(
+                            "agent-bin 目录必须由 root 所有: {}",
+                            agent_bin_dir.display()
+                        ));
+                    }
+                }
+            }
             let agent_bin_path = agent_bin_dir.join("flyx-agent");
             if let Ok(meta) = std::fs::symlink_metadata(&agent_bin_path) {
                 if meta.file_type().is_symlink() {
@@ -2440,11 +2470,14 @@ impl BackupState {
             }
             let agent_bin_existed = agent_bin_path.exists();
             if agent_bin_existed {
-                install_file_atomic(
+                // Read with O_NOFOLLOW and require root ownership:
+                // the path lives under the panel-written data dir.
+                copy_regular_nofollow_capped(
                     &agent_bin_path,
                     &backup_dir.join("agent-bin-flyx-agent"),
-                    0o755,
-                    Some("root:root"),
+                    MAX_PACKAGE_BYTES,
+                    "agent-bin/flyx-agent",
+                    Some(0),
                 )?;
             }
             // Unit files (whitelist only).
@@ -2638,11 +2671,54 @@ impl BackupState {
     }
 }
 
+fn validate_root_backup_entry(
+    uid: u32,
+    is_file: bool,
+    is_symlink: bool,
+    size: u64,
+    max_bytes: u64,
+    what: &str,
+) -> Result<(), String> {
+    if is_symlink || !is_file {
+        return Err(format!("{what} 不是普通文件或为符号链接，拒绝恢复"));
+    }
+    if uid != 0 {
+        return Err(format!("{what} 必须由 root 所有，拒绝恢复"));
+    }
+    if size == 0 || size > max_bytes {
+        return Err(format!("{what} 大小非法，拒绝恢复"));
+    }
+    Ok(())
+}
+
 /// Restore `<bin>` from `<bin>.bak` after verifying the sidecar
 /// hash, so a tampered backup is never installed as root.
 fn restore_bak(bin: &str, mode: u32, owner: &str) -> Result<(), String> {
     let bak = PathBuf::from(format!("{bin}.bak"));
     let sidecar = PathBuf::from(format!("{bin}.bak.sha256"));
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(&bak)
+            .map_err(|e| format!("检查备份文件失败 {}: {e}", bak.display()))?;
+        validate_root_backup_entry(
+            meta.uid(),
+            meta.is_file(),
+            meta.file_type().is_symlink(),
+            meta.size(),
+            MAX_PACKAGE_BYTES,
+            "备份文件",
+        )?;
+        let smeta = std::fs::symlink_metadata(&sidecar)
+            .map_err(|e| format!("读取备份校验文件失败 {}: {e}", sidecar.display()))?;
+        validate_root_backup_entry(
+            smeta.uid(),
+            smeta.is_file(),
+            smeta.file_type().is_symlink(),
+            smeta.size(),
+            4096,
+            "备份校验文件",
+        )?;
+    }
     let expected = std::fs::read_to_string(&sidecar)
         .map_err(|e| format!("读取备份校验文件失败 {}: {e}", sidecar.display()))?
         .split_whitespace()
@@ -3255,6 +3331,16 @@ mod tests {
         assert_eq!(parse_result_json(&result.to_json()).unwrap(), result);
         assert!(parse_result_json(&json!({"status": "applying"})).is_none());
         assert!(parse_result_json(&json!({})).is_none());
+    }
+
+    #[test]
+    fn root_backup_entry_validation_rejects_owner_symlink_and_size() {
+        assert!(validate_root_backup_entry(0, true, false, 100, 200, "备份").is_ok());
+        assert!(validate_root_backup_entry(1000, true, false, 100, 200, "备份").is_err());
+        assert!(validate_root_backup_entry(0, true, true, 100, 200, "备份").is_err());
+        assert!(validate_root_backup_entry(0, false, false, 100, 200, "备份").is_err());
+        assert!(validate_root_backup_entry(0, true, false, 0, 200, "备份").is_err());
+        assert!(validate_root_backup_entry(0, true, false, 201, 200, "备份").is_err());
     }
 
     #[test]
