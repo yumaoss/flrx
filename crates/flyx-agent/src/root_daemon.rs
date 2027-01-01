@@ -754,17 +754,9 @@ pub(crate) fn validate_sysctl_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn validate_sysctl_value(value: &str) -> Result<()> {
-    if value.is_empty()
-        || value.len() > 128
-        || value.chars().any(|c| c.is_control())
-        || !value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-' | '+' | ',' | ':' | '='))
-    {
-        bail!("sysctl 值非法");
-    }
-    Ok(())
+pub(crate) fn validate_sysctl_write(path: &str, value: &str) -> Result<()> {
+    validate_sysctl_path(path)?;
+    crate::tune::validate_daemon_sysctl_write(path, value).map_err(|e| anyhow!(e))
 }
 
 fn response_to_cmd(resp: DaemonResponse) -> Result<RemoteCmdOutput> {
@@ -1508,9 +1500,7 @@ async fn handle_connection(mut stream: UnixStream) -> Result<()> {
             write_json_async(&mut stream, &resp).await?;
         }
         DaemonRequest::SysctlWrite { path, value } => {
-            let resp = match validate_sysctl_path(&path)
-                .and_then(|()| validate_sysctl_value(&value))
-            {
+            let resp = match validate_sysctl_write(&path, &value) {
                 Err(e) => DaemonResponse::err(format!("{e:#}")),
                 Ok(()) => {
                     let data = format!("{value}\n");
@@ -1955,18 +1945,19 @@ delete table inet flyx_check_guard
 
     #[test]
     fn sysctl_and_probe_validation() {
-        for path in [
-            "/proc/sys/net/ipv4/ip_forward",
-            "/proc/sys/net/core/somaxconn",
-            "/proc/sys/net/ipv6/conf/all/forwarding",
-            "/proc/sys/net/ipv6/conf/all/accept_ra",
-            "/proc/sys/net/ipv6/conf/eth0.100/accept_ra",
+        for (path, value) in [
+            ("/proc/sys/net/ipv4/ip_forward", "1"),
+            ("/proc/sys/net/core/somaxconn", "4096"),
+            ("/proc/sys/net/ipv4/tcp_rmem", "4096 87380 6291456"),
+            ("/proc/sys/net/core/default_qdisc", "fq"),
+            ("/proc/sys/net/ipv4/tcp_congestion_control", "bbr"),
+            ("/proc/sys/net/ipv6/conf/all/forwarding", "1"),
+            ("/proc/sys/net/ipv6/conf/all/accept_ra", "2"),
+            ("/proc/sys/net/ipv6/conf/eth0.100/accept_ra", "2"),
         ] {
             assert!(validate_sysctl_path(path).is_ok(), "{path}");
-            assert!(validate_sysctl_value("1").is_ok());
+            assert!(validate_sysctl_write(path, value).is_ok(), "{path}={value}");
         }
-        assert!(validate_sysctl_value("4096 87380 6291456").is_ok());
-        assert!(validate_sysctl_value("bbr").is_ok());
         for path in [
             "/proc/sys/kernel/core_pattern",
             "/proc/sys/net/ipv4/conf/all/route_localnet",
@@ -1974,9 +1965,20 @@ delete table inet flyx_check_guard
             "/etc/shadow",
         ] {
             assert!(validate_sysctl_path(path).is_err(), "{path}");
+            assert!(validate_sysctl_write(path, "1").is_err(), "{path}");
         }
-        for v in ["", "1\nkernel.core_pattern=|/tmp/x", "a;b", "x y" .repeat(100).as_str()] {
-            assert!(validate_sysctl_value(v).is_err(), "{v:?}");
+        for (path, value) in [
+            ("/proc/sys/net/ipv4/ip_forward", ""),
+            ("/proc/sys/net/ipv4/ip_forward", "1\nkernel.core_pattern=|/tmp/x"),
+            ("/proc/sys/net/ipv4/ip_forward", "a;b"),
+            ("/proc/sys/net/ipv4/ip_forward", "999"),
+            ("/proc/sys/net/core/somaxconn", "1"),
+            ("/proc/sys/net/core/default_qdisc", "whatever"),
+            ("/proc/sys/net/ipv4/tcp_rmem", "1"),
+            ("/proc/sys/net/ipv6/conf/all/accept_ra", "9"),
+            ("/proc/sys/net/ipv6/conf/eth0/accept_ra", "9"),
+        ] {
+            assert!(validate_sysctl_write(path, value).is_err(), "{path}={value:?}");
         }
         assert!(validate_probe_request("ping", "198.51.100.1", 1000, 0).is_ok());
         assert!(validate_probe_request("traceroute", "2001:db8::1", 0, 24).is_ok());

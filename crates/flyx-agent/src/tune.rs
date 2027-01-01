@@ -2831,7 +2831,7 @@ pub async fn restore_tune() -> Result<serde_json::Value, String> {
 /// write autoloads it, as in apply); ceiling keys accept the
 /// higher host values apply deliberately preserves instead of
 /// downgrading, up to a generous sanity bound.
-fn validate_persisted_managed_entry(key: &str, value: &str) -> Result<(), String> {
+pub(crate) fn validate_persisted_managed_entry(key: &str, value: &str) -> Result<(), String> {
     if !MANAGED_TUNE_KEYS.contains(&key) {
         return Err(format!("非 FLYX 受管键: {key}"));
     }
@@ -2874,6 +2874,36 @@ fn validate_persisted_managed_entry(key: &str, value: &str) -> Result<(), String
     } else {
         Err(format!("sysctl {key} 值超出允许范围: {value:?}"))
     }
+}
+
+/// Root daemon enforcement for `/proc/sys` writes: the daemon path
+/// allowlist plus the same typed/range validation used for FLYX tune
+/// values, so a compromised agent cannot bypass agent-side validation
+/// with raw SysctlWrite RPCs.
+pub(crate) fn validate_daemon_sysctl_write(path: &str, value: &str) -> Result<(), String> {
+    if !sysctl_path_allowed_for_daemon(path) {
+        return Err(format!("sysctl 路径不在允许范围内: {path}"));
+    }
+    if let Some(rest) = path.strip_prefix("/proc/sys/net/ipv6/conf/") {
+        if let Some(iface) = rest.strip_suffix("/accept_ra") {
+            if iface == "all" || iface == "default" {
+                return validate_persisted_managed_entry(
+                    &format!("net.ipv6.conf.{iface}.accept_ra"),
+                    value,
+                );
+            }
+            return if matches!(value, "0" | "1" | "2") {
+                Ok(())
+            } else {
+                Err(format!("sysctl {path} 值超出允许范围: {value:?}"))
+            };
+        }
+    }
+    let key = MANAGED_TUNE_KEYS
+        .iter()
+        .find(|key| proc_sys_path(key) == path)
+        .ok_or_else(|| format!("sysctl 路径不在允许范围内: {path}"))?;
+    validate_persisted_managed_entry(key, value)
 }
 
 struct StartupReapplyPlan {
