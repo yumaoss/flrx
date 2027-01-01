@@ -23,6 +23,46 @@ type TunnelExistingRow = (i64, f64, i64, i64, String, String, String, i64, i64);
 /// (0=off escape hatch, 1=auto default, 2=force incl. external
 /// previous hop). `None` = field absent (keep/default), `Err` =
 /// present but invalid.
+/// Normalize/validate tunnel connection IP preference.
+pub(crate) fn validate_tunnel_ip_preference(raw: &str) -> Result<String, String> {
+    let v = raw.trim().to_ascii_lowercase();
+    if matches!(v.as_str(), "" | "v4" | "v6") {
+        Ok(v)
+    } else {
+        Err("隧道连接地址偏好不合法（应为自动 / v4 / v6）".to_string())
+    }
+}
+
+/// Validate the tunnel quality probe target stored on tunnel rows.
+pub(crate) fn validate_tunnel_probe_target(host: &str, port: i64) -> Result<(), String> {
+    if !(0..=65535).contains(&port) {
+        return Err("隧道探测端口必须在 0-65535 之间".to_string());
+    }
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if h.is_empty() {
+        return Ok(());
+    }
+    if h.len() > 253
+        || h.chars().any(|c| c.is_control() || c.is_whitespace())
+        || h.contains('/')
+        || h.contains('@')
+    {
+        return Err("隧道探测目标主机不合法".to_string());
+    }
+    if h.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(());
+    }
+    if h.starts_with('-')
+        || h.starts_with('.')
+        || !h
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    {
+        return Err("隧道探测目标主机不合法（应为 IP 或主机名）".to_string());
+    }
+    Ok(())
+}
+
 fn hop_source_restrict_field(req: &Value) -> Result<Option<i64>, String> {
     if req.get("hopSourceRestrict").is_none() && req.get("hop_source_restrict").is_none() {
         return Ok(None);
@@ -421,12 +461,15 @@ pub async fn tunnel_create(State(state): State<AppState>, Json(req): Json<Value>
     let ratio = f64_field(&req, &["trafficRatio"], 1.0);
     let flow = i64_field(&req, &["flow"], 1);
     let in_ip = str_field(&req, &["inIp"]);
-    let ip_pref = str_field(&req, &["ipPreference"]).trim().to_ascii_lowercase();
-    if !matches!(ip_pref.as_str(), "" | "v4" | "v6") {
-        return err_msg("隧道连接地址偏好不合法（应为自动 / v4 / v6）");
-    }
+    let ip_pref = match validate_tunnel_ip_preference(&str_field(&req, &["ipPreference"])) {
+        Ok(v) => v,
+        Err(e) => return err_msg(e),
+    };
     let probe_host = str_field(&req, &["probeTargetHost"]);
     let probe_port = i64_field(&req, &["probeTargetPort"], 0);
+    if let Err(e) = validate_tunnel_probe_target(&probe_host, probe_port) {
+        return err_msg(e);
+    }
     let hop_source_restrict = match hop_source_restrict_field(&req) {
         Ok(v) => v.unwrap_or(1),
         Err(e) => return err_msg(e),
@@ -504,13 +547,13 @@ pub async fn tunnel_update(State(state): State<AppState>, Json(req): Json<Value>
             cur_in_ip
         };
         let ip_pref = if req.get("ipPreference").is_some() {
-            str_field(&req, &["ipPreference"]).trim().to_ascii_lowercase()
+            match validate_tunnel_ip_preference(&str_field(&req, &["ipPreference"])) {
+                Ok(v) => v,
+                Err(e) => return err_msg(e),
+            }
         } else {
             cur_ip_pref.clone()
         };
-        if !matches!(ip_pref.as_str(), "" | "v4" | "v6") {
-            return err_msg("隧道连接地址偏好不合法（应为自动 / v4 / v6）");
-        }
         let ip_pref_changed = ip_pref != cur_ip_pref;
         let probe_host = if req.get("probeTargetHost").is_some() {
             str_field(&req, &["probeTargetHost"])
@@ -522,6 +565,9 @@ pub async fn tunnel_update(State(state): State<AppState>, Json(req): Json<Value>
         } else {
             cur_probe_port
         };
+        if let Err(e) = validate_tunnel_probe_target(&probe_host, probe_port) {
+            return err_msg(e);
+        }
         let hop_source_restrict = match hop_source_restrict_field(&req) {
             Ok(v) => v.unwrap_or(cur_hop_source_restrict),
             Err(e) => return err_msg(e),
@@ -1821,4 +1867,24 @@ pub async fn batch_assign_user_tunnel(
 
     crate::nft_sync::enforce_user_forward_quota(&state, user_id).await;
     ok_empty()
+}
+
+#[cfg(test)]
+mod tunnel_field_validation_tests {
+    use super::{validate_tunnel_ip_preference, validate_tunnel_probe_target};
+
+    #[test]
+    fn tunnel_probe_and_ip_preference_validation() {
+        assert_eq!(validate_tunnel_ip_preference("").unwrap(), "");
+        assert_eq!(validate_tunnel_ip_preference(" V6 ").unwrap(), "v6");
+        assert!(validate_tunnel_ip_preference("ipv4").is_err());
+        assert!(validate_tunnel_probe_target("", 0).is_ok());
+        assert!(validate_tunnel_probe_target("www.bing.com", 443).is_ok());
+        assert!(validate_tunnel_probe_target("1.1.1.1", 0).is_ok());
+        assert!(validate_tunnel_probe_target("2606:4700:4700::1111", 443).is_ok());
+        assert!(validate_tunnel_probe_target("www.bing.com", 70000).is_err());
+        assert!(validate_tunnel_probe_target("http://evil/", 443).is_err());
+        assert!(validate_tunnel_probe_target("bad host", 443).is_err());
+        assert!(validate_tunnel_probe_target("-evil", 443).is_err());
+    }
 }

@@ -3611,14 +3611,58 @@ pub async fn backup_import(
                         continue;
                     }
                     let ratio = t.get("trafficRatio").and_then(|v| v.as_f64()).unwrap_or(1.0);
-                    let typ = if t.get("type").and_then(|v| v.as_i64()).unwrap_or(1) == 2 { 2 } else { 1 };
+                    let typ = match t.get("type").and_then(|v| v.as_i64()).unwrap_or(1) {
+                        1 => 1,
+                        2 => 2,
+                        other => {
+                            record_import_error(
+                                &mut import_errors,
+                                &mut import_error_total,
+                                "tunnels",
+                                &format!("隧道 {name} 类型非法（{other}），未导入"),
+                            );
+                            continue;
+                        }
+                    };
                     let flow = t.get("flow").and_then(|v| v.as_i64()).unwrap_or(1);
                     let status = t.get("status").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
                     let in_ip = t.get("inIp").and_then(|v| v.as_str());
                     let inx = t.get("inx").and_then(|v| v.as_i64()).unwrap_or(0);
-                    let ip_preference = t.get("ipPreference").and_then(|v| v.as_str()).unwrap_or("");
-                    let probe_target_host = t.get("probeTargetHost").and_then(|v| v.as_str()).unwrap_or("");
-                    let probe_target_port = t.get("probeTargetPort").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let ip_preference = match crate::routes::tunnel::validate_tunnel_ip_preference(
+                        t.get("ipPreference").and_then(|v| v.as_str()).unwrap_or(""),
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            record_import_error(
+                                &mut import_errors,
+                                &mut import_error_total,
+                                "tunnels",
+                                &format!("隧道 {name} {e}，未导入"),
+                            );
+                            continue;
+                        }
+                    };
+                    let probe_target_host = t
+                        .get("probeTargetHost")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let probe_target_port = t
+                        .get("probeTargetPort")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    if let Err(e) = crate::routes::tunnel::validate_tunnel_probe_target(
+                        probe_target_host,
+                        probe_target_port,
+                    ) {
+                        record_import_error(
+                            &mut import_errors,
+                            &mut import_error_total,
+                            "tunnels",
+                            &format!("隧道 {name} {e}，未导入"),
+                        );
+                        continue;
+                    }
                     // Old backups have no field: default auto (1).
                     // Invalid values also fall back to auto rather
                     // than silently disabling the restriction.
@@ -3677,6 +3721,7 @@ pub async fn backup_import(
         if has("tunnels") || has("chainTunnels") {
             if let Some(chains) = req.get("chainTunnels").and_then(|v| v.as_array()) {
                 let mut cleared_tunnels = HashSet::new();
+                let mut seen_chain_nodes: HashMap<i64, HashSet<i64>> = HashMap::new();
                 for ct in chains {
                     let id = ct.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
                     let tunnel_id = ct.get("tunnelId").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -3685,12 +3730,110 @@ pub async fn backup_import(
                     if tunnel_id <= 0 || node_id <= 0 {
                         continue;
                     }
+                    if !matches!(chain_type, "1" | "2" | "3") {
+                        record_import_error(
+                            &mut import_errors,
+                            &mut import_error_total,
+                            "chain_tunnels",
+                            &format!("链路 tunnel_id={tunnel_id} chainType 非法（{chain_type}），已跳过"),
+                        );
+                        continue;
+                    }
+                    let tunnel_type: Option<i64> = tx
+                        .query_row(
+                            "SELECT type FROM tunnel WHERE id = ?1",
+                            params![tunnel_id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten();
+                    let Some(tunnel_type) = tunnel_type else {
+                        record_import_error(
+                            &mut import_errors,
+                            &mut import_error_total,
+                            "chain_tunnels",
+                            &format!("链路引用不存在的隧道 tunnel_id={tunnel_id}，已跳过"),
+                        );
+                        continue;
+                    };
+                    if tunnel_type == 1 && chain_type != "1" {
+                        record_import_error(
+                            &mut import_errors,
+                            &mut import_error_total,
+                            "chain_tunnels",
+                            &format!("端口转发隧道 {tunnel_id} 不支持 chainType={chain_type} 链路，已跳过"),
+                        );
+                        continue;
+                    }
+                    let node_mode: Option<String> = tx
+                        .query_row(
+                            "SELECT COALESCE(forward_mode, 'agent') FROM node WHERE id = ?1",
+                            params![node_id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten();
+                    let Some(node_mode) = node_mode else {
+                        record_import_error(
+                            &mut import_errors,
+                            &mut import_error_total,
+                            "chain_tunnels",
+                            &format!("链路引用不存在的节点 node_id={node_id}，已跳过"),
+                        );
+                        continue;
+                    };
+                    if node_mode == "external" && chain_type != "1" {
+                        record_import_error(
+                            &mut import_errors,
+                            &mut import_error_total,
+                            "chain_tunnels",
+                            &format!("外部入口节点 {node_id} 不能作为中转/出口，已跳过"),
+                        );
+                        continue;
+                    }
+                    if !seen_chain_nodes
+                        .entry(tunnel_id)
+                        .or_default()
+                        .insert(node_id)
+                    {
+                        record_import_error(
+                            &mut import_errors,
+                            &mut import_error_total,
+                            "chain_tunnels",
+                            &format!("隧道 {tunnel_id} 重复引用节点 {node_id}，已跳过"),
+                        );
+                        continue;
+                    }
+                    let port = ct.get("port").and_then(|v| v.as_i64());
+                    if let Some(p) = port {
+                        if !(1..=65535).contains(&p) {
+                            record_import_error(
+                                &mut import_errors,
+                                &mut import_error_total,
+                                "chain_tunnels",
+                                &format!("链路端口非法（{p}），已跳过"),
+                            );
+                            continue;
+                        }
+                    }
+                    let inx = ct.get("inx").and_then(|v| v.as_i64());
+                    if let Some(i) = inx {
+                        if i < 0 {
+                            record_import_error(
+                                &mut import_errors,
+                                &mut import_error_total,
+                                "chain_tunnels",
+                                "链路顺序号不能为负数，已跳过",
+                            );
+                            continue;
+                        }
+                    }
                     if cleared_tunnels.insert(tunnel_id) {
                         let _ = tx.execute("DELETE FROM chain_tunnel WHERE tunnel_id = ?1", params![tunnel_id]);
                     }
-                    let port = ct.get("port").and_then(|v| v.as_i64());
                     let strategy = ct.get("strategy").and_then(|v| v.as_str());
-                    let inx = ct.get("inx").and_then(|v| v.as_i64());
                     let protocol = ct.get("protocol").and_then(|v| v.as_str());
                     let connect_ip = ct.get("connectIp").and_then(|v| v.as_str());
                     let res = if id > 0 {
@@ -5940,6 +6083,83 @@ mod tests {
             .unwrap();
         assert_eq!(mode, "external");
         assert_eq!(dvp, 0, "external node must not keep downloadViaPanel");
+    }
+
+    #[tokio::test]
+    async fn backup_import_validates_tunnel_and_chain_fields() {
+        let (pool, jwt) = crate::db::init_memory_pool("test-jwt-secret").unwrap();
+        let cfg = PanelConfig {
+            addr: "127.0.0.1:0".into(),
+            db_path: std::path::PathBuf::from(":memory:"),
+            jwt_secret: jwt.clone(),
+            frontend_dir: std::path::PathBuf::from("/nonexistent-frontend"),
+            builtin_status_theme_dir: std::path::PathBuf::from("/nonexistent-theme"),
+            status_themes_dir: std::path::PathBuf::from("/nonexistent-themes"),
+            version: "4.0.0-test".into(),
+            agent_bin_dir: std::path::PathBuf::from("/nonexistent-bin"),
+            trusted_proxies: Vec::new(),
+            cors_allowed_origins: Vec::new(),
+        };
+        let state = AppState::new(cfg, pool, jwt);
+        let secret = "TunnelImportSecretAaBbCcDdEeFf01";
+        let resp = backup_import(
+            State(state.clone()),
+            None,
+            Json(json!({
+                "confirmSensitive": true,
+                "types": ["nodes", "tunnels", "chainTunnels"],
+                "nodes": [{
+                    "id": 1, "name": "n1", "secret": secret,
+                    "serverIp": "203.0.113.10", "port": "30000-30010"
+                }],
+                "tunnels": [
+                    {
+                        "id": 10, "name": "good-tunnel", "type": 1,
+                        "ipPreference": "v6", "probeTargetHost": "www.bing.com",
+                        "probeTargetPort": 443
+                    },
+                    {
+                        "id": 11, "name": "bad-ip-pref", "type": 1,
+                        "ipPreference": "ipv9"
+                    },
+                    {
+                        "id": 12, "name": "bad-probe", "type": 1,
+                        "probeTargetHost": "http://evil/", "probeTargetPort": 70000
+                    }
+                ],
+                "chainTunnels": [
+                    {"id": 20, "tunnelId": 10, "nodeId": 1, "chainType": "1"},
+                    {"id": 21, "tunnelId": 10, "nodeId": 1, "chainType": "9"},
+                    {"id": 22, "tunnelId": 10, "nodeId": 999, "chainType": "1"}
+                ],
+            })),
+        )
+        .await;
+        assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
+        let data = resp.0.data.unwrap();
+        assert_eq!(data["nodesImported"], 1, "{data}");
+        assert_eq!(data["tunnelsImported"], 1, "{data}");
+        assert_eq!(data["chainTunnelsImported"], 1, "{data}");
+        assert_eq!(data["importErrorCount"], 4, "{data}");
+        let conn = state.db.get().unwrap();
+        let tunnel_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tunnel", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tunnel_count, 1);
+        let (ip_pref, host, port): (String, String, i64) = conn
+            .query_row(
+                "SELECT ip_preference, probe_target_host, probe_target_port FROM tunnel WHERE id = 10",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(ip_pref, "v6");
+        assert_eq!(host, "www.bing.com");
+        assert_eq!(port, 443);
+        let chain_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM chain_tunnel", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(chain_count, 1);
     }
 
     #[tokio::test]
