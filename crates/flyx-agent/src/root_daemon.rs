@@ -797,6 +797,41 @@ pub(crate) fn validate_conntrack_args(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn config_json_allows_private_targets(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|v| v.get("allow_private_targets").and_then(|v| v.as_bool()))
+        .unwrap_or(false)
+}
+
+/// Daemon-side local approval check for private probe targets: a
+/// root-owned marker or the node-local config.json explicitly enabling
+/// allow_private_targets. A panel request (or a direct RPC from a
+/// compromised agent) cannot satisfy this by itself.
+fn private_probe_local_approval() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let marker = std::path::Path::new("/etc/flyx-agent/allow-private-targets");
+    if let Ok(meta) = std::fs::symlink_metadata(marker) {
+        if meta.is_file() && !meta.file_type().is_symlink() && meta.uid() == 0 {
+            return true;
+        }
+    }
+    let cfg = std::path::Path::new("/etc/flyx-agent/config.json");
+    let Ok(meta) = std::fs::symlink_metadata(cfg) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 || meta.len() > 1024 * 1024 {
+        return false;
+    }
+    std::fs::read_to_string(cfg)
+        .map(|text| config_json_allows_private_targets(&text))
+        .unwrap_or(false)
+}
+
+fn probe_target_allowed_for_daemon(ip: IpAddr, local_private_ok: bool) -> bool {
+    flyx_common::netsec::target_ip_allowed(ip, local_private_ok, local_private_ok)
+}
+
 pub(crate) fn validate_probe_request(
     kind: &str,
     ip: &str,
@@ -806,8 +841,8 @@ pub(crate) fn validate_probe_request(
     let parsed: IpAddr = ip
         .parse()
         .map_err(|_| anyhow!("探测目标必须是 IP 字面量"))?;
-    if !flyx_common::netsec::target_ip_allowed(parsed, true, true) {
-        bail!("探测目标地址不允许");
+    if !probe_target_allowed_for_daemon(parsed, private_probe_local_approval()) {
+        bail!("探测目标地址不允许（私网目标还需节点本地 allow_private_targets 授权）");
     }
     match kind {
         "ping" => {
@@ -2048,6 +2083,24 @@ delete table inet flyx_check_guard
         ] {
             assert!(validate_conntrack_args(&args).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn probe_private_target_policy_requires_local_approval() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        for private in ["10.0.0.1", "192.168.1.1", "172.16.0.1", "fd00::1"] {
+            assert!(!probe_target_allowed_for_daemon(ip(private), false), "{private}");
+            assert!(probe_target_allowed_for_daemon(ip(private), true), "{private}");
+        }
+        for blocked in ["127.0.0.1", "169.254.169.254", "::1", "fe80::1"] {
+            assert!(!probe_target_allowed_for_daemon(ip(blocked), true), "{blocked}");
+        }
+        for public in ["1.1.1.1", "2606:4700:4700::1111"] {
+            assert!(probe_target_allowed_for_daemon(ip(public), false), "{public}");
+        }
+        assert!(config_json_allows_private_targets(r#"{"allow_private_targets":true}"#));
+        assert!(!config_json_allows_private_targets(r#"{"allow_private_targets":false}"#));
+        assert!(!config_json_allows_private_targets("not json"));
     }
 
     #[test]
