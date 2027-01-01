@@ -22,14 +22,10 @@ use tokio::sync::watch;
 use tracing::info;
 
 fn main() {
-    // The setuid root helper copy of this binary must be dispatched
-    // before any tracing/CLI/runtime initialization or environment
-    // handling. It is intentionally a separate, unprivileged-looking
-    // argv entrypoint (`--flyx-root-helper ...`) that only works when
-    // the binary is installed setuid-root at the fixed helper path.
-    if root_helper::is_helper_invocation() {
-        std::process::exit(root_helper::helper_main());
-    }
+    // The root daemon entrypoint must be dispatched before any
+    // tracing/CLI/runtime initialization or environment handling:
+    // the daemon binary (`--flyx-root-daemon`) is root-only 0700 and
+    // never runs the normal agent path.
     if root_daemon::is_daemon_invocation() {
         tracing_subscriber::fmt()
             .with_env_filter(
@@ -53,10 +49,9 @@ fn main() {
         }
         return;
     }
-    // The setuid helper copy is the same binary; its normal-agent
-    // entrypoint must never run with euid 0. Refuse both the helper
-    // install path and any accidental setuid elevation of the main
-    // binary. Only the explicit helper flag above may run privileged.
+    // The root daemon binary is the same executable; its normal-agent
+    // entrypoint must never run as root or from the daemon path. Only
+    // the explicit --flyx-root-daemon flag above may run privileged.
     root_helper::refuse_privileged_normal_mode();
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()

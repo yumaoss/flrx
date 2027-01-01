@@ -1,4 +1,4 @@
-//! Child-process privilege hardening shared by kernel, helper and
+//! Child-process privilege hardening shared by kernel, daemon and
 //! smoke-test execution paths.
 //!
 //! The shipped systemd unit grants the agent only
@@ -14,11 +14,10 @@
 //! capabilities that were converged away (the bounding set is left
 //! alone: dropping from it needs CAP_SETPCAP, which the unit
 //! deliberately does not grant, and NO_NEW_PRIVS already blocks
-//! execve from re-raising permitted from it). The legacy
-//! `HelperAsRoot`/`become_root` path remains only for root-run agents
-//! and old units that still carry ambient CAP_SETUID/CAP_SETGID; the
-//! shipped unit uses the fixed-opcode setuid helper in
-//! `root_helper.rs` instead.
+//! execve from re-raising permitted from it). `HelperAsRoot` is used
+//! by the root daemon when spawning root transient units through
+//! `systemd-run`; the unprivileged agent itself keeps at most
+//! CAP_NET_BIND_SERVICE and delegates privileged work to the daemon.
 
 use std::path::PathBuf;
 
@@ -117,8 +116,8 @@ fn cap_field(prefix: &str) -> u64 {
     0
 }
 
-/// Can this process setuid/setgid to another uid (root, or ambient
-/// CAP_SETUID+CAP_SETGID from the systemd unit)?
+/// Can this process setuid/setgid to another uid (already root, or
+/// holding CAP_SETUID+CAP_SETGID, e.g. the root daemon capability set)?
 pub fn can_drop_identity() -> bool {
     let euid = unsafe { libc::geteuid() };
     if euid == 0 {
@@ -153,7 +152,6 @@ pub fn nobody_ids() -> (u32, u32) {
 mod linux {
     use super::*;
 
-    pub const PR_SET_KEEPCAPS: libc::c_int = 8;
     pub const PR_SET_NO_NEW_PRIVS: libc::c_int = 38;
     pub const PR_CAP_AMBIENT: libc::c_int = 47;
     pub const PR_CAP_AMBIENT_RAISE: libc::c_ulong = 2;
@@ -188,9 +186,6 @@ mod linux {
         prctl(PR_SET_NO_NEW_PRIVS, 1, 0)
     }
 
-    pub fn set_keepcaps() -> std::io::Result<()> {
-        prctl(PR_SET_KEEPCAPS, 1, 0)
-    }
 
     /// capset permitted/effective/inheritable to exactly `mask`
     /// (must be a subset of the current permitted set).
@@ -236,15 +231,12 @@ mod linux {
         Ok(())
     }
 
-    /// Become root using CAP_SETGID/CAP_SETUID (the helper's bounding
-    /// set or the legacy unit's ambient caps). Must run *before* any
-    /// capability convergence: clearing ambient/permitted first would
-    /// drop exactly the capabilities setresgid/setresuid(0,0,0) need.
-    /// Normalizes real/effective/saved IDs and clears supplementary
-    /// groups (the caller's supplementary groups must not survive into
-    /// the root transient-unit client). EPERM when the capabilities
-    /// are absent, which callers treat as "privileged helper
-    /// unavailable".
+    /// Normalize real/effective/saved IDs and supplementary groups to
+    /// root before capability convergence. When the caller is already
+    /// root (the root daemon) no ID transition is needed; otherwise it
+    /// uses CAP_SETGID/CAP_SETUID. Must run *before* any capability
+    /// convergence: clearing effective/permitted first would drop the
+    /// capabilities setresgid/setresuid(0,0,0) need.
     pub fn become_root() -> std::io::Result<()> {
         unsafe {
             // Skip id transitions that are already no-ops so a
@@ -297,96 +289,6 @@ mod linux {
     }
 }
 
-/// Execute `exe` in the current process after dropping to the
-/// dedicated per-kernel uid/gid exactly like `configure_child`,
-/// used by the privileged setuid root helper (`kernel-exec` op).
-/// Runs in the helper process itself so the parent agent still
-/// supervises a single child pid (the helper image is replaced by
-/// the kernel via execve). Must be called with euid 0 and the
-/// helper's bounding set containing CAP_SETUID/CAP_SETGID; never
-/// returns on success.
-#[cfg(target_os = "linux")]
-pub fn exec_kernel_process(
-    uid: u32,
-    gid: u32,
-    exe: &std::path::Path,
-    args: &[String],
-    env: &[(String, String)],
-    cwd: &std::path::Path,
-) -> std::io::Result<()> {
-    use std::os::unix::process::CommandExt;
-    use std::os::unix::fs::PermissionsExt;
-    if uid == 0 || gid == 0 {
-        return Err(std::io::Error::from_raw_os_error(libc::EPERM));
-    }
-    if unsafe { libc::geteuid() } != 0 {
-        return Err(std::io::Error::from_raw_os_error(libc::EPERM));
-    }
-    let meta = std::fs::symlink_metadata(exe)?;
-    if meta.file_type().is_symlink()
-        || !meta.is_file()
-        || meta.permissions().mode() & 0o111 == 0
-    {
-        return Err(std::io::Error::from_raw_os_error(libc::EACCES));
-    }
-    unsafe {
-        libc::umask(0o077);
-        if libc::setpgid(0, 0) != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    linux::set_rlimit(libc::RLIMIT_NOFILE, 65_536)?;
-    linux::set_rlimit(libc::RLIMIT_NPROC, 4_096)?;
-    linux::set_rlimit(libc::RLIMIT_FSIZE, 512 * 1024 * 1024)?;
-    linux::set_rlimit(libc::RLIMIT_CORE, 0)?;
-    std::env::set_current_dir(cwd)?;
-    let parent_pid = unsafe { libc::getppid() };
-    let keep_mask = if permitted_caps() & (1u64 << CAP_NET_BIND_SERVICE) != 0 {
-        1u64 << CAP_NET_BIND_SERVICE
-    } else {
-        0
-    };
-    linux::clear_ambient()?;
-    linux::set_keepcaps()?;
-    linux::drop_to(uid, gid)?;
-    linux::capset_mask(keep_mask)?;
-    if keep_mask != 0 {
-        linux::raise_ambient(CAP_NET_BIND_SERVICE)?;
-    }
-    // Set after the credential change: a credential transition can
-    // clear PR_SET_PDEATHSIG, and the kernel must still be signalled
-    // if the agent dies.
-    unsafe {
-        if libc::prctl(
-            libc::PR_SET_PDEATHSIG,
-            libc::SIGTERM as libc::c_ulong,
-            0 as libc::c_ulong,
-            0 as libc::c_ulong,
-            0 as libc::c_ulong,
-        ) != 0
-        {
-            return Err(std::io::Error::last_os_error());
-        }
-        if parent_pid != 0 && libc::getppid() != parent_pid {
-            return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
-        }
-    }
-    linux::set_no_new_privs()?;
-    // Rust ignores SIGPIPE process-wide at startup; restore the
-    // default for the exec'd third-party kernel (std's spawn path
-    // resets it, direct execve does not).
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(args).env_clear();
-    for (k, v) in env {
-        cmd.env(k, v);
-    }
-    let err = cmd.exec();
-    Err(err)
-}
-
 /// What a child process may keep across exec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChildPrivs {
@@ -399,19 +301,14 @@ pub enum ChildPrivs {
     /// it — and only it — survives execve. NO_NEW_PRIVS blocks
     /// setuid/file-cap escalation.
     Helper(u64),
-    /// Trusted system helper that must run as root (systemd-run
-    /// asking PID 1 for a transient unit): the child first becomes
-    /// root with the ambient CAP_SETGID/CAP_SETUID, *then* converges
-    /// to the declared mask exactly like [`ChildPrivs::Helper`].
-    /// The ordering lives in this one pre_exec closure on purpose:
-    /// converging first would drop the setuid/setgid capabilities
-    /// the root transition needs, and registering two closures
-    /// would make correctness depend on pre_exec registration
-    /// order. After the transition the helper needs no capability
-    /// of its own — PID 1 authorizes by uid 0 — so callers pass
-    /// [`MASK_NONE`]; the root uid itself is the privilege, and
-    /// NO_NEW_PRIVS stops execve from re-granting permitted caps
-    /// for it.
+    /// Trusted root process (the daemon's `systemd-run` client asking
+    /// PID 1 for a transient unit): normalize to root (no-op when the
+    /// daemon already runs as root), *then* converge to the declared
+    /// mask exactly like [`ChildPrivs::Helper`]. The ordering lives in
+    /// this one pre_exec closure on purpose: converging first would
+    /// drop the setuid/setgid capabilities a non-root transition needs.
+    /// PID 1 authorizes by uid 0, so callers pass [`MASK_NONE`];
+    /// NO_NEW_PRIVS stops execve from re-granting permitted caps.
     HelperAsRoot(u64),
     /// Third-party binary run as the agent uid: clear ambient and
     /// permitted/effective/inheritable to at most
@@ -487,9 +384,9 @@ fn converge_caps(keep_mask: u64) -> std::io::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn apply_child_privs(mode: ChildPrivs, plan: ChildPlan) -> std::io::Result<()> {
-    // Root transition first, while ambient CAP_SETGID/CAP_SETUID
-    // are still held; convergence afterwards cannot undo the uid
-    // change and leaves the root child with only keep_mask.
+    // Root transition first, while CAP_SETGID/CAP_SETUID are still
+    // held; convergence afterwards cannot undo the uid change and
+    // leaves the root child with only keep_mask.
     if plan.become_root {
         linux::become_root()?;
     }
@@ -595,18 +492,6 @@ pub fn helper_std(name: &str, mask: u64) -> Option<std::process::Command> {
     Some(cmd)
 }
 
-/// Like [`helper_std`], but the child becomes root before its
-/// capabilities converge to `mask` (see
-/// [`ChildPrivs::HelperAsRoot`] for why the order is encapsulated
-/// here rather than left to a second pre_exec closure).
-pub fn helper_std_as_root(name: &str, mask: u64) -> Option<std::process::Command> {
-    let path = trusted_program(name)?;
-    let mut cmd = std::process::Command::new(path);
-    clean_env_std(&mut cmd);
-    harden_std(&mut cmd, ChildPrivs::HelperAsRoot(mask));
-    Some(cmd)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -631,10 +516,9 @@ mod tests {
     }
 
     /// Synthetic capability set used to exercise masking. The shipped
-    /// unit's ambient set is only the network caps; the legacy unit
-    /// and the setuid root helper's bounding set also carry identity
-    /// and cleanup caps, which this covers so helper plans prove they
-    /// are stripped.
+    /// agent only carries network caps; the root daemon's bounding set
+    /// also carries identity and cleanup caps, which this covers so
+    /// child plans prove they are stripped.
     const UNIT_CAPS: u64 = MASK_NET_ADMIN
         | MASK_NET_RAW
         | (1u64 << CAP_NET_BIND_SERVICE)

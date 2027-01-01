@@ -1,44 +1,19 @@
-//! Privileged root operation boundary for the unprivileged agent.
+//! Privileged root operations executed by the sandboxed root daemon.
 //!
-//! The shipped agent unit runs `flyx-agent` as the unprivileged
-//! `flyx-agent` user with only CAP_NET_BIND_SERVICE,
-//! `NoNewPrivileges=yes`, and no identity /
-//! ownership / DAC / kill capabilities. Privileged operations go
-//! through the separate sandboxed root daemon (`root_daemon.rs`).
-//!
-//! For compatibility with nodes still on older units, this module
-//! also retains the legacy fixed-opcode setuid helper path
-//! (`/usr/local/lib/flyx/flyx-agent-helper`, mode 4750, group
-//! `flyx-agent`), a copy of this same binary dispatched by `main()`
-//! before CLI parsing. New installs remove that helper after the root
-//! daemon is verified. Both entrypoints share the same validation and
-//! compile-time script execution path. The helper:
-//!   * accepts only fixed opcodes and fixed compile-time scripts;
-//!   * validates every argument passed by the agent (paths, IDs,
-//!     service names) against root-owned state and its own derived
-//!     identities before touching anything;
-//!   * asks PID 1 (via `systemd-run` from a trusted directory) to run
-//!     the fixed script outside the agent's mount namespace; and
-//!   * for `kernel-exec`, resolves the per-kernel UID from
-//!     `/etc/passwd` itself, drops to it, clears all capabilities
-//!     except CAP_NET_BIND_SERVICE, sets NO_NEW_PRIVS, and execs the
-//!     verified kernel binary in place (the parent agent still
-//!     supervises one child pid);
-//!   * for `kernel-signal`, only signals processes whose UIDs all
-//!     belong to dedicated kernel identities; and
-//!   * for `run-nobody`, runs the staged upgrade smoke candidate as
-//!     nobody with a helper-enforced timeout.
-//!
-//! The helper copy is the same binary, so its normal-agent entrypoint
-//! is hard-refused on the helper path / any setuid elevation before
-//! clap or the runtime start; only the explicit helper flag enters
-//! this module. The helper file itself is installed/refreshed only by
-//! the root install scripts, never overwritten by the unprivileged
-//! agent's self-upgrade.
+//! The unprivileged `flyx-agent` service runs with only
+//! CAP_NET_BIND_SERVICE, `NoNewPrivileges=yes`, and no identity,
+//! ownership, DAC or kill capabilities. Every privileged operation
+//! goes through the root daemon (`root_daemon.rs`) over a 0660 Unix
+//! socket, which maps fixed opcodes to the compile-time scripts and
+//! validators in this module.
 //!
 //! `RootOp` maps each client call to a compile-time script, capability
-//! bounding set and wait mode, and the helper never accepts script
-//! text or capability strings from the agent's argv.
+//! bounding set and wait mode; the daemon never accepts script text or
+//! capability strings from the agent's argv. Operations run in
+//! collected root transient units via `systemd-run` (outside the
+//! agent's mount namespace), while kernel child processes are spawned
+//! by the daemon itself with per-kernel UID/GID, bind-only ambient
+//! capability and NO_NEW_PRIVS.
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -50,12 +25,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-pub const ROOT_HELPER_PATH: &str = "/usr/local/lib/flyx/flyx-agent-helper";
-pub const HELPER_FLAG: &str = "--flyx-root-helper";
 const AGENT_BIN_PATH: &str = "/usr/local/bin/flyx-agent";
 const AGENT_SERVICE: &str = "flyx-agent.service";
 const MAX_STAGED_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_HELPER_ARG_BYTES: usize = 256 * 1024;
 const MAX_CHECKSUMS_BYTES: u64 = 1024 * 1024;
 const MAX_BUNDLE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_AGENT_BYTES: u64 = 256 * 1024 * 1024;
@@ -105,7 +77,7 @@ pub fn unique_suffix() -> String {
     )
 }
 
-/// Fixed operation ids exposed by the setuid helper. Each maps to a
+/// Fixed operation ids exposed by the root daemon. Each maps to a
 /// compile-time script only; the agent can never supply script text
 /// or arbitrary capabilities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,16 +146,7 @@ impl RootOp {
     }
 }
 
-/// Build a `systemd-run` command that runs as root. The legacy
-/// fallback path uses the unit's ambient CAP_SETUID/CAP_SETGID (old
-/// unit or a root-run agent); the shipped unit no longer grants
-/// them and uses the setuid helper below instead.
-pub fn root_systemd_run() -> Result<std::process::Command> {
-    crate::privs::helper_std_as_root("systemd-run", crate::privs::MASK_NONE)
-        .ok_or_else(|| anyhow!("systemd-run 不在可信目录"))
-}
-
-/// systemd-run arguments shared by both root-script entry points:
+/// systemd-run arguments for root script transient units:
 /// a collected transient unit whose root script keeps exactly the
 /// capabilities it needs (chown/chmod/traverse for kernel-dir
 /// repair, cp/mv/chmod for upgrade persist, kill/systemctl for
@@ -191,10 +154,6 @@ pub fn root_systemd_run() -> Result<std::process::Command> {
 /// must be off or the root execve cap grant is suppressed and the
 /// bounding set never lands in permitted.
 const DEFAULT_HELPER_CAPS: &str = "CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL";
-
-fn transient_run_args(unit_name: &str, wait: bool) -> Vec<String> {
-    transient_run_args_with_caps(unit_name, wait, DEFAULT_HELPER_CAPS)
-}
 
 fn transient_run_args_with_caps(unit_name: &str, wait: bool, caps: &str) -> Vec<String> {
     let mut args = vec![
@@ -217,59 +176,9 @@ fn transient_unit_name(prefix: &str) -> Result<String> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
     {
-        bail!("root helper unit 前缀无效: {prefix}");
+        bail!("root op unit 前缀无效: {prefix}");
     }
     Ok(format!("{prefix}-{}", unique_suffix()))
-}
-
-/// Whether the installed setuid root helper is present and has the
-/// expected root-owned, mode-4750 shape. Never follows a symlink.
-pub fn setuid_helper_available() -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(ROOT_HELPER_PATH) else {
-        return false;
-    };
-    !meta.file_type().is_symlink()
-        && meta.is_file()
-        && meta.uid() == 0
-        && meta.mode() & 0o7777 == 0o4750
-}
-
-fn local_root_transition_available() -> bool {
-    unsafe { libc::geteuid() == 0 || crate::privs::can_drop_identity() }
-}
-
-/// True when either the setuid helper or the legacy root transition
-/// is available for root-level operations.
-pub fn root_helper_available() -> bool {
-    root_daemon_available() || setuid_helper_available() || local_root_transition_available()
-}
-
-fn root_daemon_available() -> bool {
-    (unsafe { libc::geteuid() != 0 }) && crate::root_daemon::socket_available()
-}
-
-fn use_setuid_helper() -> bool {
-    (unsafe { libc::geteuid() != 0 })
-        && !crate::root_daemon::socket_available()
-        && setuid_helper_available()
-}
-
-
-fn helper_command(op: RootOp, prefix: &str, args: &[OsString]) -> Result<Command> {
-    let mut cmd = Command::new(ROOT_HELPER_PATH);
-    cmd.arg(HELPER_FLAG)
-        .arg(op.id())
-        .arg(prefix)
-        .args(args)
-        .env_clear()
-        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    // Do NOT harden this command: the setuid bit must take effect
-    // (NoNewPrivileges would block it). The helper itself drops
-    // capabilities/identity and validates every argument.
-    Ok(cmd)
 }
 
 fn wait_child_timeout(
@@ -279,7 +188,7 @@ fn wait_child_timeout(
 ) -> Result<std::process::ExitStatus> {
     let deadline = Instant::now() + timeout;
     loop {
-        match child.try_wait().context("等待 root helper 失败")? {
+        match child.try_wait().context("等待 root 操作失败")? {
             Some(status) => return Ok(status),
             None => {
                 if Instant::now() >= deadline {
@@ -293,47 +202,7 @@ fn wait_child_timeout(
     }
 }
 
-fn read_stderr_prefix(child: &mut std::process::Child) -> String {
-    let mut out = Vec::new();
-    if let Some(stderr) = child.stderr.take() {
-        let _ = stderr.take(4096).read_to_end(&mut out);
-    }
-    String::from_utf8_lossy(&out).trim().to_string()
-}
-
-fn run_setuid_helper(op: RootOp, prefix: &str, args: &[OsString], timeout: Duration) -> Result<()> {
-    let mut cmd = helper_command(op, prefix, args)?;
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("启动 setuid root helper 失败: {ROOT_HELPER_PATH}"))?;
-    let status = wait_child_timeout(&mut child, timeout, "root helper")?;
-    let stderr = read_stderr_prefix(&mut child);
-    if !status.success() {
-        // Spawn-type ops (restart/uninstall) can have the helper
-        // itself killed by the service restart/stop they trigger;
-        // the transient unit has already taken effect.
-        let spawn_op = matches!(
-            op,
-            RootOp::Watchdog | RootOp::Restart | RootOp::Uninstall
-        );
-        if spawn_op && status.code().is_none() {
-            return Ok(());
-        }
-        bail!(
-            "root helper 操作 {} 失败（退出码 {:?}）{}",
-            op.id(),
-            status.code(),
-            if stderr.is_empty() {
-                String::new()
-            } else {
-                format!(": {stderr}")
-            }
-        );
-    }
-    Ok(())
-}
-
-/// Run a fixed root operation and wait for it to finish.
+/// Run a fixed root operation through the root daemon and wait for it to finish.
 pub fn run_root_op_wait<I, S>(
     op: RootOp,
     prefix: &str,
@@ -345,172 +214,43 @@ where
     S: AsRef<OsStr>,
 {
     let osargs: Vec<OsString> = args.into_iter().map(|a| a.as_ref().to_os_string()).collect();
-    if root_daemon_available() {
-        return crate::root_daemon::run_root_op(op, prefix, &osargs, timeout);
-    }
-    if use_setuid_helper() {
-        return run_setuid_helper(op, prefix, &osargs, timeout);
-    }
-    if !local_root_transition_available() {
+    if !crate::root_daemon::socket_available() {
         bail!(
-            "root helper 不可用：{} 缺失或权限不符（需 root:flyx-agent 4750），且 agent 没有 CAP_SETUID；请重新运行安装脚本部署 setuid helper",
-            ROOT_HELPER_PATH
+            "root daemon socket 不可用（{}）；请检查 flyx-agent-rootd.service 或重新运行安装脚本",
+            crate::root_daemon::ROOT_DAEMON_SOCKET
         );
     }
-    legacy_run_root_op_wait(op, prefix, &osargs, timeout)
+    crate::root_daemon::run_root_op(op, prefix, &osargs, timeout)
 }
 
 /// Spawn a fixed root operation that outlives the agent call (upgrade
-/// watchdog, restart, uninstall). Under the setuid helper the helper
-/// waits for `systemd-run` to enqueue the transient unit and exits;
-/// the transient unit keeps running independently.
+/// watchdog, restart, uninstall). The daemon asks `systemd-run` to
+/// enqueue the transient unit and returns; the unit keeps running
+/// independently.
 pub fn spawn_root_op<I, S>(op: RootOp, prefix: &str, args: I) -> Result<()>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
     let osargs: Vec<OsString> = args.into_iter().map(|a| a.as_ref().to_os_string()).collect();
-    if root_daemon_available() {
-        return crate::root_daemon::run_root_op(op, prefix, &osargs, Duration::from_secs(30));
-    }
-    if use_setuid_helper() {
-        return run_setuid_helper(op, prefix, &osargs, Duration::from_secs(20));
-    }
-    if !local_root_transition_available() {
+    if !crate::root_daemon::socket_available() {
         bail!(
-            "root helper 不可用：{} 缺失或权限不符（需 root:flyx-agent 4750），且 agent 没有 CAP_SETUID；请重新运行安装脚本部署 setuid helper",
-            ROOT_HELPER_PATH
+            "root daemon socket 不可用（{}）；请检查 flyx-agent-rootd.service 或重新运行安装脚本",
+            crate::root_daemon::ROOT_DAEMON_SOCKET
         );
     }
-    legacy_spawn_root_op(op, prefix, &osargs)
-}
-
-fn legacy_run_root_op_wait(
-    op: RootOp,
-    prefix: &str,
-    args: &[OsString],
-    timeout: Duration,
-) -> Result<()> {
-    validate_op_args_client_side(op, &os_strings_lossy(args))?;
-    if systemd_unit().is_none() {
-        bail!("不在 systemd 下运行，无法通过 systemd-run 执行 root helper");
-    }
-    let unit_name = transient_unit_name(prefix)?;
-    let mut cmd = root_systemd_run()?;
-    let mut run_args = transient_run_args_with_caps(&unit_name, true, op.caps());
-    run_args.extend(op_extra_properties(op, &os_strings_lossy(args)));
-    cmd.args(&run_args)
-        .args(["/bin/sh", "-c", op.script(), "sh"])
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().context("启动 systemd-run root helper 失败")?;
-    let status = wait_child_timeout(&mut child, timeout, "root helper")?;
-    if !status.success() {
-        bail!("root helper 失败（systemd-run 退出码 {:?}）", status.code());
-    }
-    Ok(())
-}
-
-fn legacy_spawn_root_op(op: RootOp, prefix: &str, args: &[OsString]) -> Result<()> {
-    validate_op_args_client_side(op, &os_strings_lossy(args))?;
-    if systemd_unit().is_none() {
-        bail!("不在 systemd 下运行，无法通过 systemd-run 执行 root helper");
-    }
-    let unit_name = transient_unit_name(prefix)?;
-    let mut cmd = root_systemd_run()?;
-    let mut run_args = transient_run_args_with_caps(&unit_name, false, op.caps());
-    run_args.extend(op_extra_properties(op, &os_strings_lossy(args)));
-    cmd.args(&run_args)
-        .args(["/bin/sh", "-c", op.script(), "sh"])
-        .args(args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("启动 systemd-run root helper 失败")?;
-    Ok(())
-}
-
-fn os_strings_lossy(args: &[OsString]) -> Vec<String> {
-    args.iter()
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect()
-}
-
-/// Client-side pre-validation only (defense in depth; the helper
-/// re-runs the authoritative checks after becoming root). Intentionally
-/// lenient about dynamic paths/IDs; focuses on rejecting dangerous
-/// script arguments before spawning anything.
-fn validate_op_args_client_side(op: RootOp, args: &[String]) -> Result<()> {
-    match op {
-        RootOp::EnsureFwEarly => {
-            if args.len() != 2 {
-                bail!("ensure-fw-early 参数数量错误");
-            }
-        }
-        RootOp::Persist | RootOp::PersistRelease => {
-            let len_ok = if op == RootOp::Persist {
-                args.len() == 3
-            } else {
-                args.len() == 7 || args.len() == 8
-            };
-            if !len_ok || args[1] != AGENT_BIN_PATH {
-                bail!("{} 参数或目标路径非法", op.id());
-            }
-            if args[2].len() != 64
-                || !args[2]
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            {
-                bail!("{} 期望哈希非法", op.id());
-            }
-            if args.len() == 8 {
-                let v = args[7].trim();
-                let norm = crate::upgrade::normalize_version(v)
-                    .map_err(|e| anyhow!("{} 版本参数非法: {e}", op.id()))?;
-                if norm != v {
-                    bail!("{} 版本参数未规范化", op.id());
-                }
-            }
-        }
-        RootOp::Watchdog => {
-            if args.len() < 5 {
-                bail!("watchdog 参数数量错误");
-            }
-        }
-        RootOp::Restart | RootOp::Uninstall => {
-            if args != [AGENT_SERVICE] {
-                bail!("{} 仅允许操作 {AGENT_SERVICE}", op.id());
-            }
-        }
-        RootOp::FirewallTakeover => {
-            if args.len() != 1 || !matches!(args[0].as_str(), "ufw" | "firewalld") {
-                bail!("firewall-takeover 目标非法");
-            }
-        }
-        RootOp::KernelRepair => {
-            if args.len() != 9 {
-                bail!("kernel-repair 参数数量错误");
-            }
-        }
-    }
-    Ok(())
+    crate::root_daemon::run_root_op(op, prefix, &osargs, Duration::from_secs(30))
 }
 
 // ---------------------------------------------------------------------------
-// Setuid helper implementation (runs as euid 0)
+// Normal-agent mode guard and shared root-op executor (root daemon)
 // ---------------------------------------------------------------------------
 
 /// Pure predicate: may this process continue into the normal
-/// (unprivileged) agent main? Refuses when running as the setuid
-/// helper executable path or with a setuid-elevated effective uid
-/// that differs from the real uid. Without this guard, executing the
-/// setuid helper copy *without* the helper flag would run the full
-/// agent CLI/daemon as euid 0.
+/// (unprivileged) agent main? Refuses when running the root daemon
+/// binary path or any accidental setuid elevation of the main binary.
 pub fn normal_agent_mode_allowed(exe: Option<&Path>, euid: u32, ruid: u32) -> bool {
-    if exe == Some(Path::new(ROOT_HELPER_PATH))
-        || exe == Some(Path::new(crate::root_daemon::ROOT_DAEMON_PATH))
-    {
+    if exe == Some(Path::new(crate::root_daemon::ROOT_DAEMON_PATH)) {
         return false;
     }
     if euid != ruid && euid == 0 {
@@ -526,21 +266,12 @@ pub fn refuse_privileged_normal_mode() {
     let ruid = unsafe { libc::getuid() };
     if !normal_agent_mode_allowed(exe.as_deref(), euid, ruid) {
         eprintln!(
-            "flyx-agent: refusing normal agent mode from privileged helper binary ({}); use --flyx-root-helper via the setuid helper dispatch",
+            "flyx-agent: refusing normal agent mode from privileged root daemon binary ({}); use --flyx-root-daemon",
             exe.map(|p| p.display().to_string())
                 .unwrap_or_else(|| "<unknown>".into())
         );
         std::process::exit(1);
     }
-}
-
-/// True when argv requests the privileged helper entrypoint. `main()`
-/// checks this before clap/runtime initialization.
-pub fn is_helper_invocation() -> bool {
-    std::env::args_os()
-        .nth(1)
-        .map(|a| a == OsStr::new(HELPER_FLAG))
-        .unwrap_or(false)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -549,173 +280,20 @@ pub(crate) struct Caller {
     pub(crate) gid: u32,
 }
 
-pub fn helper_main() -> i32 {
-    match helper_main_inner() {
-        Ok(()) => 0,
-        Err(e) => {
-            eprintln!("flyx-agent-helper: {e:#}");
-            1
-        }
-    }
-}
-
-fn helper_main_inner() -> Result<()> {
-    let euid = unsafe { libc::geteuid() };
-    if euid != 0 {
-        bail!("setuid root helper not installed setuid-root (euid={euid})");
-    }
-    let caller = Caller {
-        uid: unsafe { libc::getuid() },
-        gid: unsafe { libc::getgid() },
-    };
-    let argv: Vec<String> = std::env::args_os()
-        .skip(2)
-        .map(|a| {
-            a.into_string()
-                .map_err(|_| anyhow!("helper 参数包含非 UTF-8 字节"))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let Some(command) = argv.first().cloned() else {
-        bail!("缺少 helper 操作");
-    };
-    // Drop the inherited environment immediately: the setuid exec
-    // already ignores LD_*, and every child command gets an explicit
-    // cleared environment anyway.
-    unsafe {
-        libc::clearenv();
-        libc::umask(0o077);
-    }
-    if caller.uid != 0 && lookup_passwd_user("flyx-agent").map(|(u, _)| u) != Some(caller.uid) {
-        bail!("调用者 uid {} 不在允许列表（仅 root 或 flyx-agent）", caller.uid);
-    }
-    let exe = std::fs::read_link("/proc/self/exe").context("读取 helper 路径失败")?;
-    if exe != Path::new(ROOT_HELPER_PATH) {
-        bail!(
-            "helper 只能从固定路径 {ROOT_HELPER_PATH} 运行（当前 {}）",
-            exe.display()
-        );
-    }
-    let meta = std::fs::symlink_metadata(ROOT_HELPER_PATH)
-        .with_context(|| format!("检查 helper 文件失败: {ROOT_HELPER_PATH}"))?;
-    if meta.file_type().is_symlink()
-        || !meta.is_file()
-        || meta.uid() != 0
-        || meta.mode() & 0o7777 == 0
-        || meta.mode() & 0o4000 == 0
-        || meta.mode() & 0o002 != 0
-    {
-        bail!("helper 文件属性不安全（需 root 所有、setuid 且不可被其他用户写）");
-    }
-
-    become_root_clean()?;
-
-    if command == "kernel-exec" {
-        if argv.len() != 2 {
-            bail!("kernel-exec 参数数量错误");
-        }
-        if argv[1].len() > MAX_HELPER_ARG_BYTES {
-            bail!("kernel-exec 请求过大");
-        }
-        let req: KernelExecRequest =
-            serde_json::from_str(&argv[1]).context("解析 kernel-exec 请求失败")?;
-        validate_kernel_exec_request(&req, caller)?;
-        let (uid, gid) = crate::kernel::kernel_identity_for_helper(&req.ktype)?;
-        if uid == 0 || gid == 0 || uid == caller.uid || gid == caller.gid {
-            bail!("派生内核身份非法: {uid}:{gid}");
-        }
-        let env: Vec<(String, String)> = req
-            .env
-            .iter()
-            .map(|pair| (pair[0].clone(), pair[1].clone()))
-            .collect();
-        crate::privs::exec_kernel_process(
-            uid,
-            gid,
-            Path::new(&req.exe),
-            &req.args,
-            &env,
-            Path::new(&req.cwd),
-        )
-        .map_err(|e| anyhow!("exec 内核失败: {e}"))?;
-        bail!("exec 内核意外返回");
-    }
-
-    if command == "kernel-signal" {
-        if argv.len() != 4 {
-            bail!("kernel-signal 参数数量错误");
-        }
-        return helper_kernel_signal(&argv[1], &argv[2], &argv[3], caller);
-    }
-
-    if command == "run-nobody" {
-        if argv.len() != 2 {
-            bail!("run-nobody 参数数量错误");
-        }
-        return helper_run_nobody(&argv[1], caller);
-    }
-
-    let op = RootOp::from_id(&command)
-        .ok_or_else(|| anyhow!("未知 helper 操作: {command}"))?;
-    if argv.len() < 2 {
-        bail!("缺少 unit 前缀");
-    }
-    let prefix = &argv[1];
-    let args: Vec<String> = argv[2..].to_vec();
-    execute_root_op(op, prefix, &args, caller, "helper")
-}
-
-/// Shared validated root-operation executor used by both the legacy
-/// setuid helper entrypoint and the root daemon server. `update_kind`
-/// selects whether a verified update also refreshes the helper
-/// ("helper"), the daemon copy ("daemon"), or neither ("").
+/// Shared validated root-operation executor used by the root daemon
+/// server. Every argument is validated before any root script runs.
 pub(crate) fn execute_root_op(
     op: RootOp,
     prefix: &str,
     args: &[String],
     caller: Caller,
-    update_kind: &str,
 ) -> Result<()> {
     validate_root_op_args(op, prefix, args, caller)?;
     match op {
-        RootOp::Persist => helper_run_persist_kind(prefix, args, caller),
-        RootOp::PersistRelease => {
-            helper_run_persist_release_kind(prefix, args, caller, update_kind)
-        }
-        _ => helper_run_systemd_op(op, prefix, args),
+        RootOp::Persist => run_persist_kind(prefix, args, caller),
+        RootOp::PersistRelease => run_persist_release_kind(prefix, args, caller),
+        _ => run_systemd_op(op, prefix, args),
     }
-}
-
-fn become_root_clean() -> Result<()> {
-    // Keep the real uid as the invoking user (root or flyx-agent) and
-    // only rely on the setuid effective uid 0. That is sufficient for
-    // all helper operations, while preserving the agent's ability to
-    // SIGKILL a stuck helper on timeout (kill permission matches the
-    // target's real uid). Child root processes (systemd-run) normalize
-    // to real uid 0 in their own pre_exec before capabilities are
-    // cleared. Supplementary groups are dropped here.
-    unsafe {
-        if libc::geteuid() != 0 || libc::setgroups(0, std::ptr::null::<libc::gid_t>()) != 0 {
-            bail!("helper 权限初始化失败: {}", std::io::Error::last_os_error());
-        }
-        let _ = libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong, 0, 0, 0);
-    }
-    Ok(())
-}
-
-fn lookup_passwd_user(name: &str) -> Option<(u32, u32)> {
-    let content = std::fs::read_to_string("/etc/passwd").ok()?;
-    for line in content.lines() {
-        let mut parts = line.split(':');
-        let user = parts.next()?;
-        if user != name {
-            continue;
-        }
-        let _password = parts.next()?;
-        let uid = parts.next()?.parse::<u32>().ok()?;
-        let gid = parts.next()?.parse::<u32>().ok()?;
-        return Some((uid, gid));
-    }
-    None
 }
 
 fn normalize_abs_path(s: &str) -> Option<String> {
@@ -866,7 +444,7 @@ fn validate_persist_args(args: &[String], caller: Caller) -> Result<()> {
         bail!("persist staged 大小非法");
     }
     // Reject a symlinked parent directory between the trusted data
-    // root and the staged file; the helper then opens with O_NOFOLLOW
+    // root and the staged file; the daemon then opens with O_NOFOLLOW
     // and streams the bytes via stdin instead of handing a path to
     // the root script.
     if let Some(parent) = Path::new(&staged).parent() {
@@ -1171,7 +749,7 @@ fn op_extra_properties(op: RootOp, args: &[String]) -> Vec<String> {
     }
 }
 
-fn helper_run_systemd_op(op: RootOp, prefix: &str, args: &[String]) -> Result<()> {
+fn run_systemd_op(op: RootOp, prefix: &str, args: &[String]) -> Result<()> {
     let unit_name = transient_unit_name(prefix)?;
     let systemd_run = crate::privs::trusted_program_or_err("systemd-run")?;
     let mut run_args = transient_run_args_with_caps(&unit_name, op.waits(), op.caps());
@@ -1185,11 +763,10 @@ fn helper_run_systemd_op(op: RootOp, prefix: &str, args: &[String]) -> Result<()
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // Helper is euid 0; converge capabilities to none and set NNP on
-    // the systemd-run client. D-Bus authorizes by uid 0, while the
+    // The daemon is euid 0; converge capabilities to none and set NNP
+    // on the systemd-run client. D-Bus authorizes by uid 0, while the
     // transient unit's capabilities come from the explicit property
-    // above. This mirrors the previous HelperAsRoot ordering without
-    // relying on ambient CAP_SETUID in the agent.
+    // above.
     crate::privs::harden_std(
         &mut cmd,
         crate::privs::ChildPrivs::HelperAsRoot(crate::privs::MASK_NONE),
@@ -1207,14 +784,14 @@ fn helper_run_systemd_op(op: RootOp, prefix: &str, args: &[String]) -> Result<()
     Ok(())
 }
 
-fn helper_run_persist_kind(prefix: &str, args: &[String], caller: Caller) -> Result<()> {
+fn run_persist_kind(prefix: &str, args: &[String], caller: Caller) -> Result<()> {
     let staged = open_persist_staged(&args[0], caller)?;
     // Plain persist must never refresh a privileged binary; only the
     // signed persist-release path may pass a non-empty update_kind.
-    helper_run_persist_stream(prefix, &args[1], &args[2], staged, "")
+    run_persist_stream(prefix, &args[1], &args[2], staged, "")
 }
 
-fn helper_run_persist_stream(
+fn run_persist_stream(
     prefix: &str,
     target: &str,
     expected: &str,
@@ -1267,17 +844,13 @@ impl Drop for TempFileCleanup {
 /// Signed-release self-update: verifies checksums.txt against the
 /// pinned release key, the archive hash against the signed
 /// checksums, and that the agent binary inside the archive hashes to
-/// `expected`; only then streams the staged binary to the root script
-/// which atomically updates main binary + setuid helper copy.
-fn helper_run_persist_release_kind(
+/// `expected`; only then streams the verified binary to the root
+/// script which atomically updates the main binary and root daemon copy.
+fn run_persist_release_kind(
     prefix: &str,
     args: &[String],
     caller: Caller,
-    update_kind: &str,
 ) -> Result<()> {
-    if update_kind != "helper" && update_kind != "daemon" {
-        bail!("persist-release 更新目标非法");
-    }
     if args[6] != expected_release_asset()? {
         bail!("persist-release 发布包资产名不符");
     }
@@ -1416,217 +989,7 @@ fn helper_run_persist_release_kind(
     source_file
         .seek(SeekFrom::Start(0))
         .context("重置候选二进制读取位置失败")?;
-    helper_run_persist_stream(prefix, &args[1], &args[2], source_file, update_kind)
-}
-
-/// Ask the setuid helper to send SIGTERM/SIGKILL to a managed
-/// kernel process (or its process group). Only used after a direct
-/// `kill(2)` returned EPERM, i.e. the new unprivileged unit has no
-/// CAP_KILL. The helper re-verifies that the target's UIDs belong to
-/// one of the dedicated kernel identities.
-pub fn kernel_signal(pid: u32, sig: i32, group: bool) -> Result<()> {
-    if !setuid_helper_available() {
-        bail!("setuid root helper 不可用，无法向内核进程发送信号");
-    }
-    if !matches!(sig, libc::SIGTERM | libc::SIGKILL) {
-        bail!("不支持的信号: {sig}");
-    }
-    let mut cmd = Command::new(ROOT_HELPER_PATH);
-    cmd.arg(HELPER_FLAG)
-        .arg("kernel-signal")
-        .arg(pid.to_string())
-        .arg(sig.to_string())
-        .arg(if group { "1" } else { "0" })
-        .env_clear()
-        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().context("启动 setuid root helper 失败")?;
-    let status = wait_child_timeout(&mut child, Duration::from_secs(5), "kernel-signal")?;
-    let stderr = read_stderr_prefix(&mut child);
-    if !status.success() {
-        bail!(
-            "kernel-signal 失败（退出码 {:?}）{}",
-            status.code(),
-            if stderr.is_empty() {
-                String::new()
-            } else {
-                format!(": {stderr}")
-            }
-        );
-    }
-    Ok(())
-}
-
-/// Build the command for the helper's `run-nobody` op used by the
-/// upgrade `--version` smoke test. The helper runs the staged
-/// candidate as nobody while retaining CAP_KILL to enforce the
-/// timeout, forwarding stdout/stderr and the exit status.
-pub fn run_nobody_command(path: &Path) -> Result<Command> {
-    let path = path
-        .to_str()
-        .ok_or_else(|| anyhow!("冒烟测试路径不是 UTF-8"))?;
-    let mut cmd = Command::new(ROOT_HELPER_PATH);
-    cmd.arg(HELPER_FLAG)
-        .arg("run-nobody")
-        .arg(path)
-        .env_clear()
-        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    Ok(cmd)
-}
-
-fn helper_run_nobody(path: &str, caller: Caller) -> Result<()> {
-    let path = normalize_abs_path(path).ok_or_else(|| anyhow!("run-nobody 路径非法"))?;
-    let p = Path::new(&path);
-    let parent = p.parent().ok_or_else(|| anyhow!("run-nobody 父目录非法"))?;
-    let parent_name = parent
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| anyhow!("run-nobody 父目录名非法"))?;
-    let file_name = p
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| anyhow!("run-nobody 文件名非法"))?;
-    if parent.parent() != Some(Path::new("/tmp"))
-        || !parent_name.starts_with("flyx-smoke-")
-        || !file_name.starts_with("candidate-")
-        || path.len() > 512
-        || path.chars().any(|c| c.is_control())
-    {
-        bail!("run-nobody 仅允许 /tmp/flyx-smoke-*/candidate-*");
-    }
-    let parent_meta = std::fs::symlink_metadata(parent)?;
-    if parent_meta.file_type().is_symlink()
-        || !parent_meta.is_dir()
-        || parent_meta.uid() != caller.uid
-        || parent_meta.mode() & 0o022 != 0
-    {
-        bail!("run-nobody 冒烟目录属性不安全");
-    }
-    let meta = std::fs::symlink_metadata(&path)?;
-    if meta.file_type().is_symlink()
-        || !meta.is_file()
-        || meta.uid() != caller.uid
-        || meta.mode() & 0o111 == 0
-    {
-        bail!("run-nobody 候选文件属性不安全");
-    }
-    let mut cmd = Command::new(&path);
-    cmd.arg("--version")
-        .current_dir("/")
-        .env_clear();
-    crate::privs::clean_env_std(&mut cmd);
-    crate::privs::harden_std(&mut cmd, crate::privs::ChildPrivs::Nobody);
-    let mut child = cmd.spawn().context("helper 启动冒烟候选失败")?;
-    let deadline = Instant::now() + Duration::from_secs(8);
-    let status = loop {
-        match child.try_wait()? {
-            Some(status) => break status,
-            None => {
-                if Instant::now() >= deadline {
-                    // Helper retains CAP_KILL in its bounding set and
-                    // euid 0, so it can always enforce the untrusted
-                    // nobody candidate's timeout.
-                    unsafe {
-                        libc::kill(child.id() as libc::pid_t, libc::SIGKILL);
-                    }
-                    let _ = child.wait();
-                    bail!("冒烟测试超时");
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
-    };
-    if !status.success() {
-        bail!("冒烟测试退出码 {:?}", status.code());
-    }
-    Ok(())
-}
-
-fn helper_kernel_signal(pid_s: &str, sig_s: &str, group_s: &str, caller: Caller) -> Result<()> {
-    let pid = parse_u32_decimal(pid_s, "pid")?;
-    if pid <= 1 || pid > i32::MAX as u32 {
-        bail!("kernel-signal pid 非法");
-    }
-    let sig = match sig_s {
-        "15" => libc::SIGTERM,
-        "9" => libc::SIGKILL,
-        _ => bail!("kernel-signal 仅允许 SIGTERM/SIGKILL"),
-    };
-    let group = match group_s {
-        "0" => false,
-        "1" => true,
-        _ => bail!("kernel-signal group 非法"),
-    };
-    let mut allowed: Vec<(u32, u32)> = Vec::new();
-    for kt in ["xray", "singbox", "snell", "mieru"] {
-        if let Ok((uid, gid)) = crate::kernel::kernel_identity_for_helper(kt) {
-            if uid != 0 && gid != 0 && uid != caller.uid && !allowed.contains(&(uid, gid)) {
-                allowed.push((uid, gid));
-            }
-        }
-    }
-    // Under ProtectProc=invisible the helper (without CAP_SYS_PTRACE)
-    // cannot read /proc/<kernel-pid>/status for another uid. Instead
-    // fork a completely unprivileged probe per candidate kernel uid
-    // and ask the kernel itself whether that uid may signal the
-    // target: kill(pid, 0) succeeds only when the target's real or
-    // saved uid matches (or a capability the probe no longer has).
-    let mut authorized = false;
-    for (uid, gid) in &allowed {
-        if probe_kill_permission(pid as i32, *uid, *gid) {
-            authorized = true;
-            break;
-        }
-    }
-    if !authorized {
-        bail!("kernel-signal 目标不是受管内核进程");
-    }
-    let target = if group { -(pid as i32) } else { pid as i32 };
-    let rc = unsafe { libc::kill(target, sig) };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(());
-        }
-        return Err(err).context("kernel-signal 失败");
-    }
-    Ok(())
-}
-
-/// Fork a child with all capabilities dropped and uid/gid set to
-/// `uid`, then test `kill(pid, 0)`. The kernel's normal signal
-/// permission check authorizes only if the target's real/saved uid
-/// belongs to that candidate kernel identity.
-fn probe_kill_permission(pid: i32, uid: u32, gid: u32) -> bool {
-    let child = unsafe { libc::fork() };
-    if child < 0 {
-        return false;
-    }
-    if child == 0 {
-        let ok = unsafe {
-            // Helper_main already cleared supplementary groups.
-            libc::setresgid(gid, gid, gid) == 0
-                && libc::setresuid(uid, uid, uid) == 0
-                && libc::kill(pid, 0) == 0
-        };
-        unsafe { libc::_exit(if ok { 0 } else { 1 }) };
-    }
-    let mut status: libc::c_int = 0;
-    loop {
-        let rc = unsafe { libc::waitpid(child, &mut status, 0) };
-        if rc == child {
-            return libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
-        }
-        if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
-        }
-        return false;
-    }
+    run_persist_stream(prefix, &args[1], &args[2], source_file, "daemon")
 }
 
 fn kernel_env_allowed(key: &str, value: &str) -> bool {
@@ -1773,9 +1136,13 @@ mod tests {
     }
 
     #[test]
-    fn transient_run_args_declare_helper_caps() {
+    fn transient_run_args_declare_root_op_caps() {
         for wait in [true, false] {
-            let args = transient_run_args("flyx-kernel-perm-singbox-1", wait);
+            let args = transient_run_args_with_caps(
+                "flyx-kernel-perm-singbox-1",
+                wait,
+                DEFAULT_HELPER_CAPS,
+            );
             assert!(args.iter().any(|a| a
                 == "--property=CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL"));
             assert!(args.iter().any(|a| a == "--property=NoNewPrivileges=no"));
@@ -1815,12 +1182,7 @@ mod tests {
     }
 
     #[test]
-    fn normal_agent_mode_refuses_helper_path_or_setuid_elevation() {
-        assert!(!normal_agent_mode_allowed(
-            Some(Path::new(ROOT_HELPER_PATH)),
-            1000,
-            1000
-        ));
+    fn normal_agent_mode_refuses_daemon_path_or_setuid_elevation() {
         assert!(!normal_agent_mode_allowed(
             Some(Path::new(crate::root_daemon::ROOT_DAEMON_PATH)),
             0,
@@ -1974,18 +1336,6 @@ mod tests {
     }
 
     #[test]
-    fn probe_kill_permission_uses_normal_kernel_rules() {
-        let pid = std::process::id() as i32;
-        let uid = unsafe { libc::getuid() };
-        let gid = unsafe { libc::getgid() };
-        assert!(probe_kill_permission(pid, uid, gid));
-        // A uid the test runner cannot assume (and is not its own)
-        // is rejected without needing /proc visibility.
-        let other = if uid == 65534 { 65533 } else { 65534 };
-        assert!(!probe_kill_permission(pid, other, other));
-    }
-
-    #[test]
     fn kernel_env_allowlist_blocks_loader_injection() {
         assert!(kernel_env_allowed("PATH", "/usr/bin"));
         assert!(kernel_env_allowed("MITA_CONFIG_JSON_FILE", "config.json"));
@@ -1994,40 +1344,6 @@ mod tests {
         }
         assert!(!kernel_env_allowed("HOME", "/tmp\nEVIL=1"));
         assert!(!kernel_env_allowed("HOME", &"a".repeat(4097)));
-    }
-
-    #[test]
-    fn persist_release_client_args_accept_optional_version() {
-        let h = "a".repeat(64);
-        let base = vec![
-            "/var/lib/flyx-agent/upgrade/flyx-agent".to_string(),
-            AGENT_BIN_PATH.to_string(),
-            h,
-            "/var/lib/flyx-agent/upgrade/sums".to_string(),
-            "/var/lib/flyx-agent/upgrade/sig".to_string(),
-            "/var/lib/flyx-agent/upgrade/bundle".to_string(),
-            "flrx-linux-amd64.tar.gz".to_string(),
-        ];
-        assert!(validate_op_args_client_side(RootOp::PersistRelease, &base).is_ok());
-        let mut with_ver = base.clone();
-        with_ver.push("4.3.41".to_string());
-        assert!(validate_op_args_client_side(RootOp::PersistRelease, &with_ver).is_ok());
-        let mut bad_ver = base.clone();
-        bad_ver.push("v4.3.41".to_string());
-        assert!(validate_op_args_client_side(RootOp::PersistRelease, &bad_ver).is_err());
-        let mut too_many = with_ver.clone();
-        too_many.push("extra".to_string());
-        assert!(validate_op_args_client_side(RootOp::PersistRelease, &too_many).is_err());
-        // Plain persist keeps its exact 3-arg shape.
-        let persist = vec![
-            "/var/lib/flyx-agent/upgrade/flyx-agent".to_string(),
-            AGENT_BIN_PATH.to_string(),
-            "a".repeat(64),
-        ];
-        assert!(validate_op_args_client_side(RootOp::Persist, &persist).is_ok());
-        let mut persist_extra = persist;
-        persist_extra.push("4.3.41".to_string());
-        assert!(validate_op_args_client_side(RootOp::Persist, &persist_extra).is_err());
     }
 
     #[test]
@@ -2048,7 +1364,7 @@ mod tests {
     }
 
     #[test]
-    fn helper_validation_of_ensure_fw_early_requires_template_match() {
+    fn validation_of_ensure_fw_early_requires_template_match() {
         let c = Caller { uid: 999, gid: 999 };
         let content = crate::upgrade::fw_early_unit_content(Path::new("/data/flyx")).unwrap();
         let ok = [

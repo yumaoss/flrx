@@ -264,8 +264,8 @@ if [ "$PANEL_SCHEME" = "ws" ]; then
 fi
 BIN_PATH="/usr/local/bin/flyx-agent"
 HELPER_DIR="/usr/local/lib/flyx"
-# Legacy setuid helper (removed on successful migration) and the new
-# root daemon binary/unit.
+# New root daemon binary/unit; HELPER_PATH is only the legacy filename
+# removed (if present) after the daemon is verified up.
 HELPER_PATH="$HELPER_DIR/flyx-agent-helper"
 ROOTD_PATH="$HELPER_DIR/flyx-agent-rootd"
 ROOTD_UNIT_PATH="/etc/systemd/system/flyx-agent-rootd.service"
@@ -543,7 +543,6 @@ chmod 700 "$BACKUP_DIR"
 HAD_UNIT=0
 HAD_CONFIG=0
 HAD_BINARY=0
-HAD_HELPER=0
 HAD_ROOTD_BIN=0
 HAD_ROOTD_UNIT=0
 HAD_TUNE=0
@@ -553,7 +552,6 @@ MIGRATION_STARTED=0
 if [ -f "$UNIT_PATH" ]; then cp -a "$UNIT_PATH" "$BACKUP_DIR/flyx-agent.service"; HAD_UNIT=1; fi
 if [ -f "$CFG_DIR/config.json" ]; then cp -a "$CFG_DIR/config.json" "$BACKUP_DIR/config.json"; HAD_CONFIG=1; fi
 if [ -f "$BIN_PATH" ]; then cp -a "$BIN_PATH" "$BACKUP_DIR/flyx-agent"; HAD_BINARY=1; fi
-if [ -f "$HELPER_PATH" ]; then cp -a "$HELPER_PATH" "$BACKUP_DIR/flyx-agent-helper"; HAD_HELPER=1; fi
 if [ -f "$ROOTD_PATH" ]; then cp -a "$ROOTD_PATH" "$BACKUP_DIR/flyx-agent-rootd"; HAD_ROOTD_BIN=1; fi
 if [ -f "$ROOTD_UNIT_PATH" ]; then cp -a "$ROOTD_UNIT_PATH" "$BACKUP_DIR/flyx-agent-rootd.service"; HAD_ROOTD_UNIT=1; fi
 if [ -f "$TUNE_PATH" ]; then cp -a "$TUNE_PATH" "$BACKUP_DIR/99-zz-flyx-tune.conf"; HAD_TUNE=1; fi
@@ -566,14 +564,6 @@ rollback_install() {
   systemctl stop flyx-agent >/dev/null 2>&1
   systemctl stop flyx-agent-rootd >/dev/null 2>&1
   if [ "$HAD_BINARY" = 1 ]; then cp -a "$BACKUP_DIR/flyx-agent" "$BIN_PATH"; else rm -f "$BIN_PATH"; fi
-  if [ "$HAD_HELPER" = 1 ]; then
-    mkdir -p "$HELPER_DIR"
-    cp -a "$BACKUP_DIR/flyx-agent-helper" "$HELPER_PATH"
-    chown root:flyx-agent "$HELPER_PATH" 2>/dev/null || true
-    chmod 4750 "$HELPER_PATH" 2>/dev/null || true
-  else
-    rm -f "$HELPER_PATH"
-  fi
   if [ "$HAD_ROOTD_BIN" = 1 ]; then
     mkdir -p "$HELPER_DIR"
     cp -a "$BACKUP_DIR/flyx-agent-rootd" "$ROOTD_PATH"
@@ -637,7 +627,7 @@ fi
 
 # Install the root daemon binary (root-only 0700, not setuid). The
 # agent unit keeps NoNewPrivileges=yes and talks to the daemon over a
-# 0660 Unix socket; the legacy setuid helper is removed after verify.
+# 0660 Unix socket.
 install -d -m 0755 -o root -g root "$HELPER_DIR"
 _rootd_tmp="$(mktemp "$HELPER_DIR/.flyx-agent-rootd.XXXXXX")" || exit 1
 if ! ( cp "$BIN_PATH" "$_rootd_tmp" && chown root:root "$_rootd_tmp" && chmod 0700 "$_rootd_tmp" && mv -f "$_rootd_tmp" "$ROOTD_PATH" ); then
@@ -794,10 +784,10 @@ if [ "$VERIFY_OK" != 1 ]; then
   echo "或旧内核的 SystemCallFilter 兼容问题（可临时注释 unit 中的 SystemCallFilter 行验证）。" >&2
   exit 1
 fi
-# Migration complete: remove the legacy setuid helper now that the
-# daemon is verified up and the agent no longer has privilege to use it.
+# Remove any leftover legacy setuid helper now that the root daemon is
+# verified up (the agent has no code path that invokes it anymore).
 if [ -e "$HELPER_PATH" ] || [ -L "$HELPER_PATH" ]; then
   rm -f "$HELPER_PATH"
-  echo "已移除旧 setuid helper: $HELPER_PATH"
+  echo "已移除旧 setuid helper 文件: $HELPER_PATH"
 fi
 echo "flyx-agent 已启动（以 flyx-agent 用户运行，root daemon 代理特权操作，NoNewPrivileges=yes）"

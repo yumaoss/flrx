@@ -41,8 +41,7 @@ TimeoutStopSec=15
 # Unix socket. This unit holds NO CAP_NET_ADMIN, NO CAP_NET_RAW and no
 # identity/ownership/DAC/kill capabilities, and keeps
 # NoNewPrivileges=yes, so a compromised agent cannot directly alter
-# host firewall/routing/sysctls, setuid(0) or execute setuid binaries
-# (including the legacy helper, which installers remove).
+# host firewall/routing/sysctls, setuid(0) or execute setuid binaries.
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 

@@ -366,7 +366,7 @@ impl FirewallManager {
                 (firewalld_installed && systemd_unit_active("firewalld")) || has_firewalld_table;
 
             let is_root = unsafe { libc::geteuid() } == 0;
-            let can_takeover = is_root || crate::root_helper::root_helper_available();
+            let can_takeover = is_root || crate::root_daemon::socket_available();
             // A failed early-restore unit means the boot window
             // before the agent started was fail-open; surface it
             // until the operator resets the unit state.

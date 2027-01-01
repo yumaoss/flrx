@@ -86,8 +86,8 @@ pub(crate) fn kernel_type_supported(ktype: &str) -> bool {
     SUPPORTED_KERNELS.contains(&ktype)
 }
 
-/// Resolve the dedicated kernel UID/GID inside the setuid helper.
-/// The helper derives this itself from `/etc/passwd`/`/etc/group`
+/// Resolve the dedicated kernel UID/GID inside the root daemon.
+/// The daemon derives this itself from `/etc/passwd`/`/etc/group`
 /// rather than trusting a uid/gid pair supplied on the command line.
 pub(crate) fn kernel_identity_for_helper(ktype: &str) -> Result<(u32, u32)> {
     #[cfg(target_os = "linux")]
@@ -398,11 +398,10 @@ mod kernel_privs {
         ids: Option<(u32, u32)>,
         allow_as_agent: bool,
     ) -> IdentityDecision {
-        // M7 deployment: unprivileged agent user with ambient
-        // CAP_SETUID/SETGID (legacy unit) or the setuid root helper
-        // can still drop each kernel to its own uid. Without either
-        // mechanism this is fail-closed: only an explicit operator
-        // opt-in may fall back to the shared agent identity.
+        // M7 deployment: the root daemon can drop each kernel to its
+        // own uid. Without that mechanism this is fail-closed: only an
+        // explicit operator opt-in may fall back to the shared agent
+        // identity.
         if euid != 0 && !(caps_ok && ids.is_some()) {
             return if allow_as_agent {
                 IdentityDecision::AsAgent
@@ -524,14 +523,11 @@ mod kernel_privs {
         let caps = effective_caps().unwrap_or(0);
         let needed = (1u64 << 6) | (1u64 << 7) | (1u64 << CAP_NET_BIND_SERVICE);
         let local_caps_ok = caps & needed == needed;
-        // The root daemon (preferred, NoNewPrivileges=yes main unit) or
-        // legacy setuid helper carries CAP_SETUID/CAP_SETGID on the
-        // agent's behalf. A root agent with a restricted bounding set
-        // still needs its own local caps.
-        let helper_ok = euid != 0
-            && (crate::root_daemon::socket_available()
-                || crate::root_helper::setuid_helper_available());
-        let caps_ok = local_caps_ok || helper_ok;
+        // The root daemon carries CAP_SETUID/CAP_SETGID on the agent's
+        // behalf. A root agent with a restricted bounding set still
+        // needs its own local caps.
+        let daemon_ok = euid != 0 && crate::root_daemon::socket_available();
+        let caps_ok = local_caps_ok || daemon_ok;
         let ids = identity_for(ktype);
         match decide_identity(euid, caps_ok, ids, allow_kernel_as_agent()) {
             IdentityDecision::Drop(uid, gid) => Ok(Some((uid, gid))),
@@ -545,8 +541,8 @@ mod kernel_privs {
                 Ok(None)
             }
             IdentityDecision::Refuse => bail!(
-                "内核 {ktype} 拒绝启动：无法降级到独立内核用户（需要 {} 与可用的每内核 uid/gid，或兼容的旧版 CAP_SETUID/CAP_SETGID 配置）。请重新运行安装脚本部署 setuid root helper，或显式设置 FLYX_ALLOW_KERNEL_AS_AGENT=1（不推荐）",
-                crate::root_helper::ROOT_HELPER_PATH
+                "内核 {ktype} 拒绝启动：无法降级到独立内核用户（需要 root daemon socket {} 与可用的每内核 uid/gid）。请检查 flyx-agent-rootd.service 或重新运行安装脚本；或显式设置 FLYX_ALLOW_KERNEL_AS_AGENT=1（不推荐）",
+                crate::root_daemon::ROOT_DAEMON_SOCKET
             ),
         }
     }
@@ -765,10 +761,8 @@ mod kernel_privs {
     }
 
     /// Spawn a kernel/check/probe child. Transport selection:
-    ///  * local direct drop when the agent is root or carries the
-    ///    legacy SETUID/SETGID/NET_BIND ambient caps;
-    ///  * root daemon (preferred, NNP=yes main unit);
-    ///  * legacy setuid helper (old units being migrated).
+    ///  * root daemon (shipped unprivileged agent unit);
+    ///  * local direct drop only when the whole agent runs as root.
     pub async fn spawn_child(
         ktype: &str,
         exe: &Path,
@@ -780,61 +774,35 @@ mod kernel_privs {
         capture_stderr: bool,
     ) -> Result<KernelChild> {
         let euid = unsafe { libc::geteuid() };
-        let caps = effective_caps().unwrap_or(0);
-        let needed = (1u64 << 6) | (1u64 << 7) | (1u64 << CAP_NET_BIND_SERVICE);
-        let local_drop = euid == 0 || caps & needed == needed;
-        if ids.is_some() && !local_drop {
-            if crate::root_daemon::socket_available() {
-                let req = crate::root_helper::KernelExecRequest {
-                    ktype: ktype.to_string(),
-                    cwd: cwd
-                        .to_str()
-                        .ok_or_else(|| anyhow::anyhow!("内核工作目录不是 UTF-8: {}", cwd.display()))?
-                        .to_string(),
-                    exe: exe
-                        .to_str()
-                        .ok_or_else(|| anyhow::anyhow!("内核二进制路径不是 UTF-8: {}", exe.display()))?
-                        .to_string(),
-                    args: args.to_vec(),
-                    env: env
-                        .iter()
-                        .map(|(k, v)| [k.clone(), v.clone()])
-                        .collect(),
-                };
-                let raw = tokio::task::spawn_blocking(move || {
-                    crate::root_daemon::spawn_kernel_raw(req, capture_stdout, capture_stderr)
-                })
-                .await
-                .context("root daemon 启动任务异常")??;
-                return KernelChild::from_remote(raw);
+        if ids.is_some() && euid != 0 {
+            if !crate::root_daemon::socket_available() {
+                bail!(
+                    "无法降级到独立内核用户：root daemon socket 不可用（{}）；请检查 flyx-agent-rootd.service 或重新运行安装脚本",
+                    crate::root_daemon::ROOT_DAEMON_SOCKET
+                );
             }
-            if crate::root_helper::setuid_helper_available() {
-                let payload = serde_json::json!({
-                    "ktype": ktype,
-                    "cwd": cwd.to_str().ok_or_else(|| anyhow::anyhow!("内核工作目录不是 UTF-8: {}", cwd.display()))?,
-                    "exe": exe.to_str().ok_or_else(|| anyhow::anyhow!("内核二进制路径不是 UTF-8: {}", exe.display()))?,
-                    "args": args,
-                    "env": env.iter().map(|(k, v)| [k.clone(), v.clone()]).collect::<Vec<_>>(),
-                })
-                .to_string();
-                let mut cmd = Command::new(crate::root_helper::ROOT_HELPER_PATH);
-                cmd.arg(crate::root_helper::HELPER_FLAG)
-                    .arg("kernel-exec")
-                    .arg(payload)
-                    .env_clear()
-                    .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-                    .stdin(Stdio::null())
-                    .stdout(if capture_stdout { Stdio::piped() } else { Stdio::null() })
-                    .stderr(if capture_stderr { Stdio::piped() } else { Stdio::null() })
-                    .kill_on_drop(true);
-                let child = cmd.spawn().context("启动 setuid root helper 失败")?;
-                return Ok(KernelChild::from_local(child));
-            }
-            bail!(
-                "无法降级到独立内核用户：root daemon 不可用且 setuid helper 缺失/无权限（{} / {}）",
-                crate::root_daemon::ROOT_DAEMON_SOCKET,
-                crate::root_helper::ROOT_HELPER_PATH
-            );
+            let req = crate::root_helper::KernelExecRequest {
+                ktype: ktype.to_string(),
+                cwd: cwd
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("内核工作目录不是 UTF-8: {}", cwd.display()))?
+                    .to_string(),
+                exe: exe
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("内核二进制路径不是 UTF-8: {}", exe.display()))?
+                    .to_string(),
+                args: args.to_vec(),
+                env: env
+                    .iter()
+                    .map(|(k, v)| [k.clone(), v.clone()])
+                    .collect(),
+            };
+            let raw = tokio::task::spawn_blocking(move || {
+                crate::root_daemon::spawn_kernel_raw(req, capture_stdout, capture_stderr)
+            })
+            .await
+            .context("root daemon 启动任务异常")??;
+            return KernelChild::from_remote(raw);
         }
         let mut cmd = Command::new(exe);
         cmd.args(args).env_clear();
@@ -851,29 +819,19 @@ mod kernel_privs {
         Ok(KernelChild::from_local(child))
     }
 
-    /// Signal a kernel process/process-group. A direct kill is tried
-    /// first (root, legacy CAP_KILL, or same-uid AsAgent); when that
-    /// returns EPERM under the new unprivileged unit, delegate to the
-    /// setuid helper's narrowly validated `kernel-signal` op.
+    /// Signal a locally spawned kernel process/process-group. Daemon-spawned
+    /// children use the control socket (`RemoteChild::signal`), so this
+    /// path only handles root-run local children or same-uid AsAgent ones.
     pub fn signal_pid(pid: u32, sig: i32, group: bool) -> std::io::Result<()> {
         if pid == 0 || pid > i32::MAX as u32 {
             return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
         }
         let target = if group { -(pid as i32) } else { pid as i32 };
-        let rc = unsafe { libc::kill(target, sig) };
-        if rc == 0 {
-            return Ok(());
+        if unsafe { libc::kill(target, sig) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
         }
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::EPERM)
-            && crate::root_helper::setuid_helper_available()
-        {
-            crate::root_helper::kernel_signal(pid, sig, group).map_err(|e| {
-                std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
-            })?;
-            return Ok(());
-        }
-        Err(err)
     }
 
     pub fn configure_child(cmd: &mut Command, ids: Option<(u32, u32)>) {
@@ -1079,8 +1037,8 @@ mod kernel_privs_tests {
     #[test]
     fn identity_decision_matrix_fail_closed() {
         // Fail closed: an unprivileged agent with no drop mechanism
-        // (no helper and no SETUID/SETGID caps) refuses by default;
-        // only the explicit operator opt-in runs as the agent uid.
+        // (no root daemon socket) refuses by default; only the explicit
+        // operator opt-in runs as the agent uid.
         assert_eq!(
             decide_identity(1000, false, None, false),
             IdentityDecision::Refuse
@@ -2549,7 +2507,7 @@ impl KernelManager {
                 &staged_extras,
                 &staged_configs,
             )?;
-            // Same permission shaping as start (incl. root-helper
+            // Same permission shaping as start (incl. root daemon
             // repair), so the kernel uid can read staged files and
             // the acme/mita writable dirs exist. This only
             // normalizes modes/ownership; the old process keeps
@@ -4290,7 +4248,7 @@ fn kernel_repair_plan(ids: Option<(u32, u32)>, euid: u32, egid: u32) -> KernelRe
 /// messages (kernel-owned-but-too-wide carries no io error).
 /// EROFS counts too: under ProtectSystem=strict a missing
 /// `/run/mita` cannot be created inside the agent's mount
-/// namespace, but the root helper (outside it) can pre-create it.
+/// namespace, but the root daemon (outside it) can pre-create it.
 /// Symlink/tampering refusals must never trigger a root chown.
 fn is_permission_failure(err: &anyhow::Error) -> bool {
     for cause in err.chain() {
@@ -4320,7 +4278,7 @@ fn is_permission_failure(err: &anyhow::Error) -> bool {
 /// Fixed-path gate for the root repair: only
 /// `<data_dir>/kernels/<whitelisted-type>`, absolute, no traversal,
 /// and neither the kernel dir nor its `kernels` parent may be a
-/// symlink. Anything else is refused before a root helper is even
+/// symlink. Anything else is refused before a root daemon is even
 /// spawned (the script re-checks all of this as root).
 fn validate_kernel_dir_for_repair(dir: &Path, kernel_type: &str) -> Result<()> {
     if !SUPPORTED_KERNELS.contains(&kernel_type) {
@@ -4550,7 +4508,7 @@ fn kernel_root_fix_command(dir: &Path, plan: &KernelRepairPlan) -> String {
     )
 }
 
-/// Repair a kernel dir tree via the shared root helper. Path and
+/// Repair a kernel dir tree via the shared root daemon. Path and
 /// ids are derived locally (fixed layout + process/kernel identity)
 /// and passed as argv; nothing comes from the panel.
 fn repair_kernel_dir_permissions(
@@ -4645,7 +4603,7 @@ where
                             kernel = %kernel_type,
                             dir = %dir.display(),
                             attempt = attempt + 1,
-                            "kernel dir permissions auto-repaired via root helper; retrying start"
+                            "kernel dir permissions auto-repaired via root daemon; retrying start"
                         );
                     }
                     Err(helper) => {
@@ -5941,7 +5899,7 @@ async fn start_kernel_processes(k: &mut SupervisedKernel) -> Result<()> {
     let kernel_ids = kernel_privs::process_ids(&k.kernel_type)?;
     // Permission-shaped preparation failures (root-era ownership /
     // over-wide modes the non-root agent cannot chown back) are
-    // auto-repaired once via the root helper, then retried. Run this
+    // auto-repaired once via the root daemon, then retried. Run this
     // BEFORE probing `sing-box version` under `kernel_ids`, otherwise
     // fresh 0700 kernel dirs fail with EACCES and falsely strip v2ray_api.
     prepare_with_root_repair(&k.dir, &k.kernel_type, kernel_ids, || {
@@ -7854,9 +7812,8 @@ mod tests {
             // the AsAgent path is what this exercises.
             return;
         }
-        // Unprivileged test runners have neither the setuid helper
-        // nor ambient CAP_SETUID, so explicitly opt in to the
-        // AsAgent path that this test exercises.
+        // Unprivileged test runners have no root daemon socket, so
+        // explicitly opt in to the AsAgent path this test exercises.
         std::env::set_var("FLYX_ALLOW_KERNEL_AS_AGENT", "1");
         let data = staged_test_dir("apply");
         let kdir = data.join("kernels").join("xray");
@@ -8137,7 +8094,7 @@ mod tests {
             .context("chown 内核路径失败: /var/lib/flyx-agent/kernels/singbox");
         assert!(is_permission_failure(&eperm));
         // EROFS: missing /run/mita under ProtectSystem=strict —
-        // the root helper outside the namespace can pre-create it.
+        // the root daemon outside the namespace can pre-create it.
         let erofs = anyhow::anyhow!(std::io::Error::from_raw_os_error(30))
             .context("创建目录失败: /run/mita");
         assert!(is_permission_failure(&erofs));
@@ -8494,7 +8451,7 @@ mod tests {
 
     #[test]
     fn prepare_with_root_repair_skips_non_permission_errors() {
-        // Symlink refusal must not reach the root helper: the error
+        // Symlink refusal must not reach the root daemon: the error
         // comes back untouched (no 自动修复 wording appended).
         let err = prepare_with_root_repair(
             Path::new("/var/lib/flyx-agent/kernels/singbox"),

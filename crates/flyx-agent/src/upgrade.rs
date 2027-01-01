@@ -30,24 +30,20 @@
 //! `NoNewPrivileges=yes` and no identity capabilities, so
 //! `/usr/local/bin` is read-only inside the namespace. The verified
 //! binary is staged under `<data_dir>/upgrade/` and handed to the root
-//! daemon (or legacy setuid helper) through the fixed `persist`
-//! opcode and path, with the binary streamed to the transient root
-//! script over stdin so an agent-writable path cannot be symlink-raced; the
-//! script re-verifies SHA-256 and atomically installs it over the
-//! install path keeping a `.bak` for rollback; the service restart
-//! then runs the new binary persistently. Only when that privileged
-//! path is unavailable (no systemd-run / no root daemon and no helper)
-//! does the agent fall back to exec'ing the
-//! staged binary, with a response message saying plainly that a
-//! service restart would revert until an operator installs it in place.
-//! The privileged counterpart is refreshed by the `persist-release`
-//! opcode: the root daemon (or legacy setuid helper) independently
-//! verifies the signed checksums, archive hash and archive-inner
-//! binary hash before installing the same verified bytes to both the
-//! main binary and `/usr/local/lib/flyx/flyx-agent-rootd` (0700, or
-//! the legacy helper 4750). Older helpers without that opcode fall
-//! back to main-binary-only persist (with a warning), so a one-time
-//! installer rerun is needed when migrating from them. The rootd
+//! daemon through the fixed `persist` opcode and path, with the binary
+//! streamed to the transient root script over stdin so an agent-writable
+//! path cannot be symlink-raced; the script re-verifies SHA-256 and
+//! atomically installs it over the install path keeping a `.bak` for
+//! rollback; the service restart then runs the new binary persistently.
+//! Only when that privileged path is unavailable (no systemd-run / no
+//! root daemon) does the agent fall back to exec'ing the staged binary,
+//! with a response message saying plainly that a service restart would
+//! revert until an operator installs it in place. The privileged
+//! counterpart is refreshed by the `persist-release` opcode: the root
+//! daemon independently verifies the signed checksums, archive hash and
+//! archive-inner binary hash before installing the same verified bytes
+//! to both the main binary and `/usr/local/lib/flyx/flyx-agent-rootd`
+//! (0700), backing up the prior copy for watchdog rollback. The rootd
 //! service has `PartOf=flyx-agent.service`, so the agent restart also
 //! reloads the refreshed daemon.
 
@@ -128,7 +124,7 @@ fn data_dir() -> PathBuf {
 /// ever replaced the binary on self-upgrade, so they never
 /// got early-boot protection and nothing told the operator
 /// (FW-08): every successful upgrade now (re)installs and
-/// enables it via the root helper, and the firewall probe
+/// enables it via the root daemon, and the firewall probe
 /// warns while it is missing/disabled on a confirmed node.
 /// The upgrade-time install alone lags one version (R-03):
 /// it runs in the *old* process, embedding the old unit
@@ -277,14 +273,13 @@ fn ensure_fw_early_unit_direct(content: &str) -> bool {
 /// successful upgrade install (in-place, persisted, or
 /// staged) and once at agent startup (R-03). Idempotent:
 /// a unit already carrying this build's exact text and
-/// enabled is left untouched, with no root-helper
+/// enabled is left untouched, with no root daemon
 /// round-trip. Failure never fails the upgrade or startup —
 /// but is logged with the operator remedy, and the firewall
 /// probe keeps warning until the unit is present and
-/// enabled. A non-root agent without the ambient CAP_SETUID
-/// the root helper needs cannot install it; that stays a
-/// warning telling the operator to re-run the install
-/// script as root, never a silent skip.
+/// enabled. A non-root agent whose root daemon is unavailable
+/// cannot install it; that stays a warning telling the operator
+/// to re-run the install script as root, never a silent skip.
 fn ensure_fw_early_unit_best_effort() {
     if systemd_unit().is_none() {
         return;
@@ -297,15 +292,14 @@ fn ensure_fw_early_unit_best_effort() {
     let Some(content) = fw_early_unit_content(Path::new(&normalized_dir)) else {
         return;
     };
-    // Already current and enabled: no root helper round-trip.
+    // Already current and enabled: no root daemon round-trip.
     if std::fs::read_to_string(FW_EARLY_UNIT_PATH).is_ok_and(|cur| cur == content)
         && fw_early_unit_enabled()
     {
         return;
     }
-    // Root-form agent: write directly. Its capability-restricted
-    // unit may lack the CAP_SETUID the root helper needs, but
-    // euid 0 can still write the unit and talk to PID 1.
+    // Root-form agent: write directly (euid 0 can write the unit
+    // and talk to PID 1).
     if unsafe { libc::geteuid() } == 0 && ensure_fw_early_unit_direct(&content) {
         info!("flyx-fw-early.service installed/enabled");
         return;
@@ -328,7 +322,7 @@ fn ensure_fw_early_unit_best_effort() {
 /// embedded early unit if it is missing or stale, so a
 /// self-upgrade takes effect for the unit in the same
 /// version instead of lagging one behind. Runs on a
-/// detached thread: the check may wait on the root helper
+/// detached thread: the check may wait on the root daemon
 /// (30s cap), and startup — firewall restore, panel
 /// reconnect, and the upgrade watchdog's health window —
 /// must never block on it. `systemctl enable` does not
@@ -740,8 +734,8 @@ fn copy_capped(reader: &mut impl Read, writer: &mut impl Write, cap: u64) -> Res
 
 /// Files proving an upgrade candidate came from a signed release
 /// archive. They live in the agent-owned data dir and are passed to
-/// the root daemon/helper's persist-release op, which independently
-/// verifies the signature, archive hash and inner binary hash.
+/// the root daemon's persist-release op, which independently verifies
+/// the signature, archive hash and inner binary hash.
 struct ReleaseProof {
     asset: String,
     sums: PathBuf,
@@ -1102,7 +1096,7 @@ fn smoke_test_binary(path: &Path, expected: Option<&str>) -> Result<()> {
     // its /tmp is private, so the daemon copies the candidate into its
     // own nobody-executable temp dir, runs `--version` with a timeout
     // and returns the capped output.
-    if unsafe { libc::geteuid() } != 0 && crate::root_daemon::socket_available() {
+    if crate::root_daemon::socket_available() {
         let smoke_copy = stage_copy(path, &staging_dir(), ".smoke-", MAX_BACKUP_BYTES)
             .context("暂存冒烟测试候选二进制失败")?;
         let text = crate::root_daemon::smoke_run(smoke_copy.path())?;
@@ -1116,17 +1110,18 @@ fn smoke_test_binary(path: &Path, expected: Option<&str>) -> Result<()> {
         }
         return Ok(());
     }
-    // The candidate is untrusted until installed: run it dropped to
-    // nobody with all capabilities cleared, NO_NEW_PRIVS, cleared
-    // environment and rlimits, so a malicious/poisoned binary cannot
-    // inherit the agent's ambient caps (CAP_SETUID -> root) or read
-    // the agent config. The candidate lives under the agent's 0700
-    // data dir, unreachable by nobody; copy it into a fresh 0711
-    // world-traversable temp dir so nobody can exec it without ever
-    // falling back to running untrusted code as the agent uid.
-    // Fixed /tmp path: the setuid helper validates the staged smoke
-    // directory as /tmp/flyx-smoke-*/candidate-* (the shipped unit's
-    // PrivateTmp gives both processes the same private /tmp).
+    if unsafe { libc::geteuid() } != 0 {
+        bail!(
+            "root daemon socket 不可用（{}），无法在隔离身份下执行 --version 冒烟测试；请检查 flyx-agent-rootd.service 或重新运行安装脚本",
+            crate::root_daemon::ROOT_DAEMON_SOCKET
+        );
+    }
+    // Root-run agent without a daemon (development/root deployment):
+    // run the candidate dropped to nobody with all capabilities cleared,
+    // NO_NEW_PRIVS, cleared environment and rlimits. The candidate lives
+    // under the agent's 0700 data dir, unreachable by nobody; copy it
+    // into a fresh 0711 world-traversable temp dir so nobody can exec it
+    // without ever running untrusted code as root.
     let smoke_dir = PathBuf::from("/tmp").join(format!("flyx-smoke-{}", unique_suffix()));
     std::fs::create_dir(&smoke_dir)
         .with_context(|| format!("创建冒烟测试目录失败: {}", smoke_dir.display()))?;
@@ -1150,21 +1145,8 @@ fn smoke_test_binary(path: &Path, expected: Option<&str>) -> Result<()> {
         crate::privs::harden_std(&mut cmd, mode);
         cmd.spawn()
     };
-    let mut child = if unsafe { libc::geteuid() } != 0
-        && crate::root_helper::setuid_helper_available()
-    {
-        // New unit: the agent has no CAP_KILL. Run the candidate via
-        // the setuid helper's `run-nobody` op, which drops to nobody
-        // and can still kill its child on timeout. Parent can kill the
-        // helper itself because the helper preserves the caller's real
-        // uid (kill permission matches the target's real uid).
-        let mut cmd = crate::root_helper::run_nobody_command(&run_path)?;
-        cmd.spawn()
-            .with_context(|| format!("新版 agent 冒烟测试无法启动: {}", path.display()))?
-    } else {
-        spawn(crate::privs::ChildPrivs::Nobody)
-            .with_context(|| format!("新版 agent 冒烟测试无法启动: {}", path.display()))?
-    };
+    let mut child = spawn(crate::privs::ChildPrivs::Nobody)
+        .with_context(|| format!("新版 agent 冒烟测试无法启动: {}", path.display()))?;
     // Drain both pipes concurrently with a cap so a chatty candidate
     // cannot deadlock on a full pipe buffer or exhaust memory.
     let drain = |pipe: Option<std::process::ChildStdout>| {
@@ -1274,12 +1256,11 @@ restore_file() {
   rm -f "$tmp"
   return 1
 }
-# A signed upgrade also refreshes the privileged counterpart from the
-# same verified bytes (root daemon copy or legacy setuid helper). A
-# rollback must revert that copy too: otherwise restarting the unit
-# (PartOf / After=rootd) starts the broken new privileged binary next
-# to the restored old agent. The persist script writes
-# <dest>.bak before replacing the counterpart.
+# A signed upgrade also refreshes the root daemon copy from the same
+# verified bytes. A rollback must revert that copy too: otherwise
+# restarting the unit (PartOf / After=rootd) starts the broken new
+# privileged binary next to the restored old agent. The persist script
+# writes <dest>.bak before replacing the counterpart.
 restore_one() {
   dest="$1"; owner="$2"; group="$3"; mode="$4"
   ubak="$dest.bak"
@@ -1297,7 +1278,6 @@ restore_one() {
 }
 restore_update_dest() {
   restore_one /usr/local/lib/flyx/flyx-agent-rootd root root 700 || return 1
-  restore_one /usr/local/lib/flyx/flyx-agent-helper root flyx-agent 4750 || return 1
 }
 case "$mode" in
   systemd)
@@ -1374,7 +1354,7 @@ fn normalize_exe_path(exe: &Path) -> PathBuf {
 /// Where a staged upgrade must be persisted to survive a service
 /// restart. Derived only from the running binary's own path (or the
 /// fixed default when running staged); never from panel input.
-/// Returns None for paths we refuse to hand to a root helper:
+/// Returns None for paths we refuse to hand to a root daemon:
 /// relative paths, shell-hostile characters, or a symlinked target.
 fn persist_target(exe: &Path, staging: &Path) -> Option<PathBuf> {
     let exe = normalize_exe_path(exe);
@@ -1411,13 +1391,13 @@ fn persist_target(exe: &Path, staging: &Path) -> Option<PathBuf> {
 /// hash sidecar, then atomically installs 0755 and re-verifies.
 pub(crate) const PERSIST_SCRIPT: &str = r#"
 staged="$1"; target="$2"; expected="$3"; update_kind="${4:-no}"
-helper_tmp=""
+update_tmp=""
 update_bak_tmp=""
-cleanup_helper_tmp() {
-  if [ -n "$helper_tmp" ]; then rm -f "$helper_tmp"; fi
+cleanup_tmp() {
+  if [ -n "$update_tmp" ]; then rm -f "$update_tmp"; fi
   if [ -n "$update_bak_tmp" ]; then rm -f "$update_bak_tmp"; fi
 }
-trap cleanup_helper_tmp 0
+trap cleanup_tmp 0
 if [ "$staged" != "stdin" ]; then
   [ -f "$staged" ] && [ ! -L "$staged" ] || exit 10
   actual=$(sha256sum "$staged" 2>/dev/null | awk '{print $1}')
@@ -1433,9 +1413,10 @@ dir=$(dirname "$target")
 # replaces, never follows, a symlink planted at the destination).
 tmp=$(mktemp "$dir/.flyx-agent.install.XXXXXX") || exit 14
 if [ "$staged" = "stdin" ]; then
-  # Setuid-helper path: the verified binary is streamed on stdin,
-  # never named by an agent-writable path, so a symlink/rename
-  # race cannot redirect this root script at a root-only file.
+  # Root daemon path: the verified binary is streamed on stdin via
+  # systemd-run --pipe, never named by an agent-writable path, so a
+  # symlink/rename race cannot redirect this root script at a
+  # root-only file.
   cat > "$tmp" || { rm -f "$tmp"; exit 14; }
 else
   cp "$staged" "$tmp" || { rm -f "$tmp"; exit 14; }
@@ -1443,26 +1424,23 @@ fi
 chmod 755 "$tmp" || { rm -f "$tmp"; exit 15; }
 installed=$(sha256sum "$tmp" 2>/dev/null | awk '{print $1}')
 [ "$installed" = "$expected" ] || { rm -f "$tmp"; exit 16; }
-# Signed-release self-update also refreshes the privileged counterpart
-# from the same verified bytes: legacy setuid helper (root:flyx-agent
-# 4750) or root daemon copy (root:root 0700). The previous copy is
+# Signed-release self-update also refreshes the root daemon copy
+# (root:root 0700) from the same verified bytes. The previous copy is
 # saved to <dest>.bak so the watchdog can roll it back together with
 # the main binary.
-if [ "$update_kind" != "no" ] && [ -n "$update_kind" ]; then
-  case "$update_kind" in
-    helper|yes) update_dest=/usr/local/lib/flyx/flyx-agent-helper; update_owner=root:flyx-agent; update_mode=4750 ;;
-    daemon) update_dest=/usr/local/lib/flyx/flyx-agent-rootd; update_owner=root:root; update_mode=0700 ;;
-    *) rm -f "$tmp"; exit 18 ;;
-  esac
+if [ "$update_kind" = "daemon" ]; then
+  update_dest=/usr/local/lib/flyx/flyx-agent-rootd
+  update_owner=root:root
+  update_mode=0700
   update_dir=$(dirname "$update_dest")
   [ -d "$update_dir" ] && [ ! -L "$update_dir" ] || { rm -f "$tmp"; exit 18; }
   [ ! -L "$update_dest" ] || { rm -f "$tmp"; exit 18; }
-  helper_tmp=$(mktemp "$update_dir/.flyx-update.XXXXXX") || { rm -f "$tmp"; exit 18; }
-  cp "$tmp" "$helper_tmp" || { rm -f "$tmp"; exit 18; }
-  chown "$update_owner" "$helper_tmp" || { rm -f "$tmp"; exit 18; }
-  chmod "$update_mode" "$helper_tmp" || { rm -f "$tmp"; exit 18; }
-  helper_hash=$(sha256sum "$helper_tmp" 2>/dev/null | awk '{print $1}')
-  [ "$helper_hash" = "$expected" ] || { rm -f "$tmp"; exit 18; }
+  update_tmp=$(mktemp "$update_dir/.flyx-update.XXXXXX") || { rm -f "$tmp"; exit 18; }
+  cp "$tmp" "$update_tmp" || { rm -f "$tmp"; exit 18; }
+  chown "$update_owner" "$update_tmp" || { rm -f "$tmp"; exit 18; }
+  chmod "$update_mode" "$update_tmp" || { rm -f "$tmp"; exit 18; }
+  update_hash=$(sha256sum "$update_tmp" 2>/dev/null | awk '{print $1}')
+  [ "$update_hash" = "$expected" ] || { rm -f "$tmp"; exit 18; }
   if [ -f "$update_dest" ]; then
     update_bak_tmp=$(mktemp "$update_dir/.flyx-update-bak.XXXXXX") || { rm -f "$tmp"; exit 18; }
     cp "$update_dest" "$update_bak_tmp" && chmod 600 "$update_bak_tmp" \
@@ -1470,6 +1448,9 @@ if [ "$update_kind" != "no" ] && [ -n "$update_kind" ]; then
       || { rm -f "$update_bak_tmp" "$tmp"; exit 18; }
     update_bak_tmp=""
   fi
+elif [ "$update_kind" != "no" ] && [ -n "$update_kind" ]; then
+  rm -f "$tmp"
+  exit 18
 fi
 if [ -f "$target" ]; then
   bak_tmp=$(mktemp "$dir/.flyx-agent.bak.XXXXXX") || { rm -f "$tmp"; exit 13; }
@@ -1491,9 +1472,9 @@ if [ -f "$target" ]; then
   fi
 fi
 mv -f "$tmp" "$target" || { rm -f "$tmp"; exit 17; }
-if [ -n "$helper_tmp" ]; then
-  mv -f "$helper_tmp" "$update_dest" || exit 18
-  helper_tmp=""
+if [ -n "$update_tmp" ]; then
+  mv -f "$update_tmp" "$update_dest" || exit 18
+  update_tmp=""
 fi
 sync
 exit 0
@@ -1525,11 +1506,10 @@ fn persist_staged_install(staged: &Path, target: &Path) -> Result<PathBuf> {
     Ok(bak_path(target))
 }
 
-/// Persist a signed-release candidate AND refresh the privileged
-/// counterpart (root daemon copy, or legacy setuid helper) from the
-/// same verified bytes. The daemon/helper re-verifies the release
-/// signature/checksums/archive independently before touching either
-/// privileged file.
+/// Persist a signed-release candidate AND refresh the root daemon
+/// copy from the same verified bytes. The daemon re-verifies the
+/// release signature/checksums/archive independently before touching
+/// either privileged file.
 fn persist_release_install(
     staged: &Path,
     target: &Path,
@@ -1537,34 +1517,31 @@ fn persist_release_install(
     version: &str,
 ) -> Result<PathBuf> {
     if systemd_unit().is_none() {
-        bail!("不在 systemd 下运行，无法通过 setuid helper 持久化安装");
+        bail!("不在 systemd 下运行，无法通过 root daemon 持久化安装");
     }
-    if unsafe { libc::geteuid() } == 0
-        || !(crate::root_daemon::socket_available()
-            || crate::root_helper::setuid_helper_available())
-    {
-        bail!("root daemon / setuid helper 不可用，无法执行签名特权组件自更新");
+    if !crate::root_daemon::socket_available() {
+        bail!(
+            "root daemon socket 不可用（{}），无法执行签名特权组件自更新；请检查 flyx-agent-rootd.service 或重新运行安装脚本",
+            crate::root_daemon::ROOT_DAEMON_SOCKET
+        );
     }
     // Protocol compatibility: only negotiate the declared-version argument
-    // with protocol >= 2 daemons. A legacy daemon (protocol 1) or setuid
-    // helper receives the 7-arg form and enforces the policy from the
-    // verified binary's own --version output instead.
-    let mut send_declared_version = false;
-    if unsafe { libc::geteuid() } != 0 && crate::root_daemon::socket_available() {
-        let peer = crate::root_daemon::check_protocol_compatible()
-            .context("升级前 root daemon 协议兼容检查失败")?;
-        if !peer.legacy
-            && !peer.version.is_empty()
-            && peer.version != crate::config::AGENT_VERSION
-        {
-            warn!(
-                daemon_version = %peer.version,
-                agent_version = crate::config::AGENT_VERSION,
-                "root daemon 与 agent 版本不一致，升级后将同步"
-            );
-        }
-        send_declared_version = peer.protocol >= 2;
+    // with protocol >= 2 daemons. A legacy protocol-1 daemon receives the
+    // 7-arg form and enforces the policy from the verified binary's own
+    // --version output instead.
+    let peer = crate::root_daemon::check_protocol_compatible()
+        .context("升级前 root daemon 协议兼容检查失败")?;
+    if !peer.legacy
+        && !peer.version.is_empty()
+        && peer.version != crate::config::AGENT_VERSION
+    {
+        warn!(
+            daemon_version = %peer.version,
+            agent_version = crate::config::AGENT_VERSION,
+            "root daemon 与 agent 版本不一致，升级后将同步"
+        );
     }
+    let send_declared_version = peer.protocol >= 2;
     let expected = sha256_file(staged)?;
     validate_sha256_hex(&expected)?;
     let mut root_args: Vec<&std::ffi::OsStr> = vec![
@@ -1591,27 +1568,10 @@ fn persist_release_install(
     if installed != expected {
         bail!("持久化后目标哈希不符，拒绝确认升级");
     }
-    // The root daemon path updates the daemon copy; the legacy helper
-    // path updates the old setuid helper instead.
-    let privileged_copy =
-        if unsafe { libc::geteuid() } != 0 && crate::root_daemon::socket_available() {
-            crate::root_daemon::ROOT_DAEMON_PATH
-        } else {
-            crate::root_helper::ROOT_HELPER_PATH
-        };
-    if privileged_copy != crate::root_daemon::ROOT_DAEMON_PATH {
-        // The legacy helper is root:flyx-agent 4750 and readable from
-        // here, so verify its contents locally. The root daemon copy is
-        // root:root 0700 and intentionally unreadable to the agent; the
-        // daemon verified the signed release, re-hashed the copy before
-        // rename, and reported success for the op, which is the
-        // authoritative confirmation for that path.
-        let copy_hash = sha256_file(Path::new(privileged_copy))
-            .with_context(|| format!("读取更新后的特权组件失败: {privileged_copy}"))?;
-        if copy_hash != expected {
-            bail!("特权组件未更新到已验证的新版本: {privileged_copy}");
-        }
-    }
+    // The root daemon copy is root:root 0700 and intentionally unreadable
+    // to the agent; the daemon verified the signed release, re-hashed the
+    // copy before rename, and reported success for the op, which is the
+    // authoritative confirmation.
     Ok(bak_path(target))
 }
 
@@ -1639,7 +1599,7 @@ fn spawn_watchdog(mode: &str, unit: &str, target: &Path, bak: &Path) {
         // sandbox could not restore `.bak` over the read-only
         // binary path, so rollback would silently fail there.
         // script_args[0] is the $0 placeholder the setsid fallback
-        // needs; the root helper supplies its own.
+        // needs; the root daemon supplies its own.
         match spawn_root_op(crate::root_helper::RootOp::Watchdog, "flyx-upgrade-watchdog", &script_args[1..]) {
             Ok(()) => {
                 info!("upgrade watchdog started via systemd-run ({mode})");
@@ -1683,7 +1643,7 @@ fn spawn_watchdog(mode: &str, unit: &str, target: &Path, bak: &Path) {
     }
 }
 
-/// Fixed restart script run via the root helper. NoNewPrivileges=no
+/// Fixed restart script run via the root daemon. NoNewPrivileges=no
 /// on the transient unit is not needed here (no caps requested beyond
 /// the helper default set, and systemctl needs only uid 0).
 pub(crate) const RESTART_SCRIPT: &str = r#"set -eu
@@ -1957,8 +1917,8 @@ pub async fn upgrade_agent_with_options(
     }
     let candidate = extract_agent_binary_file(bundle_guard.path(), &dir)?;
     // Keep the signed checksums/signature/archive alongside the
-    // extracted candidate so the root helper can independently
-    // verify them before refreshing its own setuid copy.
+    // extracted candidate so the root daemon can independently
+    // verify them before refreshing its own root daemon copy.
     let (sums_guard, mut sums_file) = create_unique_file(&dir, ".release-sums-", 0o600)?;
     sums_file
         .write_all(&sums)
@@ -2080,20 +2040,7 @@ fn install_binary_file(
             // for good. No manual install step.
             if let Some(target) = persist_target(&exe, &dir) {
                 let persist_result = match proof {
-                    Some(proof) => match persist_release_install(&staged, &target, proof, &version) {
-                        Ok(bak) => Ok(bak),
-                        Err(e) => {
-                            // A protocol incompatibility is not the legacy
-                            // "helper without persist-release" case: do not
-                            // half-apply the main binary when the privileged
-                            // daemon speaks an incompatible protocol.
-                            if format!("{e:#}").contains("协议兼容") {
-                                return Err(e);
-                            }
-                            warn!(%e, "signed-release helper refresh failed; falling back to main-binary-only persist (re-run install script to refresh helper)");
-                            persist_staged_install(&staged, &target)
-                        }
-                    },
+                    Some(proof) => persist_release_install(&staged, &target, proof, &version),
                     None => persist_staged_install(&staged, &target),
                 };
                 match persist_result {
@@ -2517,7 +2464,7 @@ mod tests {
             persist_target(Path::new("/var/lib/flyx-agent/upgrade/flyx-agent"), staging).unwrap(),
             PathBuf::from(DEFAULT_INSTALL_PATH)
         );
-        // Relative / shell-hostile paths refused for the root helper.
+        // Relative / shell-hostile paths refused for the root daemon.
         assert!(persist_target(Path::new("relative/flyx-agent"), staging).is_none());
         assert!(persist_target(Path::new("/usr/local/bin/flyx agent"), staging).is_none());
         assert!(persist_target(Path::new("/usr/local/bin/$(reboot)"), staging).is_none());
@@ -2570,17 +2517,18 @@ mod tests {
         // Failure exits keep their codes and clean up their temp.
         assert!(PERSIST_SCRIPT.contains("rm -f \"$bak_tmp\" \"$tmp\"; exit 13"));
         assert!(PERSIST_SCRIPT.contains("rm -f \"$tmp\"; exit 14"));
-        // Setuid-helper path streams the candidate on stdin instead
+        // Root daemon path streams the candidate on stdin instead
         // of naming an agent-writable staged path to the root script.
         assert!(PERSIST_SCRIPT.contains("[ \"$staged\" = \"stdin\" ]"));
         assert!(PERSIST_SCRIPT.contains("cat > \"$tmp\""));
-        // Signed-release path refreshes the helper copy from the same
-        // verified bytes with exact root:flyx-agent 4750 ownership.
+        // Signed-release path refreshes only the root daemon copy from
+        // the same verified bytes with exact root:root 0700 ownership.
         assert!(PERSIST_SCRIPT.contains("update_kind=\"${4:-no}\""));
         assert!(PERSIST_SCRIPT.contains("update_dest=/usr/local/lib/flyx/flyx-agent-rootd"));
-        assert!(PERSIST_SCRIPT.contains("chown \"$update_owner\" \"$helper_tmp\""));
-        assert!(PERSIST_SCRIPT.contains("chmod \"$update_mode\" \"$helper_tmp\""));
-        assert!(PERSIST_SCRIPT.contains("mv -f \"$helper_tmp\" \"$update_dest\""));
+        assert!(PERSIST_SCRIPT.contains("chown \"$update_owner\" \"$update_tmp\""));
+        assert!(PERSIST_SCRIPT.contains("chmod \"$update_mode\" \"$update_tmp\""));
+        assert!(PERSIST_SCRIPT.contains("mv -f \"$update_tmp\" \"$update_dest\""));
+        assert!(!PERSIST_SCRIPT.contains("flyx-agent-helper"));
         // The previous privileged copy is backed up next to it so the
         // watchdog can revert both halves together.
         assert!(PERSIST_SCRIPT.contains("mktemp \"$update_dir/.flyx-update-bak.XXXXXX\""));
@@ -2672,13 +2620,12 @@ mod tests {
             .contains("mktemp \"$(dirname \"$target\")/.flyx-agent.rollback.XXXXXX\""));
         assert!(WATCHDOG_SCRIPT.contains("mv -f \"$tmp\" \"$target\""));
         assert!(WATCHDOG_SCRIPT.contains("rm -f \"$tmp\""));
-        // Systemd-mode rollback restores the privileged counterpart
-        // (root daemon or legacy helper) from its .bak as well.
+        // Systemd-mode rollback restores the root daemon copy from its
+        // .bak as well.
         assert!(WATCHDOG_SCRIPT.contains("restore_update_dest"));
         assert!(WATCHDOG_SCRIPT.contains("/usr/local/lib/flyx/flyx-agent-rootd"));
         assert!(WATCHDOG_SCRIPT.contains("root root 700"));
-        assert!(WATCHDOG_SCRIPT.contains("/usr/local/lib/flyx/flyx-agent-helper"));
-        assert!(WATCHDOG_SCRIPT.contains("root flyx-agent 4750"));
+        assert!(!WATCHDOG_SCRIPT.contains("flyx-agent-helper"));
         assert!(WATCHDOG_SCRIPT.contains("[ \"$mode\" = \"systemd\" ]"));
     }
 

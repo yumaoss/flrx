@@ -1,4 +1,4 @@
-//! Privileged root daemon (replaces the setuid helper).
+//! Privileged root daemon.
 //!
 //! Runs as a separate root systemd service and exposes a narrow Unix
 //! socket to the unprivileged `flyx-agent` service. The agent service
@@ -9,9 +9,8 @@
 //! The daemon:
 //!   * verifies the connecting peer uid via SO_PEERCRED (root or
 //!     flyx-agent only), with a 0660 root:flyx-agent socket;
-//!   * maps fixed opcodes to the same compile-time scripts/validators
-//!     used by the helper, rejecting any argument the agent did not
-//!     derive;
+//!   * maps fixed opcodes to compile-time scripts/validators in
+//!     `root_helper.rs`, rejecting any argument the agent did not derive;
 //!   * spawns kernel processes itself (dropping to per-kernel uid/gid
 //!     with bind-only caps + NO_NEW_PRIVS), handing the agent socket
 //!     fds for stdout/stderr, exit status and signals. If the agent
@@ -23,7 +22,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::net::IpAddr;
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::Path;
@@ -1346,13 +1345,8 @@ async fn handle_connection(mut stream: UnixStream) -> Result<()> {
     match req {
         DaemonRequest::Root { op, prefix, args } => {
             let op = RootOp::from_id(&op).ok_or_else(|| anyhow!("未知 root 操作: {op}"))?;
-            let kind = if op == RootOp::PersistRelease {
-                "daemon"
-            } else {
-                ""
-            };
             let result = tokio::task::spawn_blocking(move || {
-                crate::root_helper::execute_root_op(op, &prefix, &args, caller, kind)
+                crate::root_helper::execute_root_op(op, &prefix, &args, caller)
             })
             .await
             .map_err(|e| anyhow!("root op 任务异常: {e}"))?;

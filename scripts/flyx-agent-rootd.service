@@ -17,7 +17,7 @@ TimeoutStopSec=15
 # drop CAP_SETUID from the daemon's effective/permitted sets even
 # though it remains in the bounding set, breaking kernel uid drops.
 # The default service identity is already root:root.
-# NNP still limits exec privilege gains in its systemd-run helper
+# NNP still limits exec privilege gains in its systemd-run client
 # while its bounded caps cover child uid drop, kernel signalling and
 # reading agent-owned 0700 data trees.
 NoNewPrivileges=yes
