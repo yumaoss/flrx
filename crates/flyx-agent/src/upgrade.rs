@@ -435,25 +435,15 @@ pub fn is_downgrade(target: &str, current: &str) -> bool {
     compare_versions(target, current) == Ordering::Less
 }
 /// Agent-side anti-downgrade gate: root must create a non-symlink,
-/// root-owned marker `/etc/flyx-agent/allow-downgrade` on the node.
-/// A compromised panel (or stolen panel credentials) therefore cannot
-/// silently roll agents back to old releases with known bugs.
+/// root-owned, non-group/other-writable marker
+/// `/etc/flyx-agent/allow-downgrade` inside a trusted root-owned
+/// config directory. A compromised panel (or stolen panel credentials)
+/// therefore cannot silently roll agents back to old releases with
+/// known bugs.
 pub(crate) fn allow_downgrade_marker_present() -> bool {
-    let path = Path::new("/etc/flyx-agent/allow-downgrade");
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if meta.uid() != 0 {
-            return false;
-        }
-    }
-    true
+    crate::config::local_policy_file_is_trusted(Path::new(
+        "/etc/flyx-agent/allow-downgrade",
+    ))
 }
 
 /// Extract the version reported by a candidate's `--version` output.

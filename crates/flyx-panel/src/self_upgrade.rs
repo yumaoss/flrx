@@ -1895,24 +1895,43 @@ enum ApplyFailure {
     RolledBack(String),
 }
 
-/// Intentional version rollback requires a root-owned non-symlink
-/// marker file at `/etc/flyx-panel/allow-downgrade`.
-fn allow_downgrade_marker_present() -> bool {
-    let path = Path::new("/etc/flyx-panel/allow-downgrade");
+fn trusted_root_marker_file_metadata(uid: u32, mode: u32, is_file: bool) -> bool {
+    is_file && uid == 0 && mode & 0o022 == 0
+}
+
+fn trusted_root_marker_dir_metadata(uid: u32, mode: u32, is_dir: bool) -> bool {
+    is_dir && uid == 0 && mode & 0o022 == 0
+}
+
+/// Whether `path` is a root-owned, non-group/other-writable regular
+/// file directly inside a root-owned directory that is likewise not
+/// group/other-writable (no symlink at either component).
+fn trusted_root_marker(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Ok(dir_meta) = std::fs::symlink_metadata(parent) else {
+        return false;
+    };
+    if !trusted_root_marker_dir_metadata(
+        dir_meta.uid(),
+        dir_meta.mode(),
+        dir_meta.file_type().is_dir(),
+    ) {
+        return false;
+    }
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if meta.uid() != 0 {
-            return false;
-        }
-    }
-    true
+    trusted_root_marker_file_metadata(meta.uid(), meta.mode(), meta.file_type().is_file())
+}
+
+/// Intentional version rollback requires a root-owned non-symlink
+/// marker file at `/etc/flyx-panel/allow-downgrade` that group/others
+/// cannot write and that sits in a trusted root-owned directory.
+fn allow_downgrade_marker_present() -> bool {
+    trusted_root_marker(Path::new("/etc/flyx-panel/allow-downgrade"))
 }
 
 fn apply_request_inner(
@@ -3600,6 +3619,20 @@ mod tests {
         assert_eq!(parse_result_json(&result.to_json()).unwrap(), result);
         assert!(parse_result_json(&json!({"status": "applying"})).is_none());
         assert!(parse_result_json(&json!({})).is_none());
+    }
+
+    #[test]
+    fn root_marker_trust_requires_root_and_non_writable_path() {
+        assert!(trusted_root_marker_file_metadata(0, 0o100600, true));
+        assert!(trusted_root_marker_file_metadata(0, 0o100644, true));
+        assert!(!trusted_root_marker_file_metadata(1000, 0o100600, true));
+        assert!(!trusted_root_marker_file_metadata(0, 0o100660, true));
+        assert!(!trusted_root_marker_file_metadata(0, 0o100646, true));
+        assert!(!trusted_root_marker_file_metadata(0, 0o100600, false));
+        assert!(trusted_root_marker_dir_metadata(0, 0o40750, true));
+        assert!(!trusted_root_marker_dir_metadata(1000, 0o40750, true));
+        assert!(!trusted_root_marker_dir_metadata(0, 0o40770, true));
+        assert!(!trusted_root_marker_dir_metadata(0, 0o40750, false));
     }
 
     #[test]
