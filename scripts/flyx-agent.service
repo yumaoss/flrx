@@ -11,11 +11,14 @@ Before=network.target
 [Service]
 Type=simple
 # M7: run as a dedicated system user, not root. install-agent.sh creates
-# flyx-agent (and flyx-kernel for the proxy kernels) and migrates ownership
-# of /etc/flyx-agent and /var/lib/flyx-agent from root. Manual migration
-# for an existing root deployment:
+# flyx-agent (and flyx-kernel for the proxy kernels), owns the data dir as
+# flyx-agent, and keeps /etc/flyx-agent root:flyx-agent 0750 with
+# config.json root:flyx-agent 0640 (read-only to the agent). The service
+# never needs to write its config/local-policy directory.
+# Manual migration for an existing root deployment:
 #   useradd --system --no-create-home --shell /usr/sbin/nologin --user-group flyx-agent
-#   find /etc/flyx-agent /var/lib/flyx-agent -path /var/lib/flyx-agent/kernels/singbox/acme -prune -o -exec chown -h flyx-agent:flyx-agent {} +
+#   find /var/lib/flyx-agent -path /var/lib/flyx-agent/kernels/singbox/acme -prune -o -exec chown -h flyx-agent:flyx-agent {} +
+#   chown -h root:flyx-agent /etc/flyx-agent /etc/flyx-agent/config.json && chmod 750 /etc/flyx-agent && chmod 640 /etc/flyx-agent/config.json
 #   systemctl daemon-reload && systemctl restart flyx-agent
 # Prefer re-running the install script (backup/rollback, drop-in
 # check). The recursive chown must exclude kernels/singbox/acme:
@@ -79,7 +82,7 @@ ProtectProc=invisible
 # prefix ignores a missing dir at namespace setup (tmpfs + no
 # tmpfiles run yet) instead of failing the whole service — the
 # agent's root-repair loop pre-creates it then.
-ReadWritePaths=/etc/flyx-agent /var/lib/flyx-agent -/etc/sysctl.d/99-zz-flyx-tune.conf -/etc/sysctl.d/99-flyx-tune.conf -/run/mita
+ReadWritePaths=/var/lib/flyx-agent -/etc/sysctl.d/99-zz-flyx-tune.conf -/etc/sysctl.d/99-flyx-tune.conf -/run/mita
 ReadOnlyPaths=/proc/sys/kernel /proc/sys/fs /proc/sys/vm /proc/sys/net
 PrivateDevices=yes
 ProtectKernelModules=yes

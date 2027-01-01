@@ -423,6 +423,10 @@ impl AgentConfig {
         Ok(format!("{scheme}://{}", self.addr))
     }
 
+    /// Best-effort write used by development/manual runs. In the shipped
+    /// service /etc/flyx-agent/config.json is root-owned read-only, so
+    /// this silently does nothing there (local policy cannot be rewritten
+    /// by the agent).
     pub fn save_if_writable(&self) {
         let fc = FileConfig {
             addr: self.addr.clone(),

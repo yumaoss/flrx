@@ -2602,11 +2602,18 @@ rollback_install() {{
   if [ "$HAD_TUNE" = 1 ]; then cp -a "$BACKUP_DIR/99-zz-flyx-tune.conf" "$TUNE_PATH"; else rm -f "$TUNE_PATH"; fi
   if [ "$HAD_LEGACY_TUNE" = 1 ]; then cp -a "$BACKUP_DIR/99-flyx-tune.conf" "$LEGACY_TUNE_PATH"; else rm -f "$LEGACY_TUNE_PATH"; fi
   if [ "$HAD_UNIT" = 1 ] && grep -q '^User=flyx-agent' "$UNIT_PATH"; then
-    chown_tree_excluding_acme flyx-agent:flyx-agent "$CFG_DIR" "$DATA_DIR"
+    chown_tree_excluding_acme flyx-agent:flyx-agent "$DATA_DIR"
+    chown -h root:flyx-agent "$CFG_DIR"
+    chmod 750 "$CFG_DIR"
+    chown -h root:flyx-agent "$CFG_DIR/config.json"
+    chmod 640 "$CFG_DIR/config.json"
     if [ "$HAD_TUNE" = 1 ]; then chown flyx-agent:flyx-agent "$TUNE_PATH"; fi
     if [ "$HAD_LEGACY_TUNE" = 1 ]; then chown flyx-agent:flyx-agent "$LEGACY_TUNE_PATH"; fi
   else
-    chown_tree_excluding_acme root:root "$CFG_DIR" "$DATA_DIR"
+    chown_tree_excluding_acme root:root "$DATA_DIR"
+    chown -h root:root "$CFG_DIR" "$CFG_DIR/config.json"
+    chmod 700 "$CFG_DIR"
+    chmod 600 "$CFG_DIR/config.json"
     if [ "$HAD_TUNE" = 1 ]; then chown root:root "$TUNE_PATH"; fi
     if [ "$HAD_LEGACY_TUNE" = 1 ]; then chown root:root "$LEGACY_TUNE_PATH"; fi
   fi
@@ -2634,11 +2641,14 @@ MIGRATION_STARTED=1
 # does not write state mid-chown. Kernel dirs/configs are
 # re-chowned for the kernel identity on every kernel start; the
 # recursive chown excludes the sing-box acme store
-# (chown_tree_excluding_acme, same as scripts/install-agent.sh).
+# (chown_tree_excluding_acme, same as scripts/install-agent.sh);
+# /etc/flyx-agent/config.json stays root:flyx-agent 0640 read-only to the
+# agent so local policy/markers cannot be rewritten by a compromised agent.
 if [ "$WAS_ACTIVE" = 1 ]; then systemctl stop flyx-agent; fi
 systemctl stop flyx-agent-rootd >/dev/null 2>&1 || true
 mkdir -p -m 700 "$CFG_DIR" "$DATA_DIR"
-chmod 700 "$CFG_DIR" "$DATA_DIR"
+chmod 750 "$CFG_DIR"
+chmod 700 "$DATA_DIR"
 # The unit narrows ReadWritePaths to the tune files. Merge the
 # legacy 99-flyx-tune.conf and the new 99-zz-flyx-tune.conf by
 # managed-key union (mtime conflict winner, unknown keys
@@ -2710,8 +2720,11 @@ EOF
   fi
   rmdir "$_cfg_tmp_dir" 2>/dev/null || true
 fi
-chown_tree_excluding_acme flyx-agent:flyx-agent "$CFG_DIR" "$DATA_DIR"
-chmod 600 "$CFG_DIR/config.json"
+chown_tree_excluding_acme flyx-agent:flyx-agent "$DATA_DIR"
+chown -h root:flyx-agent "$CFG_DIR"
+chmod 750 "$CFG_DIR"
+chown -h root:flyx-agent "$CFG_DIR/config.json"
+chmod 640 "$CFG_DIR/config.json"
 
 # Install the root daemon binary (root-only 0700, not setuid). The
 # agent keeps NoNewPrivileges=yes and talks to the daemon over a 0660
@@ -4620,7 +4633,7 @@ mod upgrade_tests {
             "SupplementaryGroups=flyx-kernel",
             "AmbientCapabilities=CAP_NET_BIND_SERVICE",
             "CapabilityBoundingSet=CAP_NET_BIND_SERVICE",
-            "ReadWritePaths=/etc/flyx-agent /var/lib/flyx-agent -/etc/sysctl.d/99-zz-flyx-tune.conf -/etc/sysctl.d/99-flyx-tune.conf -/run/mita",
+            "ReadWritePaths=/var/lib/flyx-agent -/etc/sysctl.d/99-zz-flyx-tune.conf -/etc/sysctl.d/99-flyx-tune.conf -/run/mita",
             "ReadOnlyPaths=/proc/sys/kernel /proc/sys/fs /proc/sys/vm /proc/sys/net",
             "NoNewPrivileges=yes",
             "Wants=network-pre.target flyx-agent-rootd.service",
@@ -4670,8 +4683,12 @@ mod upgrade_tests {
             "trap cleanup_backup EXIT",
             // Rollback restores everything and ownership per form.
             "rollback_install()",
-            "chown_tree_excluding_acme root:root \"$CFG_DIR\" \"$DATA_DIR\"",
-            "chown_tree_excluding_acme flyx-agent:flyx-agent \"$CFG_DIR\" \"$DATA_DIR\"",
+            "chown_tree_excluding_acme root:root \"$DATA_DIR\"",
+            "chown_tree_excluding_acme flyx-agent:flyx-agent \"$DATA_DIR\"",
+            "chown -h root:flyx-agent \"$CFG_DIR\"",
+            "chmod 750 \"$CFG_DIR\"",
+            "chown -h root:flyx-agent \"$CFG_DIR/config.json\"",
+            "chmod 640 \"$CFG_DIR/config.json\"",
             // ACME store excluded from every recursive chown.
             "find \"$_dir\" \\( -path \"$DATA_DIR/kernels/singbox/acme\" -o -path \"$DATA_DIR/lost+found\" \\) -prune -o -exec chown -h \"$_owner\" {} +",
             // Drop-ins abort before any mutation.

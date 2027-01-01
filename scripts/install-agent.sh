@@ -586,11 +586,18 @@ rollback_install() {
   if [ "$HAD_TUNE" = 1 ]; then cp -a "$BACKUP_DIR/99-zz-flyx-tune.conf" "$TUNE_PATH"; else rm -f "$TUNE_PATH"; fi
   if [ "$HAD_LEGACY_TUNE" = 1 ]; then cp -a "$BACKUP_DIR/99-flyx-tune.conf" "$LEGACY_TUNE_PATH"; else rm -f "$LEGACY_TUNE_PATH"; fi
   if [ "$HAD_UNIT" = 1 ] && grep -q '^User=flyx-agent' "$UNIT_PATH"; then
-    chown_tree_excluding_acme flyx-agent:flyx-agent "$CFG_DIR" "$DATA_DIR"
+    chown_tree_excluding_acme flyx-agent:flyx-agent "$DATA_DIR"
+    chown -h root:flyx-agent "$CFG_DIR"
+    chmod 750 "$CFG_DIR"
+    chown -h root:flyx-agent "$CFG_DIR/config.json"
+    chmod 640 "$CFG_DIR/config.json"
     if [ "$HAD_TUNE" = 1 ]; then chown flyx-agent:flyx-agent "$TUNE_PATH"; fi
     if [ "$HAD_LEGACY_TUNE" = 1 ]; then chown flyx-agent:flyx-agent "$LEGACY_TUNE_PATH"; fi
   else
-    chown_tree_excluding_acme root:root "$CFG_DIR" "$DATA_DIR"
+    chown_tree_excluding_acme root:root "$DATA_DIR"
+    chown -h root:root "$CFG_DIR" "$CFG_DIR/config.json"
+    chmod 700 "$CFG_DIR"
+    chmod 600 "$CFG_DIR/config.json"
     if [ "$HAD_TUNE" = 1 ]; then chown root:root "$TUNE_PATH"; fi
     if [ "$HAD_LEGACY_TUNE" = 1 ]; then chown root:root "$LEGACY_TUNE_PATH"; fi
   fi
@@ -637,7 +644,8 @@ if ! ( cp "$BIN_PATH" "$_rootd_tmp" && chown root:root "$_rootd_tmp" && chmod 07
 fi
 
 mkdir -p -m 700 "$CFG_DIR" "$DATA_DIR"
-chmod 700 "$CFG_DIR" "$DATA_DIR"
+chmod 750 "$CFG_DIR"
+chmod 700 "$DATA_DIR"
 # The unit narrows ReadWritePaths to the tune files. Merge the
 # legacy 99-flyx-tune.conf and the new 99-zz-flyx-tune.conf by
 # managed-key union (mtime conflict winner, unknown keys
@@ -668,12 +676,16 @@ rm -f "$_tune_merge_tmp"
 touch "$TUNE_PATH" "$LEGACY_TUNE_PATH"
 chown flyx-agent:flyx-agent "$TUNE_PATH" "$LEGACY_TUNE_PATH"
 chmod 600 "$TUNE_PATH" "$LEGACY_TUNE_PATH"
-# Migrate an existing root deployment: everything under the config/data
-# dirs becomes flyx-agent-owned, except the sing-box acme store
-# (kernel-owned; see chown_tree_excluding_acme). Kernel dirs/configs
-# are re-chowned for the kernel identity on every kernel start, so
-# this is safe to repeat (idempotent on re-install).
-chown_tree_excluding_acme flyx-agent:flyx-agent "$CFG_DIR" "$DATA_DIR"
+# Migrate an existing root deployment: the data dir becomes
+# flyx-agent-owned (except the sing-box acme store, kernel-owned; see
+# chown_tree_excluding_acme). /etc/flyx-agent stays root:flyx-agent 0750
+# with config.json root:flyx-agent 0640 so the agent can read it but a
+# compromised agent cannot rewrite local policy or delete root-owned
+# markers. Kernel dirs/configs are re-chowned for the kernel identity on
+# every kernel start, so this is safe to repeat (idempotent on re-install).
+chown_tree_excluding_acme flyx-agent:flyx-agent "$DATA_DIR"
+chown -h root:flyx-agent "$CFG_DIR"
+chmod 750 "$CFG_DIR"
 # Preserve an existing config that already targets this panel and
 # node: local policy fields (allow_private_targets,
 # download_hosts) must survive a migration re-run. Anything else
@@ -718,8 +730,10 @@ EOF
   fi
   rmdir "$_cfg_tmp_dir" 2>/dev/null || true
 fi
-chown -h flyx-agent:flyx-agent /etc/flyx-agent/config.json
-chmod 600 /etc/flyx-agent/config.json
+chown -h root:flyx-agent "$CFG_DIR"
+chmod 750 "$CFG_DIR"
+chown -h root:flyx-agent "$CFG_DIR/config.json"
+chmod 640 "$CFG_DIR/config.json"
 
 install -m 0644 "$SCRIPT_DIR/flyx-agent.service" /etc/systemd/system/flyx-agent.service
 # ReadWritePaths must cover the real (possibly custom) data dir.
