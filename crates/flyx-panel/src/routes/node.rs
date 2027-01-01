@@ -880,7 +880,7 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
         }
     } else if let Some(allow_priv) = private_targets_push {
         if state.ws.is_node_online(id).await {
-            let _ = state
+            match state
                 .ws
                 .send_command(
                     id,
@@ -888,7 +888,17 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
                     json!({ "allowPrivateTargets": allow_priv }),
                     Duration::from_secs(10),
                 )
-                .await;
+                .await
+            {
+                Ok(resp) if !resp.success => teardown_warnings.push(format!(
+                    "节点未能应用内网转发/探测策略（allow_private_targets={allow_priv}）：{}",
+                    resp.message
+                )),
+                Err(e) => teardown_warnings.push(format!(
+                    "节点未能应用内网转发/探测策略（allow_private_targets={allow_priv}）：{e}"
+                )),
+                _ => {}
+            }
             let _ = sync_node_nft_forwards(&state, id).await;
         }
     }

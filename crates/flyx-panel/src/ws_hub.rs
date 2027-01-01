@@ -1649,7 +1649,7 @@ async fn handle_node_ws(
     if panel_allow_private {
         let st_priv = state.clone();
         tokio::spawn(async move {
-            let _ = st_priv
+            match st_priv
                 .ws
                 .send_command(
                     node_id,
@@ -1657,7 +1657,20 @@ async fn handle_node_ws(
                     serde_json::json!({ "allowPrivateTargets": true }),
                     Duration::from_secs(10),
                 )
-                .await;
+                .await
+            {
+                Ok(resp) if !resp.success => tracing::warn!(
+                    node_id,
+                    message = %resp.message,
+                    "agent rejected panel allow_private_targets enable (requires local approval)"
+                ),
+                Err(e) => tracing::warn!(
+                    node_id,
+                    error = %e,
+                    "failed to push panel allow_private_targets enable"
+                ),
+                _ => {}
+            }
         });
     }
 

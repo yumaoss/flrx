@@ -68,11 +68,25 @@ pub struct Cli {
     pub download_hosts: Option<String>,
 }
 
-/// Agent-local private-target policy (M5), set once from config at
-/// startup. Read by probe/nft_forward so a panel request field alone
-/// can never authorize reaching the node's LAN.
+/// Effective runtime private-target policy (M5). Read by probe/nft_forward
+/// so a panel request field alone can never authorize reaching the node's
+/// LAN.
 static ALLOW_PRIVATE_TARGETS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// Local administrator approval for private-target access, loaded from the
+/// agent config/CLI at startup (or a root-owned local marker). The panel may
+/// turn the effective policy OFF at runtime, but may only turn it ON when
+/// this local approval exists — a compromised panel cannot grant itself LAN
+/// access or persist an enable into the agent config.
+static LOCAL_ALLOW_PRIVATE_TARGETS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Root-owned local opt-in marker for private-target access. Created by the
+/// node administrator (e.g. `sudo install -m 600 -o root -g root /dev/null
+/// /etc/flyx-agent/allow-private-targets`) to let the panel enable the
+/// runtime policy without editing config.json.
+const PRIVATE_TARGETS_MARKER_PATH: &str = "/etc/flyx-agent/allow-private-targets";
 
 /// Serializes tests that flip the process-global private-target policy
 /// with probe tests asserting the default-off behavior.
@@ -82,6 +96,12 @@ pub(crate) static POLICY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new
 #[cfg(test)]
 pub(crate) fn reset_allow_private_targets_for_test() {
     ALLOW_PRIVATE_TARGETS.store(false, std::sync::atomic::Ordering::Relaxed);
+    LOCAL_ALLOW_PRIVATE_TARGETS.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn set_local_private_policy_for_test(allow: bool) {
+    LOCAL_ALLOW_PRIVATE_TARGETS.store(allow, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Agent-local proxy-kernel private egress policy, set once from config
@@ -134,24 +154,36 @@ pub fn allow_private_targets() -> bool {
     ALLOW_PRIVATE_TARGETS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Update `allow_private_targets` in-process and persist it atomically into
-/// the active config.json (preserving all other fields including secret and
-/// `allow_kernel_private_egress`).
-pub fn set_allow_private_targets_and_persist(allow: bool) -> anyhow::Result<()> {
-    let path = CONFIG_PATH
-        .get()
-        .cloned()
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH));
-    if path.is_file() {
-        let raw = std::fs::read_to_string(&path)
-            .map_err(|e| anyhow::anyhow!("读取配置文件失败 {}: {e}", path.display()))?;
-        let mut fc: FileConfig = serde_json::from_str(&raw)
-            .map_err(|e| anyhow::anyhow!("解析配置文件失败 {}: {e}", path.display()))?;
-        fc.allow_private_targets = allow;
-        let json = serde_json::to_string_pretty(&fc)
-            .map_err(|e| anyhow::anyhow!("序列化配置文件失败: {e}"))?;
-        write_file_atomic(&path, json.as_bytes())
-            .map_err(|e| anyhow::anyhow!("写入配置文件失败 {}: {e}", path.display()))?;
+fn private_targets_marker_present() -> bool {
+    let path = Path::new(PRIVATE_TARGETS_MARKER_PATH);
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.uid() != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Apply a panel-requested runtime `allow_private_targets` change.
+/// Disabling is always allowed; enabling requires local administrator
+/// approval (config/CLI at startup or the root-owned marker file). Remote
+/// changes are never persisted into config.json.
+pub fn set_allow_private_targets_from_panel(allow: bool) -> anyhow::Result<()> {
+    if allow
+        && !LOCAL_ALLOW_PRIVATE_TARGETS.load(std::sync::atomic::Ordering::Relaxed)
+        && !private_targets_marker_present()
+    {
+        anyhow::bail!(
+            "本地策略 allow_private_targets 未授权：面板不能远程开启内网转发/探测；请由节点管理员在本地 config.json/启动参数开启，或创建 root 所有的 {PRIVATE_TARGETS_MARKER_PATH} 后重试"
+        );
     }
     ALLOW_PRIVATE_TARGETS.store(allow, std::sync::atomic::Ordering::Relaxed);
     Ok(())
@@ -345,6 +377,10 @@ impl AgentConfig {
             cfg.allow_private_targets,
             std::sync::atomic::Ordering::Relaxed,
         );
+        LOCAL_ALLOW_PRIVATE_TARGETS.store(
+            cfg.allow_private_targets,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         ALLOW_KERNEL_PRIVATE_EGRESS.store(
             cfg.allow_kernel_private_egress,
             std::sync::atomic::Ordering::Relaxed,
@@ -532,7 +568,7 @@ pub fn write_file_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{parse_download_hosts, read_secret_file, validate_node_secret, validate_ws_url, write_file_atomic, AgentConfig, Cli};
+    use super::{allow_private_targets, parse_download_hosts, read_secret_file, set_allow_private_targets_from_panel, validate_node_secret, validate_ws_url, write_file_atomic, AgentConfig, Cli};
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -666,6 +702,29 @@ mod tests {
             download_hosts: None,
             secret_file: None,
         }
+    }
+
+    #[test]
+    fn panel_cannot_enable_private_targets_without_local_approval() {
+        let _policy_guard = super::POLICY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        super::reset_allow_private_targets_for_test();
+        assert!(!allow_private_targets());
+        // No local approval: remote enable is refused and changes nothing.
+        assert!(set_allow_private_targets_from_panel(true).is_err());
+        assert!(!allow_private_targets());
+        // Local approval (file/CLI at startup) lets the panel toggle the
+        // runtime policy; disabling is always allowed.
+        super::set_local_private_policy_for_test(true);
+        assert!(set_allow_private_targets_from_panel(true).is_ok());
+        assert!(allow_private_targets());
+        assert!(set_allow_private_targets_from_panel(false).is_ok());
+        assert!(!allow_private_targets());
+        // Remote disable works even without local approval.
+        assert!(set_allow_private_targets_from_panel(false).is_ok());
+        assert!(!allow_private_targets());
+        super::reset_allow_private_targets_for_test();
     }
 
     #[test]

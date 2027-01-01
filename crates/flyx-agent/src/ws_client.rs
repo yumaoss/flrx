@@ -1065,12 +1065,12 @@ async fn dispatch_command(
                     cmd.request_id,
                 );
             };
-            match crate::config::set_allow_private_targets_and_persist(allow) {
+            match crate::config::set_allow_private_targets_from_panel(allow) {
                 Ok(()) => {
                     nft.set_allow_private_targets(allow);
                     info!(
                         allow_private_targets = allow,
-                        "updated allow_private_targets policy via panel request"
+                        "updated allow_private_targets runtime policy via panel request"
                     );
                     ok_resp(
                         "SetAllowPrivateTargetsResponse",
