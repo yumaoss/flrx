@@ -101,6 +101,15 @@ fn parse_id_list(csv: &str) -> Vec<i64> {
 /// One subscription/node-group selector, mirroring `collect_subscription_nodes`:
 /// an inbound is selected when `source_all` is set, its id is listed in
 /// `inbound_ids`, or its (non-zero) `source_id` is listed in `source_ids`.
+#[derive(Clone)]
+struct NodeInboundMeta {
+    id: i64,
+    source_id: i64,
+    protocol: String,
+    name: String,
+    region: String,
+}
+
 struct InboundSelector {
     source_all: bool,
     inbound_ids: HashSet<i64>,
@@ -116,69 +125,103 @@ impl InboundSelector {
         }
     }
 
-    /// `node_inbounds` holds `(inbound_id, source_id)` for the reporting
-    /// node's enabled inbounds.
-    fn matches_node(&self, node_inbounds: &[(i64, i64)]) -> bool {
+    fn matches_inbound(&self, inbound: &NodeInboundMeta) -> bool {
+        if self.source_all {
+            return true;
+        }
+        self.inbound_ids.contains(&inbound.id)
+            || (inbound.source_id != 0 && self.source_ids.contains(&inbound.source_id))
+    }
+
+    /// `node_inbounds` holds metadata for the reporting node's enabled
+    /// inbounds.
+    fn matches_node(&self, node_inbounds: &[NodeInboundMeta]) -> bool {
         if self.source_all {
             return !node_inbounds.is_empty();
         }
-        node_inbounds.iter().any(|(inbound_id, source_id)| {
-            self.inbound_ids.contains(inbound_id)
-                || (*source_id != 0 && self.source_ids.contains(source_id))
-        })
+        node_inbounds.iter().any(|ib| self.matches_inbound(ib))
     }
 }
 
 /// Whether `subscription_id` can legitimately be served by `node_id`, i.e.
 /// the subscription's selector (its node groups when `group_ids` is set,
 /// otherwise its own selector — same precedence as subscription rendering)
-/// selects at least one enabled inbound on that node. A node must only be
-/// able to report user traffic / online IPs for subscriptions it serves;
-/// anything else is cross-tenant tampering and is ignored by the caller.
-/// Note the subscription `options` filters (region/protocol/…) are not
-/// applied here, so this is selector-level attribution.
+/// and metadata filters (regions/protocols/include/exclude, matching the
+/// render-time option pipeline) select at least one enabled inbound on
+/// that node. A node must only be able to report user traffic / online IPs
+/// for subscriptions it serves; anything else is cross-tenant tampering
+/// and is ignored by the caller. Invalid stored options fail closed.
 fn subscription_served_by_node(
     conn: &Connection,
     subscription_id: i64,
-    node_inbounds: &[(i64, i64)],
+    node_inbounds: &[NodeInboundMeta],
 ) -> bool {
     if node_inbounds.is_empty() {
         return false;
     }
-    let row: Option<(i32, String, String, String)> = conn
+    let row: Option<(i32, String, String, String, String)> = conn
         .query_row(
-            "SELECT source_all, inbound_ids, source_ids, group_ids FROM subscription WHERE id = ?1",
+            "SELECT source_all, inbound_ids, source_ids, group_ids, options
+             FROM subscription WHERE id = ?1",
             params![subscription_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()
         .ok()
         .flatten();
-    let Some((source_all, inbound_ids, source_ids, group_ids)) = row else {
+    let Some((source_all, inbound_ids, source_ids, group_ids, options)) = row else {
         return false;
+    };
+    let Ok(sub_opts) = crate::kernel::subscription::parse_validated_options(&options) else {
+        return false;
+    };
+    let sub_allows = |ib: &NodeInboundMeta| {
+        crate::kernel::subscription::options_allow_node_meta(
+            &sub_opts,
+            &ib.region,
+            &ib.name,
+            &ib.protocol,
+        )
     };
 
     let group_ids = parse_id_list(&group_ids);
     if group_ids.is_empty() {
         return InboundSelector::new(source_all != 0, &inbound_ids, &source_ids)
-            .matches_node(node_inbounds);
+            .matches_node(node_inbounds)
+            && node_inbounds.iter().any(|ib| {
+                InboundSelector::new(source_all != 0, &inbound_ids, &source_ids)
+                    .matches_inbound(ib)
+                    && sub_allows(ib)
+            });
     }
     group_ids.iter().any(|gid| {
-        let group: Option<(i32, String, String)> = conn
+        let group: Option<(i32, String, String, String)> = conn
             .query_row(
-                "SELECT source_all, inbound_ids, source_ids FROM node_group WHERE id = ?1",
+                "SELECT source_all, inbound_ids, source_ids, options FROM node_group WHERE id = ?1",
                 params![gid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
             .ok()
             .flatten();
-        match group {
-            Some((g_all, g_ibs, g_srcs)) => {
-                InboundSelector::new(g_all != 0, &g_ibs, &g_srcs).matches_node(node_inbounds)
-            }
-            None => false,
-        }
+        let Some((g_all, g_ibs, g_srcs, g_options)) = group else {
+            return false;
+        };
+        let Ok(group_opts) = crate::kernel::subscription::parse_validated_options(&g_options)
+        else {
+            return false;
+        };
+        let selector = InboundSelector::new(g_all != 0, &g_ibs, &g_srcs);
+        node_inbounds.iter().any(|ib| {
+            selector.matches_inbound(ib)
+                && sub_allows(ib)
+                && crate::kernel::subscription::options_allow_node_meta(
+                    &group_opts,
+                    &ib.region,
+                    &ib.name,
+                    &ib.protocol,
+                )
+        })
     })
 }
 
@@ -262,6 +305,7 @@ fn ingest_kernel_status(state: &AppState, node_id: i64, ks: &KernelStatus) -> bo
         || ks.users.len() > MAX_TELEMETRY_SAMPLES
         || ks.user_ips.len() > MAX_TELEMETRY_SAMPLES
         || ks.epoch.len() > 64
+        || ks.listen_ports.as_ref().is_some_and(|p| p.len() > 1024)
     {
         warn!(
             node_id,
@@ -335,6 +379,32 @@ fn ingest_kernel_status_tx(
             "UPDATE node_kernel SET status = ?1, installed_version = CASE WHEN ?2 != '' THEN ?2 ELSE installed_version END, applied_hash = CASE WHEN ?3 != '' AND (?8 = 0 OR ?9 = 1) THEN ?3 ELSE applied_hash END, last_error = ?4, updated_time = ?5, binary_version = CASE WHEN ?10 != '' THEN ?10 ELSE binary_version END, deprecation_warnings = CASE WHEN ?11 != '' OR ?12 = 1 THEN ?11 ELSE deprecation_warnings END WHERE node_id = ?6 AND kernel_type = ?7",
             params![status, k.version, k.config_hash, error, now, node_id, k.r#type, k.enabled as i32, k.running as i32, binary_version, deprecation_warnings, (!k.binary_version.is_empty()) as i32],
         )?;
+    }
+
+    if let Some(ports) = &ks.listen_ports {
+        let normalized: std::collections::BTreeSet<u16> = ports
+            .iter()
+            .copied()
+            .filter(|p| *p > 0)
+            .collect();
+        let csv = normalized
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT COALESCE(listen_ports, '') FROM node WHERE id = ?1",
+                params![node_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if current.as_deref() != Some(csv.as_str()) {
+            tx.execute(
+                "UPDATE node SET listen_ports = ?1 WHERE id = ?2",
+                params![csv, node_id],
+            )?;
+        }
     }
 
     if let Some(mux) = &ks.mux {
@@ -418,13 +488,23 @@ fn ingest_kernel_status_tx(
 
     // Enabled inbounds on the reporting node, used to attribute user
     // counters / online IPs to subscriptions this node actually serves.
-    let node_inbounds: Vec<(i64, i64)> = if ks.users.is_empty() && ks.user_ips.is_empty() {
+    let node_inbounds: Vec<NodeInboundMeta> = if ks.users.is_empty() && ks.user_ips.is_empty() {
         Vec::new()
     } else {
         let mut stmt = tx.prepare(
-            "SELECT id, source_id FROM node_inbound WHERE node_id = ?1 AND enabled = 1",
+            "SELECT ib.id, ib.source_id, ib.protocol, ib.name, COALESCE(n.region, '')
+             FROM node_inbound ib LEFT JOIN node n ON n.id = ib.node_id
+             WHERE ib.node_id = ?1 AND ib.enabled = 1",
         )?;
-        let rows = stmt.query_map(params![node_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let rows = stmt.query_map(params![node_id], |r| {
+            Ok(NodeInboundMeta {
+                id: r.get(0)?,
+                source_id: r.get(1)?,
+                protocol: r.get(2)?,
+                name: r.get(3)?,
+                region: r.get(4)?,
+            })
+        })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
     let mut served_cache: HashMap<i64, bool> = HashMap::new();
@@ -1928,13 +2008,15 @@ mod tests {
                 source_all INTEGER NOT NULL DEFAULT 0,
                 inbound_ids TEXT NOT NULL DEFAULT '',
                 source_ids TEXT NOT NULL DEFAULT '',
-                group_ids TEXT NOT NULL DEFAULT ''
+                group_ids TEXT NOT NULL DEFAULT '',
+                options TEXT NOT NULL DEFAULT '{}'
             );
             CREATE TABLE node_group (
                 id INTEGER PRIMARY KEY,
                 source_all INTEGER NOT NULL DEFAULT 0,
                 inbound_ids TEXT NOT NULL DEFAULT '',
-                source_ids TEXT NOT NULL DEFAULT ''
+                source_ids TEXT NOT NULL DEFAULT '',
+                options TEXT NOT NULL DEFAULT '{}'
             );",
         )
         .unwrap();
@@ -2014,16 +2096,26 @@ mod tests {
         assert_eq!(capped[0].1.len(), 1);
     }
 
+    fn meta(id: i64, source_id: i64) -> NodeInboundMeta {
+        NodeInboundMeta {
+            id,
+            source_id,
+            protocol: "vless".into(),
+            name: format!("node-{id}"),
+            region: "HK".into(),
+        }
+    }
+
     #[test]
     fn selector_matches_by_inbound_source_and_all() {
         // Node has inbound 10 (local) and inbound 11 from remote source 7.
-        let node_inbounds = vec![(10, 0), (11, 7)];
+        let node_inbounds = vec![meta(10, 0), meta(11, 7)];
         assert!(InboundSelector::new(false, "10", "").matches_node(&node_inbounds));
         assert!(InboundSelector::new(false, "", "7").matches_node(&node_inbounds));
         assert!(InboundSelector::new(true, "", "").matches_node(&node_inbounds));
         assert!(!InboundSelector::new(false, "99", "8").matches_node(&node_inbounds));
         // source_id 0 must not match an explicit "0" in source_ids.
-        assert!(!InboundSelector::new(false, "", "0").matches_node(&[(10, 0)]));
+        assert!(!InboundSelector::new(false, "", "0").matches_node(&[meta(10, 0)]));
         assert!(!InboundSelector::new(true, "", "").matches_node(&[]));
     }
 
@@ -2035,7 +2127,7 @@ mod tests {
             [],
         )
         .unwrap();
-        let node_inbounds = vec![(10, 0)];
+        let node_inbounds = vec![meta(10, 0)];
         assert!(subscription_served_by_node(&conn, 1, &node_inbounds));
         assert!(!subscription_served_by_node(&conn, 2, &node_inbounds));
         // Unknown subscription is never served.
@@ -2057,12 +2149,31 @@ mod tests {
             [],
         )
         .unwrap();
-        let node_inbounds = vec![(10, 0)];
+        let node_inbounds = vec![meta(10, 0)];
         assert!(!subscription_served_by_node(&conn, 1, &node_inbounds));
 
         conn.execute("UPDATE node_group SET inbound_ids = '10' WHERE id = 5", [])
             .unwrap();
         assert!(subscription_served_by_node(&conn, 1, &node_inbounds));
+    }
+
+    #[test]
+    fn subscription_served_applies_option_filters() {
+        let conn = test_conn();
+        conn.execute(
+            "INSERT INTO subscription (id, source_all, inbound_ids, options) VALUES
+             (1, 1, '', '{\"regions\":[\"HK\"],\"protocols\":[\"vless\"]}'),
+             (2, 1, '', '{\"regions\":[\"US\"]}'),
+             (3, 1, '', '{\"protocols\":[\"trojan\"]}'),
+             (4, 1, '', '{bad json}')",
+            [],
+        )
+        .unwrap();
+        let inbounds = vec![meta(10, 0)];
+        assert!(subscription_served_by_node(&conn, 1, &inbounds));
+        assert!(!subscription_served_by_node(&conn, 2, &inbounds));
+        assert!(!subscription_served_by_node(&conn, 3, &inbounds));
+        assert!(!subscription_served_by_node(&conn, 4, &inbounds));
     }
 
     #[test]

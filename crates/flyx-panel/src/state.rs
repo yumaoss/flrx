@@ -80,6 +80,10 @@ pub struct AppState {
     pub agent_sha_cache: AgentShaCache,
     pub cf_access_jwks: crate::cf_access::CfAccessJwksCacheHandle,
     pub public_status_cache: PublicStatusCache,
+    /// Rendered public-subscription bodies keyed by subscription/format and
+    /// the DB-wide `cache_generation.subscription_render` counter. Bounded
+    /// and short-TTL; invalidated immediately by SQLite triggers.
+    pub subscription_render_cache: SubscriptionRenderCache,
     pub csp: String,
 }
 
@@ -89,6 +93,8 @@ type WsChallengeMap = Arc<Mutex<HashMap<String, Instant>>>;
 type InstallTokenMap = Arc<Mutex<HashMap<String, (i64, Instant)>>>;
 type AgentShaCache = Arc<RwLock<HashMap<String, (u64, u64, String)>>>;
 type PublicStatusCache = Arc<RwLock<Option<(Instant, serde_json::Value)>>>;
+pub type SubscriptionRenderCache =
+    Arc<std::sync::Mutex<HashMap<String, (Instant, String, String, Option<String>)>>>;
 
 /// Builds the CSP for the panel and status-page HTML. Inline scripts are
 /// allowed only through per-file SHA-256 hashes computed from the actual built
@@ -331,6 +337,7 @@ impl AppState {
             agent_sha_cache: Arc::new(RwLock::new(HashMap::new())),
             cf_access_jwks: Arc::new(crate::cf_access::CfAccessJwksCache::default()),
             public_status_cache: Arc::new(RwLock::new(None)),
+            subscription_render_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             csp,
         }
     }

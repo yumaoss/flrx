@@ -1808,6 +1808,65 @@ pub async fn subscription_preview(State(state): State<AppState>, Json(req): Json
     }))
 }
 
+const SUB_RENDER_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const SUB_RENDER_CACHE_MAX: usize = 128;
+
+fn subscription_render_generation(conn: &rusqlite::Connection) -> Option<i64> {
+    conn.query_row(
+        "SELECT version FROM cache_generation WHERE name = 'subscription_render'",
+        [],
+        |r| r.get(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+fn sub_render_cache_get(
+    cache: &crate::state::SubscriptionRenderCache,
+    key: &str,
+) -> Option<(String, String, Option<String>)> {
+    let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let (ts, body, ct, mcv) = guard.get(key)?;
+    if ts.elapsed() > SUB_RENDER_CACHE_TTL {
+        return None;
+    }
+    Some((body.clone(), ct.clone(), mcv.clone()))
+}
+
+fn sub_render_cache_put(
+    cache: &crate::state::SubscriptionRenderCache,
+    key: String,
+    body: String,
+    content_type: String,
+    min_client_version: Option<String>,
+) {
+    // Never retain oversized rendered bodies in memory.
+    if body.len() > 2 * 1024 * 1024 {
+        return;
+    }
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|_, (ts, ..)| ts.elapsed() <= SUB_RENDER_CACHE_TTL);
+    if guard.len() >= SUB_RENDER_CACHE_MAX {
+        if let Some(oldest) = guard
+            .iter()
+            .max_by_key(|(_, (ts, ..))| ts.elapsed())
+            .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest);
+        }
+    }
+    guard.insert(
+        key,
+        (
+            std::time::Instant::now(),
+            body,
+            content_type,
+            min_client_version,
+        ),
+    );
+}
+
 #[derive(Deserialize)]
 pub struct OpenSubQuery {
     #[serde(default)]
@@ -1905,19 +1964,33 @@ pub async fn open_subscription(
             };
             let fmt = detect_client_format(ua, &explicit).to_string();
             let db = state.db.clone();
-            let render_res = tokio::task::spawn_blocking(move || -> Result<(String, &'static str), StatusCode> {
+            let render_cache = state.subscription_render_cache.clone();
+            let render_res = tokio::task::spawn_blocking(move || -> Result<(String, String), StatusCode> {
                 let conn = db.get().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                let cache_key = subscription_render_generation(&conn)
+                    .map(|g| format!("global|{g}|{fmt}"));
+                if let Some(k) = &cache_key {
+                    if let Some((body, ct, _)) = sub_render_cache_get(&render_cache, k) {
+                        return Ok((body, ct));
+                    }
+                }
                 let nodes = collect_subscription_nodes(&conn, "", true, "", "", "");
                 let global_cred = ensure_client_credential_result(&conn, "global")
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
                 drop(conn);
-                Ok(render_subscription_body(
+                let (body, ct) = render_subscription_body(
                     &nodes,
                     &fmt,
                     Some(&global_cred.uuid),
                     Some(&global_cred.password),
                     Some("global"),
-                ))
+                );
+                let body = body.to_string();
+                let ct = ct.to_string();
+                if let Some(k) = cache_key {
+                    sub_render_cache_put(&render_cache, k, body.clone(), ct.clone(), None);
+                }
+                Ok((body, ct))
             })
             .await;
             let (body, content_type) = match render_res {
@@ -1974,11 +2047,12 @@ pub async fn open_subscription(
     let ua_owned = ua.to_string();
     let reason_empty = reason.is_empty();
     let db = state.db.clone();
+    let render_cache = state.subscription_render_cache.clone();
 
     // Offload pull-log DB write + node collection + YAML/JSON template
     // rendering to the blocking pool so concurrent client pulls never
     // stall Tokio worker threads or serialize needlessly on BEGIN IMMEDIATE.
-    let pull_and_render = tokio::task::spawn_blocking(move || -> Result<(String, &'static str, Option<&'static str>), (StatusCode, &'static str)> {
+    let pull_and_render = tokio::task::spawn_blocking(move || -> Result<(String, String, Option<String>), (StatusCode, &'static str)> {
         let mut conn = db
             .get()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "db error"))?;
@@ -2044,6 +2118,17 @@ pub async fn open_subscription(
             }
         }
 
+        let cache_key = if reason_empty {
+            subscription_render_generation(&conn)
+                .map(|g| format!("sub|{sub_id}|{g}|{fmt}"))
+        } else {
+            None
+        };
+        if let Some(k) = &cache_key {
+            if let Some(cached) = sub_render_cache_get(&render_cache, k) {
+                return Ok(cached);
+            }
+        }
         let nodes = if reason_empty {
             collect_subscription_nodes(&conn, &grp_ids, src_all != 0, &ib_ids, &src_ids, &opts)
         } else {
@@ -2052,7 +2137,7 @@ pub async fn open_subscription(
         // Per-subscription credentials: disabling/expiring/resetting this
         // subscription removes exactly these from kernel client lists.
         let username = format!("sub-{sub_id}");
-        Ok(render_with_template(
+        let (body, ct, min_version) = render_with_template(
             &conn,
             &opts,
             &ua_owned,
@@ -2063,7 +2148,20 @@ pub async fn open_subscription(
             Some(&sub_password),
             Some(&username),
             Some(&info),
-        ))
+        );
+        let body = body.to_string();
+        let ct = ct.to_string();
+        let min_version = min_version.map(str::to_string);
+        if let Some(k) = cache_key {
+            sub_render_cache_put(
+                &render_cache,
+                k,
+                body.clone(),
+                ct.clone(),
+                min_version.clone(),
+            );
+        }
+        Ok((body, ct, min_version))
     })
     .await;
 
@@ -5056,6 +5154,48 @@ mod tests {
         assert_eq!(updated, 100);
     }
 
+
+    #[test]
+    fn subscription_render_generation_bumps_on_content_changes() {
+        let (pool, _jwt) = crate::db::init_memory_pool("test-jwt-secret").unwrap();
+        let conn = pool.get().unwrap();
+        let gen = || -> i64 {
+            conn.query_row(
+                "SELECT version FROM cache_generation WHERE name = 'subscription_render'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let g0 = gen();
+        conn.execute(
+            "INSERT INTO vite_config (name, value, time) VALUES ('__cache_test', 'a', 0)",
+            [],
+        )
+        .unwrap();
+        let g1 = gen();
+        assert_eq!(g1, g0 + 1);
+        conn.execute(
+            "UPDATE vite_config SET value = 'b' WHERE name = '__cache_test'",
+            [],
+        )
+        .unwrap();
+        let g2 = gen();
+        assert_eq!(g2, g1 + 1);
+        conn.execute(
+            "DELETE FROM vite_config WHERE name = '__cache_test'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(gen(), g2 + 1);
+        conn.execute(
+            "INSERT INTO subscription (name, token, created_time, updated_time)
+             VALUES ('__cache_sub', '__cache_tok', 0, 0)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(gen(), g2 + 2);
+    }
 
     #[test]
     fn residual_bound_warnings_total_consistent() {

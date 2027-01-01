@@ -695,6 +695,82 @@ pub fn validate_subscription_options(options_json: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Parse and validate stored subscription/node-group options once for
+/// non-render consumers (e.g. telemetry attribution). Malformed options
+/// fail closed.
+pub(crate) fn parse_validated_options(options_json: &str) -> Result<serde_json::Value, String> {
+    validate_subscription_options(options_json)?;
+    let trimmed = options_json.trim();
+    if trimmed.is_empty() {
+        return Ok(json!({}));
+    }
+    let opts: Value = serde_json::from_str(trimmed)
+        .map_err(|_| "订阅选项不是合法 JSON".to_string())?;
+    if !opts.is_object() {
+        return Err("订阅选项必须是 JSON 对象".into());
+    }
+    Ok(opts)
+}
+
+/// Apply the metadata-only subscription option filters (regions,
+/// protocols, include/exclude name filters) to one inbound's share
+/// metadata. Used by telemetry attribution to mirror the render path's
+/// node filtering without building/re-rendering every ShareNode.
+pub(crate) fn options_allow_node_meta(
+    opts: &Value,
+    region: &str,
+    name: &str,
+    protocol: &str,
+) -> bool {
+    if let Some(regions) = opts.get("regions").and_then(|v| v.as_array()) {
+        let wanted: HashSet<String> = regions
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !wanted.is_empty() {
+            let matched = wanted.contains(&region.trim().to_ascii_lowercase())
+                || wanted.contains(&region_display(region, name).to_ascii_lowercase())
+                || region_info(region, name)
+                    .map(|(code, _, display)| {
+                        wanted.contains(&code.to_ascii_lowercase())
+                            || wanted.contains(&display.to_ascii_lowercase())
+                    })
+                    .unwrap_or(false);
+            if !matched {
+                return false;
+            }
+        }
+    }
+    if let Some(protos) = opts.get("protocols").and_then(|v| v.as_array()) {
+        let wanted: HashSet<String> = protos
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !wanted.is_empty() && !wanted.contains(&protocol.trim().to_ascii_lowercase()) {
+            return false;
+        }
+    }
+    if let Some(inc) = opts.get("include").and_then(|v| v.as_str()) {
+        match name_matcher(inc) {
+            Ok(Some(m)) if !m(name) => return false,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    if let Some(exc) = opts.get("exclude").and_then(|v| v.as_str()) {
+        match name_matcher(exc) {
+            Ok(Some(m)) if m(name) => return false,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 /// Type-check known option keys so a malformed stored/imported
 /// options object fails at save time with a clear message instead
 /// of silently behaving as "unset" at render (or crashing the

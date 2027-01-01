@@ -595,6 +595,11 @@ pub struct KernelStatus {
     pub nft_error: String,
     #[serde(default)]
     pub mux: Option<MuxState>,
+    /// Local TCP LISTEN / UDP bound ports observed by the agent.
+    /// Option distinguishes a new agent reporting an empty set from an
+    /// older agent that omits the field (panel keeps the last report).
+    #[serde(rename = "listenPorts", default, skip_serializing_if = "Option::is_none")]
+    pub listen_ports: Option<Vec<u16>>,
 }
 
 // ─── Probes & Tuning ──────────────────────────────────────────────────

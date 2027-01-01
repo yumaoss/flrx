@@ -124,6 +124,13 @@ fn entry_node_addresses(conn: &rusqlite::Connection, tunnel_id: i64) -> Option<(
 /// M12 validation for non-admin forward writes. `existing_port`/
 /// `existing_in_ip` grandfather the forward's current values on update so
 /// legacy rules stay editable.
+fn parse_listening_ports(raw: &str) -> HashSet<u16> {
+    raw.split(',')
+        .filter_map(|s| s.trim().parse::<u16>().ok())
+        .filter(|p| *p > 0)
+        .collect()
+}
+
 fn validate_entry_binding(
     conn: &rusqlite::Connection,
     tunnel_id: i64,
@@ -132,6 +139,7 @@ fn validate_entry_binding(
     existing_port: i64,
     existing_in_ip: &str,
 ) -> Result<(), String> {
+    let entry = entry_node_addresses(conn, tunnel_id);
     if requested_port > 0
         && requested_port != existing_port
         && requested_port <= 65535
@@ -141,9 +149,28 @@ fn validate_entry_binding(
             "端口 {requested_port} 为系统/服务保留端口，普通用户不可占用，请更换或留空自动分配"
         ));
     }
+    if requested_port > 0 && requested_port != existing_port && requested_port <= 65535 {
+        if let Some((node_id, _)) = &entry {
+            let raw: String = conn
+                .query_row(
+                    "SELECT COALESCE(listen_ports, '') FROM node WHERE id = ?1",
+                    params![node_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            if parse_listening_ports(&raw).contains(&(requested_port as u16)) {
+                return Err(format!(
+                    "端口 {requested_port} 已被节点上的监听服务占用，请更换或留空自动分配"
+                ));
+            }
+        }
+    }
     let ip = in_ip.trim();
     if !ip.is_empty() && ip != existing_in_ip.trim() {
-        let Some((_nid, declared)) = entry_node_addresses(conn, tunnel_id) else {
+        let Some((_nid, declared)) = entry else {
             return Err("隧道缺少入口服务器配置".into());
         };
         if !ip_in_node_address_set(ip, &declared) {
@@ -2317,6 +2344,13 @@ pub(crate) fn allocate_port(
                 }
             }
         }
+        if let Ok(raw) = conn.query_row(
+            "SELECT COALESCE(listen_ports, '') FROM node WHERE id = ?1",
+            params![node_id],
+            |r| r.get::<_, String>(0),
+        ) {
+            set.extend(parse_listening_ports(&raw));
+        }
         set
     };
 
@@ -2407,6 +2441,24 @@ mod tests {
             allocate_port(&conn, 1, "31000-31002", 0, None).unwrap(),
             31002
         );
+    }
+
+    #[test]
+    fn allocate_port_skips_agent_reported_listening_ports() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE forward_port (forward_id INTEGER, node_id INTEGER, port INTEGER);
+             CREATE TABLE node_inbound (id INTEGER, node_id INTEGER, port INTEGER);
+             CREATE TABLE node_port_mux (node_id INTEGER, port INTEGER, enabled INTEGER);
+             CREATE TABLE node (id INTEGER PRIMARY KEY, listen_ports TEXT);
+             INSERT INTO node VALUES (1, '20000,20001');",
+        )
+        .unwrap();
+        assert_eq!(
+            allocate_port(&conn, 1, "20000-20002", 0, None).unwrap(),
+            20002
+        );
+        assert!(allocate_port(&conn, 1, "20000-20001", 0, None).is_err());
     }
 
     #[test]

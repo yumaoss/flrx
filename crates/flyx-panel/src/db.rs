@@ -245,7 +245,8 @@ CREATE TABLE IF NOT EXISTS node (
     key_id TEXT NOT NULL DEFAULT '',
     download_via_panel INTEGER NOT NULL DEFAULT 0,
     allow_private_targets INTEGER NOT NULL DEFAULT 0,
-    probe_port INTEGER NOT NULL DEFAULT 0
+    probe_port INTEGER NOT NULL DEFAULT 0,
+    listen_ports TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS tunnel (
@@ -1078,6 +1079,7 @@ CREATE INDEX IF NOT EXISTS idx_user_passkey_uid ON user_passkey(user_id);
     ensure_iperf_task_columns(conn)?;
     ensure_node_kernel_columns(conn)?;
     ensure_node_firewall_columns(conn)?;
+    ensure_subscription_render_generation(conn)?;
     // ensure_inbound_autoincrement runs after this
     // transaction commits (see migrate_schema).
     repair_invalid_ss2022_inbounds(conn)?;
@@ -1088,6 +1090,43 @@ CREATE INDEX IF NOT EXISTS idx_user_passkey_uid ON user_passkey(user_id);
     // node_latency_history.point_id. Inside this transaction, so
     // a failure rolls the whole schema migration back.
     crate::probe_point::migrate_legacy(conn, Utc::now().timestamp_millis())?;
+    Ok(())
+}
+
+/// Global generation counter bumped by SQLite triggers whenever any
+/// table feeding subscription rendering changes. Used to invalidate the
+/// in-process rendered-subscription cache without hooking every route.
+fn ensure_subscription_render_generation(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS cache_generation (
+             name TEXT PRIMARY KEY,
+             version INTEGER NOT NULL DEFAULT 0
+         );
+         INSERT OR IGNORE INTO cache_generation (name, version)
+         VALUES ('subscription_render', 0);",
+    )?;
+    for (table, sql_name) in [
+        ("node", "node"),
+        ("node_inbound", "node_inbound"),
+        ("node_inbound_relay", "node_inbound_relay"),
+        ("forward", "forward"),
+        ("forward_port", "forward_port"),
+        ("tunnel", "tunnel"),
+        ("chain_tunnel", "chain_tunnel"),
+        ("node_group", "node_group"),
+        ("subscription", "subscription"),
+        ("subscription_template", "subscription_template"),
+        ("remote_source", "remote_source"),
+        ("vite_config", "vite_config"),
+        ("user", "\"user\""),
+    ] {
+        for (suffix, event) in [("ai", "INSERT"), ("au", "UPDATE"), ("ad", "DELETE")] {
+            let sql = format!(
+                "CREATE TRIGGER IF NOT EXISTS trg_subrender_{suffix}_{table} AFTER {event} ON {sql_name} BEGIN UPDATE cache_generation SET version = version + 1 WHERE name = 'subscription_render'; END;"
+            );
+            conn.execute_batch(&sql)?;
+        }
+    }
     Ok(())
 }
 
@@ -1371,6 +1410,12 @@ fn ensure_node_columns(conn: &Connection) -> Result<()> {
     if !cols.iter().any(|c| c == "probe_port") {
         conn.execute(
             "ALTER TABLE node ADD COLUMN probe_port INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !cols.iter().any(|c| c == "listen_ports") {
+        conn.execute(
+            "ALTER TABLE node ADD COLUMN listen_ports TEXT NOT NULL DEFAULT ''",
             [],
         )?;
     }

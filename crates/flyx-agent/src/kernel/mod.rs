@@ -1637,6 +1637,47 @@ fn parse_vlessenc_output(output: &str) -> anyhow::Result<(String, String)> {
     Ok((decryption, encryption))
 }
 
+/// Local listening/bound TCP+UDP ports from /proc/net (capped and
+/// deduplicated), reported to the panel so non-admin forward entry
+/// ports and auto-allocation can avoid services outside the static
+/// reserved-port list.
+fn parse_proc_net_listening_port(line: &str, want_state: &str) -> Option<u16> {
+    let mut cols = line.split_whitespace();
+    let _sl = cols.next()?;
+    let local = cols.next()?;
+    let _rem = cols.next()?;
+    let state = cols.next()?;
+    if state != want_state {
+        return None;
+    }
+    let (_, port_hex) = local.rsplit_once(':')?;
+    let port = u16::from_str_radix(port_hex, 16).ok()?;
+    (port > 0).then_some(port)
+}
+
+fn collect_listening_ports() -> Vec<u16> {
+    let mut ports = std::collections::BTreeSet::new();
+    for (path, want_state) in [
+        ("/proc/net/tcp", "0A"),
+        ("/proc/net/tcp6", "0A"),
+        ("/proc/net/udp", "07"),
+        ("/proc/net/udp6", "07"),
+    ] {
+        let Ok(content) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        for line in content.lines().skip(1) {
+            if let Some(port) = parse_proc_net_listening_port(line, want_state) {
+                ports.insert(port);
+                if ports.len() >= 1024 {
+                    return ports.into_iter().collect();
+                }
+            }
+        }
+    }
+    ports.into_iter().collect()
+}
+
 impl KernelManager {
     pub fn new(data_dir: &Path, panel_http_base: Option<String>) -> Self {
         let base_dir = data_dir.join("kernels");
@@ -3628,6 +3669,7 @@ impl KernelManager {
             nft_available,
             nft_error,
             mux,
+            listen_ports: Some(collect_listening_ports()),
         }
     }
 
@@ -9269,5 +9311,24 @@ mod tests {
             t0,
             t0 + ACME_ISSUE_GRACE_MS + 1
         ));
+    }
+}
+
+
+#[cfg(test)]
+mod listening_port_tests {
+    use super::parse_proc_net_listening_port;
+
+    #[test]
+    fn parses_tcp_listen_and_udp_bound_ports_only() {
+        let tcp_listen = "   0: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0";
+        let tcp_estab = "   1: 0100007F:1F91 0100007F:C350 01 00000000:00000000 00:00000000 00000000 0 0";
+        let udp_bound = "   2: 00000000:2328 00000000:0000 07 00000000:00000000 00:00000000 00000000 0 0";
+        let udp_conn = "   3: 00000000:2329 0100007F:0035 01 00000000:00000000 00:00000000 00000000 0 0";
+        assert_eq!(parse_proc_net_listening_port(tcp_listen, "0A"), Some(8080));
+        assert_eq!(parse_proc_net_listening_port(tcp_estab, "0A"), None);
+        assert_eq!(parse_proc_net_listening_port(udp_bound, "07"), Some(9000));
+        assert_eq!(parse_proc_net_listening_port(udp_conn, "07"), None);
+        assert_eq!(parse_proc_net_listening_port("garbage", "0A"), None);
     }
 }
