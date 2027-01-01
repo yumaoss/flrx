@@ -444,7 +444,7 @@ pub fn is_downgrade(target: &str, current: &str) -> bool {
 /// root-owned marker `/etc/flyx-agent/allow-downgrade` on the node.
 /// A compromised panel (or stolen panel credentials) therefore cannot
 /// silently roll agents back to old releases with known bugs.
-fn allow_downgrade_marker_present() -> bool {
+pub(crate) fn allow_downgrade_marker_present() -> bool {
     let path = Path::new("/etc/flyx-agent/allow-downgrade");
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
@@ -460,6 +460,49 @@ fn allow_downgrade_marker_present() -> bool {
         }
     }
     true
+}
+
+/// Extract the version reported by a candidate's `--version` output.
+pub(crate) fn version_from_smoke_output(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("flyx-agent ") {
+            if let Ok(v) = normalize_version(rest.trim()) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Daemon-side release version policy for `persist-release`:
+/// - the binary's reported version must be valid semver;
+/// - if the caller supplied a declared version (protocol >= 2), it
+///   must match the binary exactly;
+/// - a downgrade below the daemon's compiled version requires the
+///   root-owned `/etc/flyx-agent/allow-downgrade` marker.
+pub(crate) fn enforce_release_version_policy(
+    declared_version: Option<&str>,
+    reported_version: &str,
+) -> std::result::Result<String, String> {
+    let reported = normalize_version(reported_version)
+        .map_err(|e| format!("候选二进制版本号无效: {e}"))?;
+    if let Some(declared) = declared_version {
+        let declared_norm = normalize_version(declared)
+            .map_err(|e| format!("persist-release 版本参数无效: {e}"))?;
+        if declared_norm != reported {
+            return Err(format!(
+                "persist-release 版本参数与候选二进制不一致：声明 v{declared_norm}，实际 v{reported}"
+            ));
+        }
+    }
+    let current = crate::config::AGENT_VERSION;
+    if is_downgrade(&reported, current) && !allow_downgrade_marker_present() {
+        return Err(format!(
+            "persist-release 拒绝降级到 v{reported}（当前 v{current}）：节点禁止未经 root 本地授权的降级，请在节点创建 root 拥有的 /etc/flyx-agent/allow-downgrade 后重试"
+        ));
+    }
+    Ok(reported)
 }
 
 /// (EI_CLASS, EI_DATA, e_machine) from an ELF header.
@@ -1491,6 +1534,7 @@ fn persist_release_install(
     staged: &Path,
     target: &Path,
     proof: &ReleaseProof,
+    version: &str,
 ) -> Result<PathBuf> {
     if systemd_unit().is_none() {
         bail!("不在 systemd 下运行，无法通过 setuid helper 持久化安装");
@@ -1501,20 +1545,44 @@ fn persist_release_install(
     {
         bail!("root daemon / setuid helper 不可用，无法执行签名特权组件自更新");
     }
+    // Protocol compatibility: only negotiate the declared-version argument
+    // with protocol >= 2 daemons. A legacy daemon (protocol 1) or setuid
+    // helper receives the 7-arg form and enforces the policy from the
+    // verified binary's own --version output instead.
+    let mut send_declared_version = false;
+    if unsafe { libc::geteuid() } != 0 && crate::root_daemon::socket_available() {
+        let peer = crate::root_daemon::check_protocol_compatible()
+            .context("升级前 root daemon 协议兼容检查失败")?;
+        if !peer.legacy
+            && !peer.version.is_empty()
+            && peer.version != crate::config::AGENT_VERSION
+        {
+            warn!(
+                daemon_version = %peer.version,
+                agent_version = crate::config::AGENT_VERSION,
+                "root daemon 与 agent 版本不一致，升级后将同步"
+            );
+        }
+        send_declared_version = peer.protocol >= 2;
+    }
     let expected = sha256_file(staged)?;
     validate_sha256_hex(&expected)?;
+    let mut root_args: Vec<&std::ffi::OsStr> = vec![
+        staged.as_os_str(),
+        target.as_os_str(),
+        std::ffi::OsStr::new(&expected),
+        proof.sums.as_os_str(),
+        proof.sig.as_os_str(),
+        proof.archive.as_os_str(),
+        std::ffi::OsStr::new(&proof.asset),
+    ];
+    if send_declared_version {
+        root_args.push(std::ffi::OsStr::new(version));
+    }
     run_root_op_wait(
         crate::root_helper::RootOp::PersistRelease,
         "flyx-upgrade-install",
-        [
-            staged.as_os_str(),
-            target.as_os_str(),
-            std::ffi::OsStr::new(&expected),
-            proof.sums.as_os_str(),
-            proof.sig.as_os_str(),
-            proof.archive.as_os_str(),
-            std::ffi::OsStr::new(&proof.asset),
-        ],
+        root_args,
         Duration::from_secs(120),
     )
     .context("签名发布包持久化安装失败")?;
@@ -2012,9 +2080,16 @@ fn install_binary_file(
             // for good. No manual install step.
             if let Some(target) = persist_target(&exe, &dir) {
                 let persist_result = match proof {
-                    Some(proof) => match persist_release_install(&staged, &target, proof) {
+                    Some(proof) => match persist_release_install(&staged, &target, proof, &version) {
                         Ok(bak) => Ok(bak),
                         Err(e) => {
+                            // A protocol incompatibility is not the legacy
+                            // "helper without persist-release" case: do not
+                            // half-apply the main binary when the privileged
+                            // daemon speaks an incompatible protocol.
+                            if format!("{e:#}").contains("协议兼容") {
+                                return Err(e);
+                            }
                             warn!(%e, "signed-release helper refresh failed; falling back to main-binary-only persist (re-run install script to refresh helper)");
                             persist_staged_install(&staged, &target)
                         }
@@ -2131,6 +2206,32 @@ mod tests {
         );
         assert_eq!(asset_name("amd64"), "flrx-linux-amd64.tar.gz");
         assert_eq!(asset_name("arm64"), "flrx-linux-arm64.tar.gz");
+    }
+
+    #[test]
+    fn release_version_policy_and_smoke_parse() {
+        assert_eq!(
+            version_from_smoke_output("noise\nflyx-agent 4.3.41\n").as_deref(),
+            Some("4.3.41")
+        );
+        assert_eq!(version_from_smoke_output("flyx-agent 4.3.41-rc.1").as_deref(), Some("4.3.41-rc.1"));
+        assert_eq!(version_from_smoke_output("flyx-agent garbage"), None);
+        assert_eq!(version_from_smoke_output(""), None);
+        // Newer/current versions are accepted; declared version must match.
+        let newer = "99.0.0";
+        assert_eq!(
+            enforce_release_version_policy(Some(newer), newer).unwrap(),
+            newer
+        );
+        assert_eq!(
+            enforce_release_version_policy(None, newer).unwrap(),
+            newer
+        );
+        assert!(enforce_release_version_policy(Some("99.0.1"), "99.0.0").is_err());
+        assert!(enforce_release_version_policy(Some("bad"), "99.0.0").is_err());
+        // Downgrade below current requires the root-owned marker (absent here).
+        assert!(enforce_release_version_policy(Some("0.0.1"), "0.0.1").is_err());
+        assert!(enforce_release_version_policy(None, "0.0.1").is_err());
     }
 
     #[test]

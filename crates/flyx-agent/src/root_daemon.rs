@@ -39,6 +39,12 @@ pub const ROOT_DAEMON_FLAG: &str = "--flyx-root-daemon";
 pub const ROOT_DAEMON_DIR: &str = "/run/flyx-agent-rootd";
 pub const ROOT_DAEMON_SOCKET: &str = "/run/flyx-agent-rootd/helper.sock";
 
+/// Wire protocol version implemented by this daemon. Bumped when new
+/// request variants/fields are introduced in a way the agent must know
+/// about; agents negotiate via `Hello` (legacy protocol 1 daemons close
+/// the connection on the unknown request and are treated as compatible).
+pub(crate) const ROOT_DAEMON_PROTOCOL: u32 = 2;
+const LEGACY_DAEMON_PROTOCOL: u32 = 1;
 const MAX_MSG_BYTES: usize = 32 * 1024 * 1024;
 const MAX_NFT_SCRIPT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SMOKE_BYTES: u64 = 512 * 1024 * 1024;
@@ -116,6 +122,10 @@ enum DaemonRequest {
     Smoke {
         path: String,
     },
+    Hello {
+        protocol: u32,
+        agent_version: String,
+    },
     Nft {
         args: Vec<String>,
         stdin: Option<String>,
@@ -151,6 +161,10 @@ struct DaemonResponse {
     stderr: Option<String>,
     #[serde(default)]
     exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protocol: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
 }
 
 impl DaemonResponse {
@@ -913,6 +927,123 @@ pub(crate) fn probe_proc_sys_writable(path_str: &str) -> Result<(), String> {
     sysctl_probe_sync(path_str)
 }
 
+/// Result of the root daemon/agent protocol handshake.
+#[derive(Debug, Clone)]
+pub(crate) struct DaemonPeerInfo {
+    pub protocol: u32,
+    pub version: String,
+    /// True for a pre-handshake (protocol 1) daemon that closed the
+    /// connection on the unknown Hello request.
+    pub legacy: bool,
+}
+
+fn hello_response(protocol: u32, agent_version: &str) -> DaemonResponse {
+    if protocol == 0 || protocol > ROOT_DAEMON_PROTOCOL {
+        return DaemonResponse::err(format!(
+            "root daemon 协议不兼容: agent={protocol} daemon={ROOT_DAEMON_PROTOCOL}"
+        ));
+    }
+    tracing::debug!(
+        protocol,
+        agent_version = %agent_version,
+        daemon_version = crate::config::AGENT_VERSION,
+        "root daemon handshake"
+    );
+    DaemonResponse {
+        ok: true,
+        protocol: Some(ROOT_DAEMON_PROTOCOL),
+        version: Some(crate::config::AGENT_VERSION.to_string()),
+        ..Default::default()
+    }
+}
+
+fn legacy_daemon_transport_error(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("failed to fill whole buffer")
+        || low.contains("unexpected eof")
+        || low.contains("unexpected end of file")
+        || low.contains("connection reset")
+        || low.contains("broken pipe")
+        || low.contains("early eof")
+}
+
+fn hello_blocking() -> Result<DaemonPeerInfo> {
+    let req = DaemonRequest::Hello {
+        protocol: ROOT_DAEMON_PROTOCOL,
+        agent_version: crate::config::AGENT_VERSION.to_string(),
+    };
+    match request_response(&req, Duration::from_secs(3)) {
+        Ok((resp, _)) => {
+            if !resp.ok {
+                bail!(
+                    "root daemon 协议兼容检查失败: {}",
+                    resp.error.unwrap_or_else(|| "未说明原因".into())
+                );
+            }
+            let protocol = resp
+                .protocol
+                .ok_or_else(|| anyhow!("root daemon 未返回协议版本"))?;
+            if protocol == 0 || protocol > ROOT_DAEMON_PROTOCOL {
+                bail!(
+                    "root daemon 协议版本 {protocol} 高于当前 agent 支持的版本 {ROOT_DAEMON_PROTOCOL}；请升级 agent 或重装匹配版本"
+                );
+            }
+            Ok(DaemonPeerInfo {
+                protocol,
+                version: resp.version.unwrap_or_default(),
+                legacy: false,
+            })
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            if legacy_daemon_transport_error(&msg) {
+                Ok(DaemonPeerInfo {
+                    protocol: LEGACY_DAEMON_PROTOCOL,
+                    version: String::new(),
+                    legacy: true,
+                })
+            } else {
+                Err(e.context("root daemon 协议兼容检查失败"))
+            }
+        }
+    }
+}
+
+/// Perform the protocol handshake; legacy daemons are reported as
+/// protocol 1 (`legacy = true`) so callers can keep compatibility while
+/// newer daemons can negotiate new request fields.
+pub(crate) fn check_protocol_compatible() -> Result<DaemonPeerInfo> {
+    hello_blocking()
+}
+
+/// Startup compatibility log (best effort, never fatal).
+pub(crate) fn log_startup_compatibility() {
+    if !socket_available() {
+        return;
+    }
+    match hello_blocking() {
+        Ok(info) if info.legacy => {
+            tracing::warn!(
+                "root daemon 为旧协议实现（未响应握手），暂以兼容模式运行；重新安装/重启同步新版本后启用版本与协议校验"
+            );
+        }
+        Ok(info) => {
+            if !info.version.is_empty() && info.version != crate::config::AGENT_VERSION {
+                tracing::warn!(
+                    daemon_version = %info.version,
+                    agent_version = crate::config::AGENT_VERSION,
+                    "root daemon 与 agent 二进制版本不一致；升级后将同步"
+                );
+            } else {
+                tracing::info!(protocol = info.protocol, "root daemon 协议兼容检查通过");
+            }
+        }
+        Err(e) => {
+            tracing::warn!(%e, "root daemon 协议兼容检查失败，特权操作可能不可用");
+        }
+    }
+}
+
 /// Client: run a fixed root op through the root daemon.
 pub(crate) fn run_root_op(
     op: RootOp,
@@ -1057,6 +1188,12 @@ pub(crate) async fn run_daemon() -> Result<()> {
             bail!("chown root daemon socket 失败: {}", std::io::Error::last_os_error());
         }
     }
+    // The socket is bound and owned root:flyx-agent 0660; CAP_CHOWN is not
+    // needed again for the rest of the daemon's lifetime (root ops run in
+    // transient systemd units, kernels/probes use their own bounded masks).
+    // Converge it away so a compromised daemon does not retain it.
+    crate::privs::drop_permitted_capability(crate::privs::CAP_CHOWN)
+        .context("丢弃 root daemon CAP_CHOWN 失败")?;
     tracing::info!("root daemon listening on {ROOT_DAEMON_SOCKET}");
     notify_systemd_ready();
 
@@ -1277,6 +1414,13 @@ async fn handle_connection(mut stream: UnixStream) -> Result<()> {
                 capture_stderr,
             )
             .await?;
+        }
+        DaemonRequest::Hello {
+            protocol,
+            agent_version,
+        } => {
+            let resp = hello_response(protocol, &agent_version);
+            write_json_async(&mut stream, &resp).await?;
         }
         DaemonRequest::Nft { args, stdin } => {
             let resp = match validate_nft_request(&args, stdin.as_deref()) {
@@ -1564,9 +1708,16 @@ async fn spawn_kernel_connection(
 }
 
 fn smoke_run_blocking(path: &str, caller: Caller) -> Result<(bool, String)> {
+    let mut src = crate::root_helper::open_owned_regular(path, caller, MAX_SMOKE_BYTES)?;
+    smoke_run_opened(&mut src)
+}
+
+/// Run `--version` on an already-opened candidate stream as nobody.
+/// Used by persist-release on the root-verified archive entry so the
+/// version check cannot be raced through an agent-writable path.
+pub(crate) fn smoke_run_opened(src: &mut std::fs::File) -> Result<(bool, String)> {
     use std::fs::OpenOptions;
     use std::os::unix::fs::OpenOptionsExt;
-    let mut src = crate::root_helper::open_owned_regular(path, caller, MAX_SMOKE_BYTES)?;
     let suffix = crate::root_helper::unique_suffix();
     let dir = std::env::temp_dir().join(format!("flyx-smoke-{suffix}"));
     struct Guard(std::path::PathBuf);
@@ -1585,7 +1736,7 @@ fn smoke_run_blocking(path: &str, caller: Caller) -> Result<(bool, String)> {
         .mode(0o755)
         .open(&cand)
         .context("创建冒烟候选文件失败")?;
-    let mut limited = std::io::Read::by_ref(&mut src).take(MAX_SMOKE_BYTES + 1);
+    let mut limited = std::io::Read::by_ref(src).take(MAX_SMOKE_BYTES + 1);
     let copied = std::io::copy(&mut limited, &mut out_file)?;
     if copied == 0 || copied > MAX_SMOKE_BYTES {
         bail!("冒烟候选文件大小非法");
@@ -1661,6 +1812,22 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn hello_protocol_negotiation() {
+        let ok = hello_response(ROOT_DAEMON_PROTOCOL, "4.3.40");
+        assert!(ok.ok);
+        assert_eq!(ok.protocol, Some(ROOT_DAEMON_PROTOCOL));
+        assert_eq!(ok.version.as_deref(), Some(crate::config::AGENT_VERSION));
+        assert!(hello_response(1, "old").ok);
+        assert!(!hello_response(0, "x").ok);
+        assert!(!hello_response(ROOT_DAEMON_PROTOCOL + 1, "future").ok);
+        let legacy = legacy_daemon_transport_error(
+            "root daemon 协议兼容检查失败: failed to fill whole buffer",
+        );
+        assert!(legacy);
+        assert!(!legacy_daemon_transport_error("Permission denied"));
     }
 
     #[test]

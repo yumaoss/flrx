@@ -92,6 +92,7 @@ async fn agent_main() -> anyhow::Result<()> {
     // Detached and best-effort: never blocks startup, the
     // firewall restore below, or the upgrade watchdog.
     upgrade::set_data_dir(cfg.data_dir.clone());
+    root_daemon::log_startup_compatibility();
     upgrade::ensure_fw_early_unit_on_startup();
 
     // Migrate the persisted tune conf to its new name and

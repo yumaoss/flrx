@@ -43,7 +43,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -449,8 +449,12 @@ fn validate_op_args_client_side(op: RootOp, args: &[String]) -> Result<()> {
             }
         }
         RootOp::Persist | RootOp::PersistRelease => {
-            let want = if op == RootOp::Persist { 3 } else { 7 };
-            if args.len() != want || args[1] != AGENT_BIN_PATH {
+            let len_ok = if op == RootOp::Persist {
+                args.len() == 3
+            } else {
+                args.len() == 7 || args.len() == 8
+            };
+            if !len_ok || args[1] != AGENT_BIN_PATH {
                 bail!("{} 参数或目标路径非法", op.id());
             }
             if args[2].len() != 64
@@ -459,6 +463,14 @@ fn validate_op_args_client_side(op: RootOp, args: &[String]) -> Result<()> {
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             {
                 bail!("{} 期望哈希非法", op.id());
+            }
+            if args.len() == 8 {
+                let v = args[7].trim();
+                let norm = crate::upgrade::normalize_version(v)
+                    .map_err(|e| anyhow!("{} 版本参数非法: {e}", op.id()))?;
+                if norm != v {
+                    bail!("{} 版本参数未规范化", op.id());
+                }
             }
         }
         RootOp::Watchdog => {
@@ -943,12 +955,20 @@ fn expected_release_asset() -> Result<&'static str> {
 }
 
 fn validate_persist_release_args(args: &[String], caller: Caller) -> Result<()> {
-    if args.len() != 7 {
+    if args.len() != 7 && args.len() != 8 {
         bail!("persist-release 参数数量错误");
     }
     validate_persist_args(&args[..3], caller)?;
     if args[6] != expected_release_asset()? {
         bail!("persist-release 发布包资产名与当前架构不符");
+    }
+    if args.len() == 8 {
+        let v = args[7].trim();
+        let norm = crate::upgrade::normalize_version(v)
+            .map_err(|e| anyhow!("persist-release 版本参数非法: {e}"))?;
+        if norm != v {
+            bail!("persist-release 版本参数未规范化");
+        }
     }
     validate_owned_regular_path(&args[3], caller, MAX_CHECKSUMS_BYTES, "checksums")?;
     validate_owned_regular_path(&args[4], caller, 4096, "signature")?;
@@ -1236,6 +1256,14 @@ fn helper_run_persist_stream(
     Ok(())
 }
 
+struct TempFileCleanup(PathBuf);
+
+impl Drop for TempFileCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Signed-release self-update: verifies checksums.txt against the
 /// pinned release key, the archive hash against the signed
 /// checksums, and that the agent binary inside the archive hashes to
@@ -1308,7 +1336,7 @@ fn helper_run_persist_release_kind(
         .context("重置发布包读取位置失败")?;
     let gz = flate2::read::GzDecoder::new(&mut archive_file);
     let mut archive = tar::Archive::new(gz.take(MAX_DECOMPRESSED_SCAN_BYTES));
-    let mut found = false;
+    let mut verified_source: Option<(std::fs::File, TempFileCleanup)> = None;
     for entry in archive.entries().context("发布包解包失败")? {
         let mut entry = entry.context("发布包条目读取失败")?;
         let path = entry
@@ -1324,6 +1352,22 @@ fn helper_run_persist_release_kind(
         if entry.size() > MAX_AGENT_BYTES {
             bail!("发布包中 flyx-agent 过大");
         }
+        // Extract the verified bytes to a root-owned temp file: smoke
+        // version probing, version-policy enforcement and the final
+        // persist stream all read from this same daemon-held inode,
+        // never from an agent-writable staged path.
+        let tmp_path = std::env::temp_dir().join(format!(
+            "flyx-persist-src-{}",
+            unique_suffix()
+        ));
+        let cleanup = TempFileCleanup(tmp_path.clone());
+        let mut out_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .with_context(|| format!("创建发布包校验临时文件失败: {}", tmp_path.display()))?;
         let mut h = Sha256::new();
         let mut n_total: u64 = 0;
         loop {
@@ -1335,20 +1379,44 @@ fn helper_run_persist_release_kind(
             if n_total > MAX_AGENT_BYTES {
                 bail!("发布包中 flyx-agent 过大");
             }
+            out_file
+                .write_all(&buf[..n])
+                .context("写入发布包校验临时文件失败")?;
             h.update(&buf[..n]);
         }
+        out_file
+            .sync_all()
+            .context("同步发布包校验临时文件失败")?;
         let bin_hash: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
         if bin_hash != expected {
             bail!("发布包内 flyx-agent 哈希与待安装文件不一致");
         }
-        found = true;
+        out_file
+            .seek(SeekFrom::Start(0))
+            .context("重置发布包校验临时文件位置失败")?;
+        verified_source = Some((out_file, cleanup));
         break;
     }
-    if !found {
-        bail!("发布包中未找到 flyx-agent 二进制");
+    let (mut source_file, _source_cleanup) = verified_source
+        .ok_or_else(|| anyhow!("发布包中未找到 flyx-agent 二进制"))?;
+    // Version/downgrade enforcement runs on the verified binary itself:
+    // a compromised agent cannot spoof the release version or install an
+    // older signed release without the root-owned allow-downgrade marker.
+    let (smoke_ok, smoke_out) = crate::root_daemon::smoke_run_opened(&mut source_file)
+        .context("运行候选二进制版本探测失败")?;
+    let smoke_excerpt: String = smoke_out.trim().chars().take(200).collect();
+    if !smoke_ok {
+        bail!("候选二进制 --version 探测失败: {smoke_excerpt}");
     }
-    let staged = open_persist_staged(&args[0], caller)?;
-    helper_run_persist_stream(prefix, &args[1], &args[2], staged, update_kind)
+    let reported = crate::upgrade::version_from_smoke_output(&smoke_out)
+        .ok_or_else(|| anyhow!("无法从候选二进制 --version 输出解析版本号: {smoke_excerpt}"))?;
+    let declared = args.get(7).map(String::as_str);
+    let _version = crate::upgrade::enforce_release_version_policy(declared, &reported)
+        .map_err(|e| anyhow!(e))?;
+    source_file
+        .seek(SeekFrom::Start(0))
+        .context("重置候选二进制读取位置失败")?;
+    helper_run_persist_stream(prefix, &args[1], &args[2], source_file, update_kind)
 }
 
 /// Ask the setuid helper to send SIGTERM/SIGKILL to a managed
@@ -1926,6 +1994,40 @@ mod tests {
         }
         assert!(!kernel_env_allowed("HOME", "/tmp\nEVIL=1"));
         assert!(!kernel_env_allowed("HOME", &"a".repeat(4097)));
+    }
+
+    #[test]
+    fn persist_release_client_args_accept_optional_version() {
+        let h = "a".repeat(64);
+        let base = vec![
+            "/var/lib/flyx-agent/upgrade/flyx-agent".to_string(),
+            AGENT_BIN_PATH.to_string(),
+            h,
+            "/var/lib/flyx-agent/upgrade/sums".to_string(),
+            "/var/lib/flyx-agent/upgrade/sig".to_string(),
+            "/var/lib/flyx-agent/upgrade/bundle".to_string(),
+            "flrx-linux-amd64.tar.gz".to_string(),
+        ];
+        assert!(validate_op_args_client_side(RootOp::PersistRelease, &base).is_ok());
+        let mut with_ver = base.clone();
+        with_ver.push("4.3.41".to_string());
+        assert!(validate_op_args_client_side(RootOp::PersistRelease, &with_ver).is_ok());
+        let mut bad_ver = base.clone();
+        bad_ver.push("v4.3.41".to_string());
+        assert!(validate_op_args_client_side(RootOp::PersistRelease, &bad_ver).is_err());
+        let mut too_many = with_ver.clone();
+        too_many.push("extra".to_string());
+        assert!(validate_op_args_client_side(RootOp::PersistRelease, &too_many).is_err());
+        // Plain persist keeps its exact 3-arg shape.
+        let persist = vec![
+            "/var/lib/flyx-agent/upgrade/flyx-agent".to_string(),
+            AGENT_BIN_PATH.to_string(),
+            "a".repeat(64),
+        ];
+        assert!(validate_op_args_client_side(RootOp::Persist, &persist).is_ok());
+        let mut persist_extra = persist;
+        persist_extra.push("4.3.41".to_string());
+        assert!(validate_op_args_client_side(RootOp::Persist, &persist_extra).is_err());
     }
 
     #[test]

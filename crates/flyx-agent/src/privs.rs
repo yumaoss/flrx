@@ -22,6 +22,7 @@
 
 use std::path::PathBuf;
 
+pub const CAP_CHOWN: u32 = 0;
 pub const CAP_NET_BIND_SERVICE: u32 = 10;
 pub const CAP_NET_ADMIN: u32 = 12;
 pub const CAP_NET_RAW: u32 = 13;
@@ -87,6 +88,21 @@ pub fn effective_caps() -> u64 {
 /// in its permitted set (`MASK_NONE` is trivially held).
 pub fn has_cap_mask(mask: u64) -> bool {
     permitted_caps() & mask == mask
+}
+
+/// Drop one capability from this process's effective/permitted/inheritable
+/// sets. Used by the root daemon after it binds and chowns its runtime socket
+/// so CAP_CHOWN is not held for the daemon's lifetime.
+#[cfg(target_os = "linux")]
+pub fn drop_permitted_capability(cap: u32) -> std::io::Result<()> {
+    let keep = permitted_caps() & !(1u64 << cap);
+    linux::clear_ambient()?;
+    linux::capset_mask(keep)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn drop_permitted_capability(_cap: u32) -> std::io::Result<()> {
+    Ok(())
 }
 
 fn cap_field(prefix: &str) -> u64 {
