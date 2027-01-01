@@ -292,7 +292,7 @@ pub(crate) fn execute_root_op(
 ) -> Result<()> {
     validate_root_op_args(op, prefix, args, caller)?;
     match op {
-        RootOp::Persist => run_persist_kind(prefix, args, caller),
+        RootOp::Persist => run_persist_kind(prefix, args),
         RootOp::PersistRelease => run_persist_release_kind(prefix, args, caller),
         _ => run_systemd_op(op, prefix, args),
     }
@@ -416,9 +416,12 @@ fn validate_root_op_args(op: RootOp, prefix: &str, args: &[String], caller: Call
     Ok(())
 }
 
-fn validate_persist_args(args: &[String], caller: Caller) -> Result<()> {
-    let rollback_ok = args.len() == 4 && args[3] == "rollback";
-    if args.len() != 3 && !rollback_ok {
+fn is_rollback_persist_args(args: &[String]) -> bool {
+    args.len() == 4 && args[3] == "rollback"
+}
+
+fn validate_persist_base_args(args: &[String], caller: Caller) -> Result<()> {
+    if args.len() != 3 {
         bail!("persist 参数数量错误");
     }
     if args[1] != AGENT_BIN_PATH {
@@ -458,6 +461,15 @@ fn validate_persist_args(args: &[String], caller: Caller) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Root `persist` opcode only accepts explicit rollback: all normal
+/// upgrades must go through signed `persist-release` verification.
+fn validate_persist_args(args: &[String], caller: Caller) -> Result<()> {
+    if !is_rollback_persist_args(args) {
+        bail!("persist 仅允许 rollback 模式，普通升级必须使用 persist-release");
+    }
+    validate_persist_base_args(&args[..3], caller)
 }
 
 /// Open a file the agent claims as release input / staged binary:
@@ -539,7 +551,7 @@ fn validate_persist_release_args(args: &[String], caller: Caller) -> Result<()> 
     if args.len() != 7 && args.len() != 8 {
         bail!("persist-release 参数数量错误");
     }
-    validate_persist_args(&args[..3], caller)?;
+    validate_persist_base_args(&args[..3], caller)?;
     if args[6] != expected_release_asset()? {
         bail!("persist-release 发布包资产名与当前架构不符");
     }
@@ -555,24 +567,6 @@ fn validate_persist_release_args(args: &[String], caller: Caller) -> Result<()> 
     validate_owned_regular_path(&args[4], caller, 4096, "signature")?;
     validate_owned_regular_path(&args[5], caller, MAX_BUNDLE_BYTES, "bundle")?;
     Ok(())
-}
-
-fn open_persist_staged(path: &str, caller: Caller) -> Result<std::fs::File> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .with_context(|| format!("打开 staged 失败: {path}"))?;
-    let meta = file.metadata()?;
-    if !meta.is_file()
-        || meta.uid() != caller.uid
-        || meta.uid() == 0
-        || meta.size() == 0
-        || meta.size() > MAX_STAGED_BYTES
-    {
-        bail!("persist staged 文件属性不安全");
-    }
-    Ok(file)
 }
 
 fn validate_watchdog_args(args: &[String], caller: Caller) -> Result<()> {
@@ -908,23 +902,17 @@ fn open_root_owned_rollback_backup() -> Result<(std::fs::File, String)> {
     Ok((file, actual))
 }
 
-fn run_persist_kind(prefix: &str, args: &[String], caller: Caller) -> Result<()> {
-    let kind = match args.get(3).map(String::as_str) {
-        None => "",
-        // Explicit operator rollback: restore both halves only from the
-        // root-owned backup pair, never from an agent-writable staged file.
-        Some("rollback") => "rollback",
-        Some(_) => bail!("persist 更新模式非法"),
-    };
-    if kind == "rollback" {
-        let (source, expected) = open_root_owned_rollback_backup()?;
-        if args[2] != expected {
-            bail!("persist rollback 期望哈希与 root 所有备份不一致，拒绝回退");
-        }
-        return run_persist_stream(prefix, &args[1], &expected, source, kind);
+fn run_persist_kind(prefix: &str, args: &[String]) -> Result<()> {
+    if !is_rollback_persist_args(args) {
+        bail!("persist 仅允许 rollback 模式，普通升级必须使用 persist-release");
     }
-    let staged = open_persist_staged(&args[0], caller)?;
-    run_persist_stream(prefix, &args[1], &args[2], staged, kind)
+    // Explicit operator rollback: restore both halves only from the
+    // root-owned backup pair, never from an agent-writable staged file.
+    let (source, expected) = open_root_owned_rollback_backup()?;
+    if args[2] != expected {
+        bail!("persist rollback 期望哈希与 root 所有备份不一致，拒绝回退");
+    }
+    run_persist_stream(prefix, &args[1], &expected, source, "rollback")
 }
 
 fn run_persist_stream(
@@ -1458,22 +1446,24 @@ mod tests {
     fn persist_validation_rejects_wrong_target_and_non_hex() {
         let c = Caller { uid: 999, gid: 999 };
         let good_hash = "a".repeat(64);
-        assert!(validate_persist_args(
-            &[
-                "/var/lib/flyx-agent/upgrade/flyx-agent".to_string(),
-                "/usr/local/bin/flyx-agent".to_string(),
-                good_hash.clone(),
-            ],
-            c,
-        )
-        .is_err()); // nonexistent staged file fails later, target itself is right
+        let staged = "/var/lib/flyx-agent/upgrade/flyx-agent".to_string();
+        let target = "/usr/local/bin/flyx-agent".to_string();
+        assert!(is_rollback_persist_args(&[
+            staged.clone(),
+            target.clone(),
+            good_hash.clone(),
+            "rollback".to_string(),
+        ]));
+        for bad in [
+            vec![staged.clone(), target.clone(), good_hash.clone()],
+            vec![staged.clone(), target.clone(), good_hash.clone(), "daemon".to_string()],
+        ] {
+            assert!(!is_rollback_persist_args(&bad));
+            assert!(validate_persist_args(&bad, c).is_err(), "accepted {bad:?}");
+        }
         // Wrong target fails before touching the filesystem.
         assert!(validate_persist_args(
-            &[
-                "/var/lib/flyx-agent/upgrade/flyx-agent".to_string(),
-                "/etc/passwd".to_string(),
-                good_hash,
-            ],
+            &[staged, "/etc/passwd".to_string(), good_hash, "rollback".to_string()],
             c,
         )
         .is_err());

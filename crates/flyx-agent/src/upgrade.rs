@@ -1440,7 +1440,7 @@ fn persist_target(exe: &Path, staging: &Path) -> Option<PathBuf> {
 /// symlinks, backs the current target up to `<target>.bak` with a
 /// hash sidecar, then atomically installs 0755 and re-verifies.
 pub(crate) const PERSIST_SCRIPT: &str = r#"
-staged="$1"; target="$2"; expected="$3"; update_kind="${4:-no}"
+staged="$1"; target="$2"; expected="$3"; update_kind="${4:-}"
 update_tmp=""
 update_bak_tmp=""
 bak_tmp=""
@@ -1526,7 +1526,7 @@ elif [ "$update_kind" = "rollback" ]; then
     cp "$update_dest" "$update_bak_tmp" && chmod 600 "$update_bak_tmp" \
       || { rm -f "$update_bak_tmp" "$tmp"; exit 18; }
   fi
-elif [ "$update_kind" != "no" ] && [ -n "$update_kind" ]; then
+else
   rm -f "$tmp"
   exit 18
 fi
@@ -1578,21 +1578,18 @@ exit 0
 fn persist_staged_install(
     staged: &Path,
     target: &Path,
-    update_kind: &str,
 ) -> Result<PathBuf> {
     if systemd_unit().is_none() {
         bail!("不在 systemd 下运行，无法通过 systemd-run 持久化安装");
     }
     let expected = sha256_file(staged)?;
     validate_sha256_hex(&expected)?;
-    let mut root_args: Vec<&std::ffi::OsStr> = vec![
+    let root_args: Vec<&std::ffi::OsStr> = vec![
         staged.as_os_str(),
         target.as_os_str(),
         std::ffi::OsStr::new(&expected),
+        std::ffi::OsStr::new("rollback"),
     ];
-    if !update_kind.is_empty() {
-        root_args.push(std::ffi::OsStr::new(update_kind));
-    }
     run_root_op_wait(
         crate::root_helper::RootOp::Persist,
         "flyx-upgrade-install",
@@ -2149,7 +2146,7 @@ fn install_binary_file(
             if let Some(target) = persist_target(&exe, &dir) {
                 let persist_result = match proof {
                     Some(proof) => persist_release_install(&staged, &target, proof, &version),
-                    None => persist_staged_install(&staged, &target, "rollback"),
+                    None => persist_staged_install(&staged, &target),
                 };
                 match persist_result {
                     Ok(bak) => {
@@ -2626,7 +2623,8 @@ mod tests {
         assert!(PERSIST_SCRIPT.contains("cat > \"$tmp\""));
         // Signed-release path refreshes only the root daemon copy from
         // the same verified bytes with exact root:root 0700 ownership.
-        assert!(PERSIST_SCRIPT.contains("update_kind=\"${4:-no}\""));
+        assert!(PERSIST_SCRIPT.contains("update_kind=\"${4:-}\""));
+        assert!(!PERSIST_SCRIPT.contains("update_kind != \"no\""));
         assert!(PERSIST_SCRIPT.contains("update_dest=/usr/local/lib/flyx/flyx-agent-rootd"));
         assert!(PERSIST_SCRIPT.contains("chown \"$update_owner\" \"$update_tmp\""));
         assert!(PERSIST_SCRIPT.contains("chmod \"$update_mode\" \"$update_tmp\""));
