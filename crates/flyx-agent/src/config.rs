@@ -154,22 +154,43 @@ pub fn allow_private_targets() -> bool {
     ALLOW_PRIVATE_TARGETS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-fn private_targets_marker_present() -> bool {
-    let path = Path::new(PRIVATE_TARGETS_MARKER_PATH);
+pub(crate) fn trusted_local_policy_file_metadata(uid: u32, mode: u32, is_file: bool) -> bool {
+    is_file && uid == 0 && mode & 0o022 == 0
+}
+
+pub(crate) fn trusted_local_policy_dir_metadata(uid: u32, mode: u32, is_dir: bool) -> bool {
+    is_dir && uid == 0 && mode & 0o022 == 0
+}
+
+/// Whether `path` is a root-owned, non-group/other-writable regular file
+/// inside a root-owned directory that is likewise not writable by group
+/// or others. Local policy approvals (allow-private marker, node-local
+/// config.json) must not be replaceable by the unprivileged agent or any
+/// other non-root user even when an install predates the root-owned
+/// config baseline.
+pub(crate) fn local_policy_file_is_trusted(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Ok(dir_meta) = std::fs::symlink_metadata(parent) else {
+        return false;
+    };
+    if !trusted_local_policy_dir_metadata(
+        dir_meta.uid(),
+        dir_meta.mode(),
+        dir_meta.file_type().is_dir(),
+    ) {
+        return false;
+    }
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if meta.uid() != 0 {
-            return false;
-        }
-    }
-    true
+    trusted_local_policy_file_metadata(meta.uid(), meta.mode(), meta.file_type().is_file())
+}
+
+fn private_targets_marker_present() -> bool {
+    local_policy_file_is_trusted(Path::new(PRIVATE_TARGETS_MARKER_PATH))
 }
 
 /// Apply a panel-requested runtime `allow_private_targets` change.
@@ -582,6 +603,20 @@ mod tests {
             vec!["mirror.example.com".to_string(), "mirror.example.com:8443".to_string()]
         );
         assert!(parse_download_hosts("").is_empty());
+    }
+
+    #[test]
+    fn local_policy_trust_requires_root_and_non_writable_path() {
+        assert!(super::trusted_local_policy_file_metadata(0, 0o100640, true));
+        assert!(super::trusted_local_policy_file_metadata(0, 0o100600, true));
+        assert!(!super::trusted_local_policy_file_metadata(1000, 0o100600, true));
+        assert!(!super::trusted_local_policy_file_metadata(0, 0o100660, true));
+        assert!(!super::trusted_local_policy_file_metadata(0, 0o100646, true));
+        assert!(!super::trusted_local_policy_file_metadata(0, 0o100600, false));
+        assert!(super::trusted_local_policy_dir_metadata(0, 0o40750, true));
+        assert!(!super::trusted_local_policy_dir_metadata(1000, 0o40750, true));
+        assert!(!super::trusted_local_policy_dir_metadata(0, 0o40770, true));
+        assert!(!super::trusted_local_policy_dir_metadata(0, 0o40755, false));
     }
 
     #[test]

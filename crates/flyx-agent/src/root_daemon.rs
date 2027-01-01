@@ -809,18 +809,18 @@ fn config_json_allows_private_targets(text: &str) -> bool {
 /// allow_private_targets. A panel request (or a direct RPC from a
 /// compromised agent) cannot satisfy this by itself.
 fn private_probe_local_approval() -> bool {
-    use std::os::unix::fs::MetadataExt;
     let marker = std::path::Path::new("/etc/flyx-agent/allow-private-targets");
-    if let Ok(meta) = std::fs::symlink_metadata(marker) {
-        if meta.is_file() && !meta.file_type().is_symlink() && meta.uid() == 0 {
-            return true;
-        }
+    if crate::config::local_policy_file_is_trusted(marker) {
+        return true;
     }
     let cfg = std::path::Path::new("/etc/flyx-agent/config.json");
+    if !crate::config::local_policy_file_is_trusted(cfg) {
+        return false;
+    }
     let Ok(meta) = std::fs::symlink_metadata(cfg) else {
         return false;
     };
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 || meta.len() > 1024 * 1024 {
+    if meta.len() == 0 || meta.len() > 1024 * 1024 {
         return false;
     }
     std::fs::read_to_string(cfg)
