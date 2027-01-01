@@ -1393,9 +1393,13 @@ pub(crate) const PERSIST_SCRIPT: &str = r#"
 staged="$1"; target="$2"; expected="$3"; update_kind="${4:-no}"
 update_tmp=""
 update_bak_tmp=""
+bak_tmp=""
+sidecar_tmp=""
 cleanup_tmp() {
   if [ -n "$update_tmp" ]; then rm -f "$update_tmp"; fi
   if [ -n "$update_bak_tmp" ]; then rm -f "$update_bak_tmp"; fi
+  if [ -n "$bak_tmp" ]; then rm -f "$bak_tmp"; fi
+  if [ -n "$sidecar_tmp" ]; then rm -f "$sidecar_tmp"; fi
 }
 trap cleanup_tmp 0
 if [ "$staged" != "stdin" ]; then
@@ -1424,10 +1428,9 @@ fi
 chmod 755 "$tmp" || { rm -f "$tmp"; exit 15; }
 installed=$(sha256sum "$tmp" 2>/dev/null | awk '{print $1}')
 [ "$installed" = "$expected" ] || { rm -f "$tmp"; exit 16; }
-# Signed-release self-update also refreshes the root daemon copy
-# (root:root 0700) from the same verified bytes. The previous copy is
-# saved to <dest>.bak so the watchdog can roll it back together with
-# the main binary.
+# Prepare the privileged root daemon counterpart without touching any
+# installed path yet; the final swaps happen together at the end.
+update_dest=""
 if [ "$update_kind" = "daemon" ]; then
   update_dest=/usr/local/lib/flyx/flyx-agent-rootd
   update_owner=root:root
@@ -1444,32 +1447,66 @@ if [ "$update_kind" = "daemon" ]; then
   if [ -f "$update_dest" ]; then
     update_bak_tmp=$(mktemp "$update_dir/.flyx-update-bak.XXXXXX") || { rm -f "$tmp"; exit 18; }
     cp "$update_dest" "$update_bak_tmp" && chmod 600 "$update_bak_tmp" \
-      && mv -f "$update_bak_tmp" "$update_dest.bak" \
       || { rm -f "$update_bak_tmp" "$tmp"; exit 18; }
-    update_bak_tmp=""
+  fi
+elif [ "$update_kind" = "rollback" ]; then
+  update_dest=/usr/local/lib/flyx/flyx-agent-rootd
+  update_owner=root:root
+  update_mode=0700
+  update_dir=$(dirname "$update_dest")
+  [ -d "$update_dir" ] && [ ! -L "$update_dir" ] || { rm -f "$tmp"; exit 18; }
+  if [ -f "$update_dest" ] && [ -f "$update_dest.bak" ]; then
+    [ ! -L "$update_dest" ] || { rm -f "$tmp"; exit 18; }
+    [ ! -L "$update_dest.bak" ] || { rm -f "$tmp"; exit 18; }
+    update_src_hash=$(sha256sum "$update_dest.bak" 2>/dev/null | awk '{print $1}')
+    # The paired root daemon backup must match the backup main binary
+    # being installed; otherwise roll back nothing rather than leave
+    # mixed privileged versions.
+    [ -n "$update_src_hash" ] && [ "$update_src_hash" = "$expected" ] || { rm -f "$tmp"; exit 18; }
+    update_tmp=$(mktemp "$update_dir/.flyx-update.XXXXXX") || { rm -f "$tmp"; exit 18; }
+    cp "$update_dest.bak" "$update_tmp" || { rm -f "$tmp"; exit 18; }
+    chown "$update_owner" "$update_tmp" || { rm -f "$tmp"; exit 18; }
+    chmod "$update_mode" "$update_tmp" || { rm -f "$tmp"; exit 18; }
+    update_bak_tmp=$(mktemp "$update_dir/.flyx-update-bak.XXXXXX") || { rm -f "$tmp"; exit 18; }
+    cp "$update_dest" "$update_bak_tmp" && chmod 600 "$update_bak_tmp" \
+      || { rm -f "$update_bak_tmp" "$tmp"; exit 18; }
   fi
 elif [ "$update_kind" != "no" ] && [ -n "$update_kind" ]; then
   rm -f "$tmp"
   exit 18
 fi
+# Prepare the main-binary backup + sidecar before swapping anything.
 if [ -f "$target" ]; then
   bak_tmp=$(mktemp "$dir/.flyx-agent.bak.XXXXXX") || { rm -f "$tmp"; exit 13; }
-  cp "$target" "$bak_tmp" && chmod 755 "$bak_tmp" && mv -f "$bak_tmp" "$target.bak" \
+  cp "$target" "$bak_tmp" && chmod 755 "$bak_tmp" \
     || { rm -f "$bak_tmp" "$tmp"; exit 13; }
-  bak_hash=$(sha256sum "$target.bak" 2>/dev/null | awk '{print $1}')
+  bak_hash=$(sha256sum "$bak_tmp" 2>/dev/null | awk '{print $1}')
   if [ -n "$bak_hash" ]; then
-    # Best-effort like before (a sidecar failure must not fail the
-    # install), but never write through a guessed path. chmod 644:
-    # mktemp creates 0600, and a non-root watchdog fallback must
-    # still be able to read the sidecar to verify the rollback.
+    # Best-effort sidecar (a failure must not fail the install), but
+    # never write through a guessed path. chmod 644: mktemp creates
+    # 0600, and a non-root watchdog fallback must still be able to
+    # read the sidecar to verify the rollback.
     sidecar_tmp=$(mktemp "$dir/.flyx-agent.bak.sha256.XXXXXX") || sidecar_tmp=""
     if [ -n "$sidecar_tmp" ]; then
       printf '%s  %s\n' "$bak_hash" "$(basename "$target").bak" > "$sidecar_tmp" \
         && chmod 644 "$sidecar_tmp" \
-        && mv -f "$sidecar_tmp" "$target.bak.sha256" \
-        || rm -f "$sidecar_tmp"
+        || { rm -f "$sidecar_tmp"; sidecar_tmp=""; }
     fi
   fi
+fi
+# Commit backups first (installed targets stay unchanged if any backup
+# step fails), then swap in the main binary and daemon copy last.
+if [ -n "$bak_tmp" ]; then
+  mv -f "$bak_tmp" "$target.bak" || { rm -f "$bak_tmp" "$tmp"; exit 13; }
+  bak_tmp=""
+fi
+if [ -n "$sidecar_tmp" ]; then
+  mv -f "$sidecar_tmp" "$target.bak.sha256" || rm -f "$sidecar_tmp"
+  sidecar_tmp=""
+fi
+if [ -n "$update_bak_tmp" ]; then
+  mv -f "$update_bak_tmp" "$update_dest.bak" || { rm -f "$update_bak_tmp" "$tmp"; exit 18; }
+  update_bak_tmp=""
 fi
 mv -f "$tmp" "$target" || { rm -f "$tmp"; exit 17; }
 if [ -n "$update_tmp" ]; then
@@ -1483,17 +1520,31 @@ exit 0
 /// Synchronously persist the staged binary over `target` via a
 /// root transient unit, so the outcome is known before replying
 /// to the panel. Returns the `.bak` path for the watchdog.
-fn persist_staged_install(staged: &Path, target: &Path) -> Result<PathBuf> {
+fn persist_staged_install(
+    staged: &Path,
+    target: &Path,
+    update_kind: &str,
+) -> Result<PathBuf> {
     if systemd_unit().is_none() {
         bail!("不在 systemd 下运行，无法通过 systemd-run 持久化安装");
     }
     let expected = sha256_file(staged)?;
     validate_sha256_hex(&expected)?;
+    let mut root_args: Vec<&std::ffi::OsStr> = vec![
+        staged.as_os_str(),
+        target.as_os_str(),
+        std::ffi::OsStr::new(&expected),
+    ];
+    if !update_kind.is_empty() {
+        root_args.push(std::ffi::OsStr::new(update_kind));
+    }
     run_root_op_wait(
         crate::root_helper::RootOp::Persist,
         "flyx-upgrade-install",
-        [staged.as_os_str(), target.as_os_str(), std::ffi::OsStr::new(&expected)],
-        Duration::from_secs(60),
+        root_args,
+        // The daemon's systemd-run wait is 100s; leave headroom for the
+        // copy/verification around it.
+        Duration::from_secs(110),
     )
     .context("持久化安装失败")?;
     // Confirm from our side too: the target now hashes to the
@@ -1560,7 +1611,9 @@ fn persist_release_install(
         crate::root_helper::RootOp::PersistRelease,
         "flyx-upgrade-install",
         root_args,
-        Duration::from_secs(120),
+        // Archive verification + version smoke + 100s persist wait; keep
+        // this above the daemon's worst-case execution budget.
+        Duration::from_secs(125),
     )
     .context("签名发布包持久化安装失败")?;
     let installed = sha256_file(target)
@@ -2041,7 +2094,7 @@ fn install_binary_file(
             if let Some(target) = persist_target(&exe, &dir) {
                 let persist_result = match proof {
                     Some(proof) => persist_release_install(&staged, &target, proof, &version),
-                    None => persist_staged_install(&staged, &target),
+                    None => persist_staged_install(&staged, &target, "rollback"),
                 };
                 match persist_result {
                     Ok(bak) => {
@@ -2517,6 +2570,7 @@ mod tests {
         // Failure exits keep their codes and clean up their temp.
         assert!(PERSIST_SCRIPT.contains("rm -f \"$bak_tmp\" \"$tmp\"; exit 13"));
         assert!(PERSIST_SCRIPT.contains("rm -f \"$tmp\"; exit 14"));
+        assert!(PERSIST_SCRIPT.contains("rm -f \"$tmp\"; exit 18"));
         // Root daemon path streams the candidate on stdin instead
         // of naming an agent-writable staged path to the root script.
         assert!(PERSIST_SCRIPT.contains("[ \"$staged\" = \"stdin\" ]"));
@@ -2533,6 +2587,11 @@ mod tests {
         // watchdog can revert both halves together.
         assert!(PERSIST_SCRIPT.contains("mktemp \"$update_dir/.flyx-update-bak.XXXXXX\""));
         assert!(PERSIST_SCRIPT.contains("mv -f \"$update_bak_tmp\" \"$update_dest.bak\""));
+        // Explicit rollback restores only the matching root daemon
+        // backup and refuses mismatched pairs.
+        assert!(PERSIST_SCRIPT.contains("elif [ \"$update_kind\" = \"rollback\" ]"));
+        assert!(PERSIST_SCRIPT.contains("update_src_hash=$(sha256sum \"$update_dest.bak\""));
+        assert!(PERSIST_SCRIPT.contains("[ \"$update_src_hash\" = \"$expected\" ]"));
     }
 
     #[test]

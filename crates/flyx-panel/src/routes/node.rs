@@ -800,10 +800,14 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
                 if crate::pending_uninstall::clear_by_key_id_in_tx(&tx, &old_key_id).is_err() {
                     return err_code(-2, "切换外部入口失败：清除待卸载记录失败，未更新");
                 }
+            }
+            if old_forward_mode != "external" && !old_secret.trim().is_empty() {
                 // The old agent will no longer authenticate as the
                 // node; record a teardown tombstone so an offline or
                 // failed synchronous cleanup is retried the moment it
-                // reconnects with the old secret.
+                // reconnects with the old secret. Only an actual
+                // agent->external switch creates a tombstone; editing
+                // an already-external node must not mint one.
                 let mut ktypes: Vec<String> = tx
                     .prepare("SELECT kernel_type FROM node_kernel WHERE node_id = ?1 ORDER BY id ASC")
                     .ok()
@@ -1193,6 +1197,11 @@ pub async fn node_delete(State(state): State<AppState>, Json(req): Json<Value>) 
                 "清理该节点 nft 规则失败，agent 上可能残留转发/防火墙/内核规则：{e}"
             ));
             nft_clear_error = Some(e.to_string());
+            // Forward-table cleanup failed even though the other
+            // runtime teardown steps may succeed: record a pending
+            // teardown tombstone so the old agent is asked to finish
+            // clearing the stale DNAT/quota rules on reconnect.
+            teardown_incomplete = true;
         }
         // clear_node_nftables only clears the forward table; also
         // clear the host firewall, stop the SNI mux and stop every
@@ -4994,6 +5003,35 @@ mod upgrade_tests {
             .query_row("SELECT forward_mode FROM node WHERE id = 6", [], |r| r.get(0))
             .unwrap();
         assert_eq!(mode, "external");
+    }
+
+    #[tokio::test]
+    async fn external_node_update_does_not_create_teardown_tombstone() {
+        let state = delete_test_state();
+        let id = 990_305;
+        insert_delete_test_node(&state, id, "secret-ext-already", true);
+        let resp = node_update(
+            State(state.clone()),
+            Json(json!({
+                "id": id,
+                "name": "renamed-ext",
+                "serverIp": "192.0.2.1",
+                "forwardMode": "external",
+            })),
+        )
+        .await;
+        assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
+        let count: i64 = state
+            .db
+            .get()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM pending_agent_teardown WHERE node_id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0, "external edit must not mint a teardown tombstone");
     }
 
     #[tokio::test]

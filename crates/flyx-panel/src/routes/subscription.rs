@@ -1218,7 +1218,7 @@ pub async fn subscription_save(State(state): State<AppState>, Json(req): Json<Va
                 {
                     return err_code(
                         -2,
-                        format!("订阅已保存，但被移除入站的凭据轮换失败，旧凭据可能仍可用: {e}"),
+                        format!("订阅保存失败并已回滚：被移除入站的凭据轮换失败，旧凭据可能仍可用: {e}；请重试"),
                     );
                 }
             }

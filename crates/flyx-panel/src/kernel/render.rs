@@ -15608,10 +15608,13 @@ fn validate_sni_fields(security: &Value, ctx: &str) -> Result<(), String> {
     }
     for name in server_names_list(security).map_err(|e| format!("{ctx}{e}"))? {
         let host = name.trim().trim_end_matches('.');
+        let is_ip = host.parse::<std::net::IpAddr>().is_ok();
         if host.is_empty()
-            || host.contains(|c: char| {
-                c.is_whitespace() || matches!(c, '/' | '@' | '#' | '?' | '_' | '*' | ':')
-            })
+            || (!is_ip
+                && host.contains(|c: char| {
+                    c.is_whitespace() || matches!(c, '/' | '@' | '#' | '?' | '_' | '*' | ':')
+                }))
+            || (!is_ip && host.contains(char::is_whitespace))
             || host.starts_with('.')
             || host.contains("..")
         {
@@ -15619,7 +15622,7 @@ fn validate_sni_fields(security: &Value, ctx: &str) -> Result<(), String> {
                 "{ctx}security.serverNames 值无效（应为裸域名/IP 列表，不能含 scheme/端口/路径/通配符）"
             ));
         }
-        if host.parse::<std::net::IpAddr>().is_err() && !valid_host_shape(host) {
+        if !is_ip && !valid_host_shape(host) {
             return Err(format!(
                 "{ctx}security.serverNames 值无效（应为裸域名/IP 列表）: {name}"
             ));
@@ -25192,6 +25195,18 @@ mod tests {
         .is_ok());
         assert!(validate_sni_fields(
             &json!({ "serverNames": ["https://a.example.com"] }),
+            ""
+        )
+        .is_err());
+        // Bare IPv6 literals contain ':' but are valid alongside
+        // hostnames and IPv4 in serverNames.
+        assert!(validate_sni_fields(
+            &json!({ "serverNames": ["2001:db8::1", "192.0.2.1", "a.example.com"] }),
+            ""
+        )
+        .is_ok());
+        assert!(validate_sni_fields(
+            &json!({ "serverNames": ["2001:db8::gg"] }),
             ""
         )
         .is_err());

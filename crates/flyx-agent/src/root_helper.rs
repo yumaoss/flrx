@@ -415,7 +415,8 @@ fn validate_root_op_args(op: RootOp, prefix: &str, args: &[String], caller: Call
 }
 
 fn validate_persist_args(args: &[String], caller: Caller) -> Result<()> {
-    if args.len() != 3 {
+    let rollback_ok = args.len() == 4 && args[3] == "rollback";
+    if args.len() != 3 && !rollback_ok {
         bail!("persist 参数数量错误");
     }
     if args[1] != AGENT_BIN_PATH {
@@ -785,10 +786,15 @@ fn run_systemd_op(op: RootOp, prefix: &str, args: &[String]) -> Result<()> {
 }
 
 fn run_persist_kind(prefix: &str, args: &[String], caller: Caller) -> Result<()> {
+    let kind = match args.get(3).map(String::as_str) {
+        None => "",
+        // Explicit operator rollback: also restore the root daemon copy
+        // from its root-owned .bak so the privileged pair stays paired.
+        Some("rollback") => "rollback",
+        Some(_) => bail!("persist 更新模式非法"),
+    };
     let staged = open_persist_staged(&args[0], caller)?;
-    // Plain persist must never refresh a privileged binary; only the
-    // signed persist-release path may pass a non-empty update_kind.
-    run_persist_stream(prefix, &args[1], &args[2], staged, "")
+    run_persist_stream(prefix, &args[1], &args[2], staged, kind)
 }
 
 fn run_persist_stream(
@@ -826,7 +832,10 @@ fn run_persist_stream(
     if let Some(mut stdin) = child.stdin.take() {
         let _ = std::io::copy(&mut staged, &mut stdin);
     }
-    let status = wait_child_timeout(&mut child, Duration::from_secs(120), "systemd-run")?;
+    // Keep this below the agent-side RPC timeout (110s staged / 125s
+    // release) so a slow-but-healthy install is not reported failed
+    // while the root script is still running.
+    let status = wait_child_timeout(&mut child, Duration::from_secs(100), "systemd-run")?;
     if !status.success() {
         bail!("systemd-run persist 失败（退出码 {:?}）", status.code());
     }

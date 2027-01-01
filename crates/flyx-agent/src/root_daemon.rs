@@ -631,6 +631,10 @@ pub(crate) fn validate_nft_request(args: &[String], stdin: Option<&str>) -> Resu
         [a, b, c, tbl, set, elem] if a == "delete" && b == "element" && c == "inet" => {
             tbl == "flyx_quota" && set == "blocked_ports" && valid_quota_element(elem)
         }
+        [a, b, c] if a == "-c" && b == "-f" && c == "-" => {
+            need_stdin = true;
+            true
+        }
         [a, b] if a == "-f" && b == "-" => {
             need_stdin = true;
             true
@@ -1842,6 +1846,9 @@ mod tests {
         ] {
             assert!(validate_nft_request(&args, None).is_ok(), "{args:?}");
         }
+        let mini = "table inet flyx_fw {}\ndelete table inet flyx_fw\n";
+        assert!(validate_nft_request(&s(&["-c", "-f", "-"]), Some(mini)).is_ok());
+        assert!(validate_nft_request(&s(&["-c", "-f", "-"]), None).is_err());
         for args in [
             s(&["flush", "ruleset"]),
             s(&["delete", "table", "inet", "filter"]),
