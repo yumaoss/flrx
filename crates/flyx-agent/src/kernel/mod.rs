@@ -382,9 +382,9 @@ mod kernel_privs {
     pub enum IdentityDecision {
         /// Drop to this per-kernel uid/gid before exec.
         Drop(u32, u32),
-        /// Run as the agent's own identity: acceptable when the agent is
-        /// itself unprivileged (it cannot setuid to anyone else), or when
-        /// the operator explicitly opted in via FLYX_ALLOW_KERNEL_AS_AGENT.
+        /// Run as the agent's own identity. Only reachable from unit tests
+        /// (FLYX_ALLOW_KERNEL_AS_AGENT is ignored in production builds):
+        /// the shared uid loses per-kernel isolation and egress guards.
         AsAgent,
         /// Root agent that cannot drop: refuse to start the kernel.
         Refuse,
@@ -416,7 +416,7 @@ mod kernel_privs {
         }
     }
 
-    pub fn allow_kernel_as_agent() -> bool {
+    fn env_allow_kernel_as_agent() -> bool {
         matches!(
             std::env::var("FLYX_ALLOW_KERNEL_AS_AGENT")
                 .unwrap_or_default()
@@ -425,6 +425,28 @@ mod kernel_privs {
                 .as_str(),
             "1" | "true" | "yes"
         )
+    }
+
+    pub(crate) fn allow_as_agent_decision(requested: bool, is_test_build: bool) -> bool {
+        requested && is_test_build
+    }
+
+    /// Whether the test-only AsAgent fallback is allowed. Production builds
+    /// must always refuse when a per-kernel identity drop is unavailable:
+    /// sharing the agent uid drops per-kernel isolation and egress guards.
+    pub fn allow_kernel_as_agent() -> bool {
+        let requested = env_allow_kernel_as_agent();
+        let allowed = allow_as_agent_decision(requested, cfg!(test));
+        if requested && !allowed {
+            static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            WARNED.get_or_init(|| {
+                warn!(
+                    "FLYX_ALLOW_KERNEL_AS_AGENT is ignored in production builds; \
+                     per-kernel identity drop via flyx-agent-rootd is required"
+                );
+            });
+        }
+        allowed
     }
 
     #[repr(C)]
@@ -515,9 +537,9 @@ mod kernel_privs {
     }
 
     /// Identity the kernel child must run as. Ok(Some) = drop to it,
-    /// Ok(None) = run as the agent identity (unprivileged agent or
-    /// explicit operator opt-in), Err = refuse to start (root agent
-    /// without a usable drop). This is the M6 fail-closed gate.
+    /// Ok(None) = run as the agent identity (unit tests only), Err =
+    /// refuse to start when no dedicated per-kernel drop is available.
+    /// This is the M6 fail-closed gate.
     pub fn process_ids(ktype: &str) -> Result<Option<(u32, u32)>> {
         let euid = unsafe { libc::geteuid() };
         let caps = effective_caps().unwrap_or(0);
@@ -541,7 +563,7 @@ mod kernel_privs {
                 Ok(None)
             }
             IdentityDecision::Refuse => bail!(
-                "内核 {ktype} 拒绝启动：无法降级到独立内核用户（需要 root daemon socket {} 与可用的每内核 uid/gid）。请检查 flyx-agent-rootd.service 或重新运行安装脚本；或显式设置 FLYX_ALLOW_KERNEL_AS_AGENT=1（不推荐）",
+                "内核 {ktype} 拒绝启动：无法降级到独立内核用户（需要 root daemon socket {} 与可用的每内核 uid/gid）。请检查 flyx-agent-rootd.service 或重新运行安装脚本；生产环境不会回退到与 Agent 共享 uid 运行",
                 crate::root_daemon::ROOT_DAEMON_SOCKET
             ),
         }
@@ -1064,8 +1086,16 @@ mod kernel_privs_tests {
             decide_identity(1000, true, Some((61100, 61100)), false),
             IdentityDecision::Drop(61100, 61100)
         );
-        // Explicit operator opt-in only.
+        // Explicit test-only opt-in path (production ignores the env var).
         assert_eq!(decide_identity(0, false, None, true), IdentityDecision::AsAgent);
+    }
+
+    #[test]
+    fn as_agent_override_is_disabled_in_production_builds() {
+        assert!(allow_as_agent_decision(true, true));
+        assert!(!allow_as_agent_decision(true, false));
+        assert!(!allow_as_agent_decision(false, true));
+        assert!(!allow_as_agent_decision(false, false));
     }
 
     #[test]
