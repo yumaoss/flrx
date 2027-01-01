@@ -397,6 +397,7 @@ export default function IndexPage() {
                     {need2fa && (
                       <Input
                         autoComplete="one-time-code"
+                        // eslint-disable-next-line jsx-a11y/no-autofocus -- focus the 2FA challenge field when it appears
                         autoFocus
                         classNames={{
                           inputWrapper:

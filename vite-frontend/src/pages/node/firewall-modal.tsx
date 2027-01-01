@@ -208,6 +208,7 @@ function ToggleCard({
       </div>
       <div
         className="shrink-0 flex items-center"
+        role="presentation"
         onClick={(e) => e.stopPropagation()}
       >
         <Switch
@@ -2711,8 +2712,9 @@ export function NodeFirewallModal({
                                           })
                                         }
                                       />
-                                      <span
-                                        className="text-[11px] font-medium text-default-600 cursor-pointer select-none"
+                                      <button
+                                        className="text-[11px] font-medium text-default-600 cursor-pointer select-none bg-transparent border-0 p-0"
+                                        type="button"
                                         onClick={() =>
                                           updateRule(rule.id, {
                                             rateLimit: rule.rateLimit
@@ -2726,7 +2728,7 @@ export function NodeFirewallModal({
                                         }
                                       >
                                         限流
-                                      </span>
+                                      </button>
                                     </div>
 
                                     {rule.rateLimit && (
