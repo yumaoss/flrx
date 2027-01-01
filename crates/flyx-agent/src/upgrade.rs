@@ -1974,7 +1974,7 @@ pub async fn upgrade_agent_with_options(
             )))
         }
     };
-    flyx_common::release::verify_release_checksums(&sums, &signature)
+    flyx_common::release::verify_release_checksums_for_version(&sums, &signature, &version)
         .map_err(|e| anyhow!("v{version} {e}"))?;
     let sums_text = String::from_utf8_lossy(&sums);
     let expected = match &panel {

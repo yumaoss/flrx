@@ -277,7 +277,8 @@ pub async fn login(
     Json(req): Json<Value>,
 ) -> Response {
     let login_started_ms = Utc::now().timestamp_millis();
-    let client_ip = extract_client_ip(&headers, peer.map(|Extension(ConnectInfo(a))| a));
+    let peer_addr = peer.as_ref().map(|Extension(ConnectInfo(a))| *a);
+    let client_ip = extract_client_ip(&headers, peer_addr);
 
     let username = str_field(&req, &["username", "user"]);
     let password = str_field(&req, &["password", "pwd"]);
@@ -520,7 +521,7 @@ pub async fn login(
     info!(user_id, username = %db_user, ip = %client_ip, "login succeeded");
     audit_event(&state, user_id, &db_user, "login.success", &client_ip, "password");
     let require_password_change = pwd_changed_at == 0;
-    let secure = request_is_secure(&headers);
+    let secure = request_is_secure(&headers, peer_addr);
     let cookie = build_session_cookie(&token, secure);
     let expires_at_ms = (login_started_ms.div_euclid(1000) + JWT_EXPIRE_DAYS * 86_400) * 1000;
     let mut resp = ok(json!({
@@ -541,6 +542,7 @@ pub async fn logout(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthUser>,
     headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
 ) -> Response {
     let now = Utc::now().timestamp_millis();
     if let Ok(conn) = state.db.get() {
@@ -550,7 +552,10 @@ pub async fn logout(
         );
         record_audit(&conn, auth.user_id, &auth.username, "logout", "", "");
     }
-    let secure = request_is_secure(&headers);
+    let secure = request_is_secure(
+        &headers,
+        peer.map(|Extension(ConnectInfo(a))| a),
+    );
     let mut resp = ok_empty().into_response();
     if let Ok(value) = HeaderValue::from_str(&build_clear_session_cookie(secure)) {
         resp.headers_mut().append(header::SET_COOKIE, value);

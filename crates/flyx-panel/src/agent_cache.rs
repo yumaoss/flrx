@@ -431,7 +431,7 @@ async fn valid_cached_entry_for(
         return None;
     }
     let sig = tokio::fs::read(&sig_path).await.ok()?;
-    flyx_common::release::verify_release_checksums(&checksums, &sig).ok()?;
+    flyx_common::release::verify_release_checksums_for_version(&checksums, &sig, version).ok()?;
     let expected = parse_checksums_for(&checksums, package_name)?;
     let package = vdir.join(package_name);
     let meta = tokio::fs::metadata(&package).await.ok()?;
@@ -571,8 +571,8 @@ pub async fn ensure_cached_package(
         }
         signature.extend_from_slice(&chunk);
     }
-    flyx_common::release::verify_release_checksums(&checksums, &signature)
-        .map_err(|e| format!("v{version} 发布清单签名校验失败，拒绝缓存: {e}"))?;
+    flyx_common::release::verify_release_checksums_for_version(&checksums, &signature, &version)
+        .map_err(|e| format!("v{version} 发布清单签名/版本校验失败，拒绝缓存: {e}"))?;
     let expected_sha = parse_checksums_for(&checksums, package_name).ok_or_else(|| {
         format!("v{version} checksums.txt 中缺少 {package_name} 的 SHA-256，拒绝缓存")
     })?;

@@ -1004,6 +1004,17 @@ fn run_persist_release_kind(
     }
     flyx_common::release::verify_release_checksums(&sums_bytes, &signature)
         .map_err(|e| anyhow!("发布清单签名校验失败: {e}"))?;
+    let manifest_version = flyx_common::release::release_manifest_version(&sums_bytes)
+        .map_err(|e| anyhow!("发布清单版本校验失败: {e}"))?;
+    if let Some(declared) = args.get(7) {
+        let declared_norm = crate::upgrade::normalize_version(declared)
+            .map_err(|e| anyhow!("persist-release 版本参数非法: {e}"))?;
+        if declared_norm != manifest_version {
+            bail!(
+                "persist-release 声明版本 v{declared_norm} 与签名清单版本 v{manifest_version} 不一致"
+            );
+        }
+    }
     let sums_text = String::from_utf8_lossy(&sums_bytes);
     let archive_expected = crate::upgrade::parse_checksum(&sums_text, asset)
         .ok_or_else(|| anyhow!("checksums 缺少 {asset}"))?;
@@ -1110,6 +1121,11 @@ fn run_persist_release_kind(
     }
     let reported = crate::upgrade::version_from_smoke_output(&smoke_out)
         .ok_or_else(|| anyhow!("无法从候选二进制 --version 输出解析版本号: {smoke_excerpt}"))?;
+    if reported != manifest_version {
+        bail!(
+            "候选二进制版本 v{reported} 与签名清单版本 v{manifest_version} 不一致，拒绝安装"
+        );
+    }
     let declared = args.get(7).map(String::as_str);
     let _version = crate::upgrade::enforce_release_version_policy(declared, &reported)
         .map_err(|e| anyhow!(e))?;

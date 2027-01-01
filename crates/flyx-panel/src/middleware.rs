@@ -186,7 +186,17 @@ pub(crate) fn cookie_csrf_rejected(req: &Request) -> bool {
     false
 }
 
-pub(crate) fn request_is_secure(headers: &HeaderMap) -> bool {
+/// Whether the client request arrived over HTTPS. `X-Forwarded-Proto`
+/// is only trusted when the direct peer is a configured trusted proxy
+/// (loopback by default); a direct client cannot spoof it to make the
+/// panel omit `Secure` or emit HSTS on plain HTTP.
+pub(crate) fn request_is_secure(
+    headers: &HeaderMap,
+    peer: Option<std::net::SocketAddr>,
+) -> bool {
+    if !crate::routes::helpers::peer_is_trusted_proxy(peer) {
+        return false;
+    }
     headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
@@ -451,6 +461,22 @@ mod tests {
         assert!(!should_skip("/api/v1/captcha/verify"));
         assert!(!should_skip("/api/v1/captcha/check/extra"));
         assert!(!should_skip("/api/v1/captcha/"));
+    }
+
+    #[test]
+    fn request_is_secure_trusts_forwarded_proto_only_from_trusted_peer() {
+        use axum::http::HeaderMap;
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-proto", "https".parse().unwrap());
+        let trusted = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1234));
+        let untrusted = Some(SocketAddr::new("192.0.2.10".parse().unwrap(), 1234));
+        crate::routes::helpers::set_trusted_proxies(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        assert!(super::request_is_secure(&h, trusted));
+        assert!(!super::request_is_secure(&h, untrusted));
+        assert!(!super::request_is_secure(&h, None));
+        h.insert("x-forwarded-proto", "http".parse().unwrap());
+        assert!(!super::request_is_secure(&h, trusted));
     }
 
     #[test]

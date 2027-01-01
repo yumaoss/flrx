@@ -16,7 +16,7 @@ use crate::master_key::MasterKey;
 use crate::middleware::{build_session_cookie, request_is_secure, AuthUser};
 use crate::routes::helpers::{err_code, err_msg, i64_field, ok, str_field, ApiResult};
 use crate::state::AppState;
-use axum::extract::{Extension, State};
+use axum::extract::{ConnectInfo, Extension, State};
 use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -443,6 +443,7 @@ pub async fn totp_setup_confirm(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthUser>,
     headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
     Json(req): Json<Value>,
 ) -> Response {
     // M2: confirm shares the login lockout bucket with the other
@@ -545,7 +546,13 @@ pub async fn totp_setup_confirm(
     }))
     .into_response();
     if !token.is_empty() {
-        let cookie = build_session_cookie(&token, request_is_secure(&headers));
+        let cookie = build_session_cookie(
+            &token,
+            request_is_secure(
+                &headers,
+                peer.map(|Extension(ConnectInfo(a))| a),
+            ),
+        );
         if let Ok(value) = HeaderValue::from_str(&cookie) {
             resp.headers_mut().append(header::SET_COOKIE, value);
         }
@@ -557,6 +564,7 @@ pub async fn totp_disable(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthUser>,
     headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
     Json(req): Json<Value>,
 ) -> Response {
     if !state
@@ -642,7 +650,13 @@ pub async fn totp_disable(
     }))
     .into_response();
     if !token.is_empty() {
-        let cookie = build_session_cookie(&token, request_is_secure(&headers));
+        let cookie = build_session_cookie(
+            &token,
+            request_is_secure(
+                &headers,
+                peer.map(|Extension(ConnectInfo(a))| a),
+            ),
+        );
         if let Ok(value) = HeaderValue::from_str(&cookie) {
             resp.headers_mut().append(header::SET_COOKIE, value);
         }

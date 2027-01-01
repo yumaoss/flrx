@@ -546,11 +546,23 @@ fn registered_source_set(
     interface_name: &str,
 ) -> Vec<String> {
     let mut set = BTreeSet::new();
+    // Loopback/unspecified/multicast addresses are never a legitimate
+    // entry-hop egress and would let local processes on the intermediate
+    // node bypass the source restriction (127.0.0.1 would match all
+    // local TCP connections to the intermediate port).
+    let usable = |canon: &str| -> bool {
+        let ip_part = canon.split('/').next().unwrap_or("");
+        ip_part
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast())
+    };
     let mut push_plain = |raw: &str, set: &mut BTreeSet<String>| {
         let v = raw.trim().trim_start_matches('[').trim_end_matches(']');
         if v.parse::<std::net::IpAddr>().is_ok() {
             if let Some(canon) = normalize_allowed_source(v) {
-                set.insert(canon);
+                if usable(&canon) {
+                    set.insert(canon);
+                }
             }
         }
     };
@@ -561,7 +573,9 @@ fn registered_source_set(
     push_plain(interface_name, &mut set);
     for tok in extra_ips.split([',', ';', '\n', ' ', '\t']) {
         if let Some(canon) = normalize_allowed_source(tok) {
-            set.insert(canon);
+            if usable(&canon) {
+                set.insert(canon);
+            }
         }
     }
     set.into_iter().collect()
@@ -1748,7 +1762,8 @@ pub async fn enforce_user_forward_quota(state: &AppState, user_id: i64) {
     }
 
     let limit_bytes = crate::routes::helpers::compute_flow_limit_bytes(flow_gb, flow_mib);
-    let global_blocked = (limit_bytes > 0 && (in_flow.saturating_add(out_flow)) >= limit_bytes)
+    let over_quota = limit_bytes > 0 && (in_flow.saturating_add(out_flow)) >= limit_bytes;
+    let global_blocked = over_quota
         || (exp_time > 0 && exp_time <= now)
         || (status != 1);
 
@@ -1824,8 +1839,20 @@ pub async fn enforce_user_forward_quota(state: &AppState, user_id: i64) {
             }
         }
     }
+    let has_active_sub = over_quota
+        && conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM subscription WHERE user_id = ?1 AND applied_active = 1)",
+                params![user_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            != 0;
     drop(conn);
     if to_pause.is_empty() {
+        if has_active_sub {
+            crate::jobs::spawn_reconcile_subscription_access(state, false);
+        }
         return;
     }
 
@@ -1904,6 +1931,9 @@ pub async fn enforce_user_forward_quota(state: &AppState, user_id: i64) {
                 );
             }
         }
+    }
+    if has_active_sub {
+        crate::jobs::spawn_reconcile_subscription_access(state, false);
     }
 }
 

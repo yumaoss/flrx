@@ -3,7 +3,8 @@ use crate::kernel::render::{
     ensure_client_credential_result, reconcile_subscription_access,
     rotate_single_credential_inbound_ids_if_unshared_result,
     rotate_single_credential_inbounds_result,
-    selector_inbound_ids, subscription_is_active, subscription_owner_active, sync_all_kernels,
+    selector_inbound_ids, subscription_is_active, subscription_owner_active,
+    subscription_owner_active_quota, sync_all_kernels,
 };
 use crate::kernel::subscription::{
     apply_template, apply_template_pipeline, builder_to_content, chain_role, collect_subscription_nodes,
@@ -1151,14 +1152,29 @@ pub async fn subscription_save(State(state): State<AppState>, Json(req): Json<Va
                 true
             } else {
                 conn.query_row(
-                    "SELECT status, exp_time FROM \"user\" WHERE id = ?1",
+                    "SELECT status, exp_time, COALESCE(flow, 0), COALESCE(flow_mib, 0),
+                            COALESCE(in_flow, 0), COALESCE(out_flow, 0)
+                     FROM \"user\" WHERE id = ?1",
                     params![uid],
-                    |r| Ok((r.get::<_, i32>(0)?, r.get::<_, i64>(1)?)),
+                    |r| {
+                        Ok((
+                            r.get::<_, i32>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, i64>(4)?,
+                            r.get::<_, i64>(5)?,
+                        ))
+                    },
                 )
                 .optional()
                 .ok()
                 .flatten()
-                .map(|(st, uexp)| subscription_owner_active(uid, true, st, uexp, now))
+                .map(|(st, uexp, fgb, fmib, inf, outf)| {
+                    subscription_owner_active_quota(
+                        uid, true, st, uexp, fgb, fmib, inf, outf, now,
+                    )
+                })
                 .unwrap_or(false)
             };
             let was_active = subscription_is_active(en, exp, up, down, limit, susp, now) && owner_ok;
@@ -1947,7 +1963,7 @@ pub async fn open_subscription(
         return (StatusCode::NOT_FOUND, "subscription not found").into_response();
     }
 
-    type OpenSubRow = (i64, String, String, i32, String, String, String, String, i64, i32, i64, i64, i64, i32, i64, String, i64, i32, i64, i32);
+    type OpenSubRow = (i64, String, String, i32, String, String, String, String, i64, i32, i64, i64, i64, i32, i64, String, i64, i32, i64, i32, i64, i64, i64, i64);
     // Drop the pooled SQLite connection before any `.await` so rate-limit
     // checks never hold a DB pool slot.
     let (row, is_global_token): (Option<OpenSubRow>, bool) = {
@@ -1965,10 +1981,11 @@ pub async fn open_subscription(
         let row: Option<OpenSubRow> = conn
             .query_row(
                 "SELECT s.id, s.uuid, s.password, s.source_all, s.inbound_ids, s.source_ids, s.group_ids, s.options, s.expire_time, s.enabled, s.upload_bytes, s.download_bytes, s.traffic_limit, s.max_pull_ips, s.ip_suspended_until, s.name,
-                        s.user_id, COALESCE(u.status, 0), COALESCE(u.exp_time, 0), (u.id IS NOT NULL)
+                        s.user_id, COALESCE(u.status, 0), COALESCE(u.exp_time, 0), (u.id IS NOT NULL),
+                        COALESCE(u.flow, 0), COALESCE(u.flow_mib, 0), COALESCE(u.in_flow, 0), COALESCE(u.out_flow, 0)
                  FROM subscription s LEFT JOIN \"user\" u ON u.id = s.user_id WHERE s.token = ?1 OR s.token = ?2",
                 params![lookup_token, clean_token],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?, r.get(16)?, r.get(17)?, r.get(18)?, r.get(19)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?, r.get(16)?, r.get(17)?, r.get(18)?, r.get(19)?, r.get(20)?, r.get(21)?, r.get(22)?, r.get(23)?)),
             )
             .optional()
             .ok()
@@ -1992,7 +2009,8 @@ pub async fn open_subscription(
         (row, is_global)
     };
 
-    let Some((sub_id, stored_uuid, stored_password, src_all, ib_ids, src_ids, grp_ids, opts, exp_time, enabled, up, down, limit, max_pull_ips, ip_suspended_until, sub_name, owner_id, owner_status, owner_exp, owner_exists)) = row else {
+    let Some((sub_id, stored_uuid, stored_password, src_all, ib_ids, src_ids, grp_ids, opts, exp_time, enabled, up, down, limit, max_pull_ips, ip_suspended_until, sub_name, owner_id, owner_status, owner_exp, owner_exists,
+        owner_flow_gb, owner_flow_mib, owner_in_flow, owner_out_flow)) = row else {
         if is_global_token {
             if !state
                 .check_rate_limit_ns("sub_tok", "global", 120, 60)
@@ -2085,8 +2103,18 @@ pub async fn open_subscription(
     }
     // Disabled/expired/exhausted: one placeholder info node explaining
     // why (frontend copy), regardless of the infoNodes switch.
-    let reason = if !subscription_owner_active(owner_id, owner_exists != 0, owner_status, owner_exp, now) {
-        "订阅所属用户已停用或到期"
+    let reason = if !subscription_owner_active_quota(
+        owner_id,
+        owner_exists != 0,
+        owner_status,
+        owner_exp,
+        owner_flow_gb,
+        owner_flow_mib,
+        owner_in_flow,
+        owner_out_flow,
+        now,
+    ) {
+        "订阅所属用户已停用、到期或流量超限"
     } else if enabled == 0 {
         "订阅已停用"
     } else if exp_time > 0 && exp_time <= now {
@@ -2327,12 +2355,14 @@ fn group_reach_snapshot(
     group_id: i64,
 ) -> Vec<(i64, std::collections::HashSet<i64>)> {
     let now = Utc::now().timestamp_millis();
-    let rows: Vec<(i64, String, i32, String, String, String, i32, i64, i64, i64, i64, i64, i64, i32, i64, i32)> =
+    let rows: Vec<(i64, String, i32, String, String, String, i32, i64, i64, i64, i64, i64, i64, i32, i64, i32, i64, i64, i64, i64)> =
         conn.prepare(
             "SELECT s.id, s.group_ids, s.source_all, s.inbound_ids, s.source_ids, s.options,
                     s.enabled, s.expire_time, s.upload_bytes, s.download_bytes, s.traffic_limit,
                     s.ip_suspended_until, s.user_id, COALESCE(u.status, 0),
-                    COALESCE(u.exp_time, 0), (u.id IS NOT NULL)
+                    COALESCE(u.exp_time, 0), (u.id IS NOT NULL),
+                    COALESCE(u.flow, 0), COALESCE(u.flow_mib, 0),
+                    COALESCE(u.in_flow, 0), COALESCE(u.out_flow, 0)
              FROM subscription s LEFT JOIN \"user\" u ON u.id = s.user_id",
         )
         .ok()
@@ -2340,7 +2370,8 @@ fn group_reach_snapshot(
             stmt.query_map([], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,
                     r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?,
-                    r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?))
+                    r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?, r.get(16)?, r.get(17)?,
+                    r.get(18)?, r.get(19)?))
             })
             .ok()
             .map(|it| it.flatten().collect())
@@ -2348,9 +2379,12 @@ fn group_reach_snapshot(
         .unwrap_or_default();
     rows.into_iter()
         .filter(|(_, gids, ..)| parse_id_list(gids).contains(&group_id))
-        .filter(|(_, _, _, _, _, _, en, exp, up, down, limit, susp, uid, ust, uexp, uexists)| {
+        .filter(|(_, _, _, _, _, _, en, exp, up, down, limit, susp, uid, ust, uexp, uexists, fgb, fmib, inf, outf)| {
             subscription_is_active(*en, *exp, *up, *down, *limit, *susp, now)
-                && subscription_owner_active(*uid, *uexists != 0, *ust, *uexp, now)
+                && subscription_owner_active_quota(
+                    *uid, *uexists != 0, *ust, *uexp,
+                    *fgb, *fmib, *inf, *outf, now,
+                )
         })
         .map(|(sid, gids, all, ibs, srcs, opts, ..)| {
             (sid, selector_inbound_ids(conn, &gids, all != 0, &ibs, &srcs, &opts))

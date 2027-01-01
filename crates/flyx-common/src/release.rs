@@ -15,10 +15,94 @@ pub const RELEASE_SIGNATURE_FILE: &str = "checksums.txt.sig";
 /// Expected size of a raw Ed25519 signature.
 pub const RELEASE_SIGNATURE_LEN: usize = 64;
 
+/// Signed version marker embedded in checksums.txt. The marker is
+/// inside the signed bytes, so a mirror/replay of an old signed
+/// release manifest cannot be installed under a different version URL.
+pub const RELEASE_VERSION_MARKER_PREFIX: &str = "# flyx-release-version:";
+
 const PINNED_PUBLIC_KEY_HEX: &str = include_str!("../../../release-public-key.hex");
 
+/// All pinned release public keys (one 64-hex key per non-comment line).
+/// Multiple keys permit a staged rotation: add the new key alongside the
+/// old one, publish a release signed by the old key to distribute the new
+/// verifier, then switch signing to the new key and retire the old line.
+pub fn pinned_public_keys_hex() -> Vec<&'static str> {
+    PINNED_PUBLIC_KEY_HEX
+        .lines()
+        .filter_map(|line| {
+            let t = line.trim();
+            (!t.is_empty() && !t.starts_with('#')).then_some(t)
+        })
+        .collect()
+}
+
 pub fn pinned_public_key_hex() -> &'static str {
-    PINNED_PUBLIC_KEY_HEX.trim()
+    // Compatibility helper: first pinned key (legacy single-key callers).
+    PINNED_PUBLIC_KEY_HEX
+        .lines()
+        .map(str::trim)
+        .find(|t| !t.is_empty() && !t.starts_with('#'))
+        .unwrap_or("")
+}
+
+/// Normalize/validate a semver-ish release version (`v` prefix stripped;
+/// three numeric core components; optional `-pre` suffix).
+pub fn normalize_release_version(raw: &str) -> Result<String, String> {
+    let v = raw.trim().trim_start_matches(['v', 'V']);
+    let (core, pre) = match v.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (v, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.len() != 3
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || p.len() > 6 || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(format!("版本号格式无效: {raw}"));
+    }
+    if let Some(pre) = pre {
+        if pre.is_empty()
+            || pre.len() > 32
+            || !pre
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            || pre.starts_with('.')
+            || pre.ends_with('.')
+            || pre.contains("..")
+        {
+            return Err(format!("版本号格式无效: {raw}"));
+        }
+        return Ok(format!("{core}-{pre}"));
+    }
+    Ok(core.to_string())
+}
+
+/// Extract the signed release version marker from a checksums manifest.
+/// Rejects missing, malformed, or conflicting markers.
+pub fn release_manifest_version(checksums: &[u8]) -> Result<String, String> {
+    let text = std::str::from_utf8(checksums)
+        .map_err(|_| "发布清单不是 UTF-8 文本".to_string())?;
+    let mut found: Option<String> = None;
+    for line in text.lines() {
+        let t = line.trim();
+        let Some(rest) = t.strip_prefix(RELEASE_VERSION_MARKER_PREFIX) else {
+            continue;
+        };
+        let v = normalize_release_version(rest)
+            .map_err(|e| format!("发布清单版本标记无效: {e}"))?;
+        if let Some(prev) = &found {
+            if prev != &v {
+                return Err(format!(
+                    "发布清单包含冲突的版本标记: v{prev} / v{v}"
+                ));
+            }
+        }
+        found = Some(v);
+    }
+    found.ok_or_else(|| {
+        "发布清单缺少已签名版本标记（# flyx-release-version: ...），拒绝未绑定版本的发布清单".to_string()
+    })
 }
 
 fn signed_message(checksums: &[u8]) -> Vec<u8> {
@@ -63,9 +147,65 @@ pub fn verify_release_checksums_with_key(
         .map_err(|_| "checksums.txt 发布签名校验失败，拒绝使用该发布清单".to_string())
 }
 
-/// Verify against the public key pinned at build time.
+/// Verify against any public key pinned at build time (multi-key rotation).
 pub fn verify_release_checksums(checksums: &[u8], signature: &[u8]) -> Result<(), String> {
-    verify_release_checksums_with_key(checksums, signature, pinned_public_key_hex())
+    let keys = pinned_public_keys_hex();
+    if keys.is_empty() {
+        return Err("未配置发布签名公钥".to_string());
+    }
+    let mut last_err = String::new();
+    for key in keys {
+        match verify_release_checksums_with_key(checksums, signature, key) {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// Verify the signature AND require the signed manifest version marker to
+/// equal `expected_version` (blocks replaying an old signed release).
+pub fn verify_release_checksums_for_version_with_key(
+    checksums: &[u8],
+    signature: &[u8],
+    public_key_hex: &str,
+    expected_version: &str,
+) -> Result<String, String> {
+    verify_release_checksums_with_key(checksums, signature, public_key_hex)?;
+    let expected = normalize_release_version(expected_version)?;
+    let actual = release_manifest_version(checksums)?;
+    if actual != expected {
+        return Err(format!(
+            "发布清单版本 v{actual} 与请求版本 v{expected} 不一致，拒绝使用（疑似重放旧发布）"
+        ));
+    }
+    Ok(actual)
+}
+
+/// Verify signature against pinned key(s) and bind the manifest version.
+pub fn verify_release_checksums_for_version(
+    checksums: &[u8],
+    signature: &[u8],
+    expected_version: &str,
+) -> Result<String, String> {
+    let expected = normalize_release_version(expected_version)?;
+    let keys = pinned_public_keys_hex();
+    if keys.is_empty() {
+        return Err("未配置发布签名公钥".to_string());
+    }
+    let mut last_err = String::new();
+    for key in keys {
+        match verify_release_checksums_for_version_with_key(
+            checksums,
+            signature,
+            key,
+            &expected,
+        ) {
+            Ok(v) => return Ok(v),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
 }
 
 /// Sign for release tooling/tests with a raw 32-byte Ed25519 seed.
@@ -99,7 +239,41 @@ mod tests {
     }
 
     #[test]
+    fn signed_manifest_version_binding_blocks_replay() {
+        let seed = [9u8; 32];
+        let signing = SigningKey::from_bytes(&seed);
+        let pk_hex = hex::encode(signing.verifying_key().to_bytes());
+        let sums = b"# flyx-release-version: 4.4.0\n0000000000000000000000000000000000000000000000000000000000000000  flrx-linux-amd64.tar.gz\n";
+        let sig = sign_release_checksums_with_key(sums, &seed);
+        assert_eq!(
+            verify_release_checksums_for_version_with_key(sums, &sig, &pk_hex, "4.4.0").unwrap(),
+            "4.4.0"
+        );
+        assert_eq!(
+            verify_release_checksums_for_version_with_key(sums, &sig, &pk_hex, "v4.4.0").unwrap(),
+            "4.4.0"
+        );
+        assert!(verify_release_checksums_for_version_with_key(sums, &sig, &pk_hex, "4.4.1").is_err());
+        let no_marker = b"0000000000000000000000000000000000000000000000000000000000000000  flrx-linux-amd64.tar.gz\n";
+        let sig2 = sign_release_checksums_with_key(no_marker, &seed);
+        assert!(verify_release_checksums_with_key(no_marker, &sig2, &pk_hex).is_ok());
+        assert!(verify_release_checksums_for_version_with_key(no_marker, &sig2, &pk_hex, "4.4.0").is_err());
+        assert!(release_manifest_version(no_marker).is_err());
+        let conflict = b"# flyx-release-version: 4.4.0\n# flyx-release-version: 4.4.1\n";
+        assert!(release_manifest_version(conflict).is_err());
+        let bad = b"# flyx-release-version: 4.4\n";
+        assert!(release_manifest_version(bad).is_err());
+        assert_eq!(normalize_release_version("v4.4.0-rc.2").unwrap(), "4.4.0-rc.2");
+    }
+
+    #[test]
     fn pinned_public_key_is_valid_ed25519() {
+        let keys = pinned_public_keys_hex();
+        assert!(!keys.is_empty());
+        for key in keys {
+            let bytes = parse_public_key_hex(key).unwrap();
+            assert!(VerifyingKey::from_bytes(&bytes).is_ok());
+        }
         let bytes = parse_public_key_hex(pinned_public_key_hex()).unwrap();
         assert!(VerifyingKey::from_bytes(&bytes).is_ok());
     }

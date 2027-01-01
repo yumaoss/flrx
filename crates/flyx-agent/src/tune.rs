@@ -14,8 +14,8 @@ use tracing::{info, warn};
 /// (which only reads the legacy name) still sees the tune;
 /// migration/mirroring happens on agent startup / apply, see
 /// `reapply_persisted_tune_on_startup`.
-const SYSCTL_CONF_PATH: &str = "/etc/sysctl.d/99-zz-flyx-tune.conf";
-const LEGACY_SYSCTL_CONF_PATH: &str = "/etc/sysctl.d/99-flyx-tune.conf";
+pub(crate) const SYSCTL_CONF_PATH: &str = "/etc/sysctl.d/99-zz-flyx-tune.conf";
+pub(crate) const LEGACY_SYSCTL_CONF_PATH: &str = "/etc/sysctl.d/99-flyx-tune.conf";
 const SYSCTL_CONF_NAME: &str = "99-zz-flyx-tune.conf";
 const LEGACY_SYSCTL_CONF_NAME: &str = "99-flyx-tune.conf";
 const SNAPSHOT_FILE_NAME: &str = "tune-snapshot.conf";
@@ -116,6 +116,44 @@ const INSPECT_KEYS: &[&str] = &[
     "net.netfilter.nf_conntrack_tcp_timeout_fin_wait",
     "net.netfilter.nf_conntrack_tcp_timeout_close_wait",
 ];
+
+pub(crate) fn is_tune_conf_path(path: &str) -> bool {
+    path == SYSCTL_CONF_PATH || path == LEGACY_SYSCTL_CONF_PATH
+}
+
+/// Root-daemon validation for persisted tune conf content (written to
+/// /etc/sysctl.d and loaded by root at boot). Only FLYX-managed keys
+/// with typed values and comment/blank lines are accepted, so a
+/// compromised agent cannot persist arbitrary sysctl settings such as
+/// kernel.core_pattern through the root daemon.
+pub(crate) fn validate_tune_conf_content(content: &str) -> Result<(), String> {
+    if content.len() > 64 * 1024 {
+        return Err("调优持久化配置过大".to_string());
+    }
+    if content.bytes().any(|b| b == 0) {
+        return Err("调优持久化配置包含 NUL".to_string());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for (idx, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            return Err(format!("调优持久化配置第 {} 行不是 key=value", idx + 1));
+        };
+        let key = key.trim();
+        let value = value.trim();
+        if !MANAGED_TUNE_KEYS.contains(&key) {
+            return Err(format!("调优持久化配置含非受管键: {key}"));
+        }
+        if !seen.insert(key.to_string()) {
+            return Err(format!("调优持久化配置含重复键: {key}"));
+        }
+        validate_persisted_managed_entry(key, value)?;
+    }
+    Ok(())
+}
 
 /// Forwarding switches have more than one owner: Docker sets
 /// ip_forward=1 itself, and nft_forward.rs `ensure_ip_forwarding`
@@ -3287,18 +3325,15 @@ pub fn reapply_persisted_tune_on_startup() {
 }
 
 /// Persist the tune conf by truncating the existing file in
-/// place. The canonical unit narrows ReadWritePaths to the tune
-/// conf files under ProtectSystem=strict, so the parent
-/// directory is read-only in the agent's mount namespace: an
-/// atomic tmp-file+rename (write_file_atomic) or an unlink would
-/// fail EROFS. The install scripts pre-create both files
-/// agent-owned 0600; create is only a fallback for
-/// writable-parent installs. A symlinked/non-regular conf is
-/// refused — in-place write would follow it outside
-/// /etc/sysctl.d — and so is a file with extra hard links
-/// (nlink > 1), whose other name would silently change too,
-/// unless the caller verified the extra link is exactly the
-/// other tune file (`allow_shared_inode`).
+/// place. Production paths under /etc/sysctl.d are root-owned and
+/// not writable by the agent: those writes go through the root
+/// daemon's typed TuneConf RPC (managed keys/values validated on
+/// the daemon side), which rewrites the pre-created file in
+/// place. Temp paths used by tests keep the direct-write path.
+/// A symlinked/non-regular conf is refused, and so is a file
+/// with extra hard links (nlink > 1), whose other name would
+/// silently change too, unless the caller verified the extra
+/// link is exactly the other tune file (`allow_shared_inode`).
 fn write_tune_conf_in_place(path: &Path, content: &[u8]) -> std::io::Result<()> {
     write_tune_conf_in_place_inner(path, content, false)
 }
@@ -3309,6 +3344,18 @@ fn write_tune_conf_in_place_inner(
     allow_shared_inode: bool,
 ) -> std::io::Result<()> {
     use std::io::{Seek, SeekFrom, Write};
+    if let Some(path_str) = path.to_str() {
+        if is_tune_conf_path(path_str) {
+            let text = std::str::from_utf8(content).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "调优持久化配置不是 UTF-8",
+                )
+            })?;
+            return crate::root_daemon::tune_conf_write_sync(path_str, text)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()));
+        }
+    }
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(std::io::Error::new(
@@ -3371,7 +3418,7 @@ fn is_valid_sysctl_value(v: &str) -> bool {
     !v.is_empty()
         && v.len() <= 64
         && v.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '\t' | '.' | '_' | '-'))
 }
 
 fn parse_uint_in(v: &str, lo: u64, hi: u64) -> Option<u64> {
@@ -3425,14 +3472,18 @@ fn validate_sysctl_entry(key: &str, value: &str) -> Result<(), String> {
         "net.ipv4.tcp_keepalive_time" => parse_uint_in(value, 1, 86400).is_some(),
         "net.ipv4.tcp_keepalive_intvl" => parse_uint_in(value, 1, 3600).is_some(),
         "net.ipv4.tcp_keepalive_probes" => parse_uint_in(value, 1, 100).is_some(),
-        "net.ipv4.tcp_notsent_lowat" => parse_uint_in(value, 0, 1 << 30).is_some(),
+        // Kernel-reported snapshots can carry the full u32 range
+        // (e.g. tcp_notsent_lowat=4294967295 means "unlimited").
+        "net.ipv4.tcp_notsent_lowat" => {
+            parse_uint_in(value, 0, u64::from(u32::MAX)).is_some()
+        }
         // "min default max" triples, non-decreasing.
         "net.ipv4.tcp_rmem" | "net.ipv4.tcp_wmem" => {
             let parts: Vec<&str> = value.split_whitespace().collect();
             parts.len() == 3
                 && parts
                     .iter()
-                    .map(|p| parse_uint_in(p, 256, 1 << 30))
+                    .map(|p| parse_uint_in(p, 256, u64::from(u32::MAX)))
                     .collect::<Option<Vec<_>>>()
                     .is_some_and(|n| n[0] <= n[1] && n[1] <= n[2])
         }
@@ -3481,6 +3532,53 @@ mod tests {
         assert!(!is_valid_sysctl_value(""));
         assert!(!is_valid_sysctl_value("1\nkernel.core_pattern=|/tmp/x"));
         assert!(!is_valid_sysctl_value("1;id"));
+    }
+
+    #[test]
+    fn restore_values_accept_u32_max_and_tab_separated_vectors() {
+        assert!(validate_persisted_managed_entry(
+            "net.ipv4.tcp_notsent_lowat",
+            "4294967295"
+        )
+        .is_ok());
+        assert!(validate_persisted_managed_entry(
+            "net.ipv4.tcp_rmem",
+            "4096\t87380\t6291456"
+        )
+        .is_ok());
+        assert!(validate_sysctl_entry(
+            "net.ipv4.tcp_wmem",
+            "4096\t16384\t4194304"
+        )
+        .is_ok());
+        assert!(validate_persisted_managed_entry(
+            "net.ipv4.tcp_notsent_lowat",
+            "4294967296"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn tune_conf_content_validator_allows_only_managed_keys() {
+        assert!(is_tune_conf_path(SYSCTL_CONF_PATH));
+        assert!(is_tune_conf_path(LEGACY_SYSCTL_CONF_PATH));
+        assert!(!is_tune_conf_path("/etc/sysctl.d/99-evil.conf"));
+        let good = "# Generated by flyx-agent (profile=relay)\n# flyx-skipped: x\nnet.ipv4.ip_forward = 1\nnet.ipv4.tcp_rmem = 4096\t87380\t6291456\nnet.ipv4.tcp_notsent_lowat = 4294967295\n";
+        assert!(validate_tune_conf_content(good).is_ok());
+        assert!(validate_tune_conf_content("").is_ok());
+        assert!(validate_tune_conf_content("net.ipv4.ip_forward = 1\n").is_ok());
+        for bad in [
+            "kernel.core_pattern = |/tmp/x\n",
+            "net.ipv4.ip_forward = 999\n",
+            "net.ipv4.ip_forward = 1\nnet.ipv4.ip_forward = 0\n",
+            "net.ipv4.ip_forward\n",
+            "net.ipv4.tcp_rmem = 1\n",
+            "net.ipv4.ip_forward = 1\u{0}\n",
+        ] {
+            assert!(validate_tune_conf_content(bad).is_err(), "accepted {bad:?}");
+        }
+        let huge = format!("# {}\n", "x".repeat(65 * 1024));
+        assert!(validate_tune_conf_content(&huge).is_err());
     }
 
     #[test]

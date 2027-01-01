@@ -2132,6 +2132,7 @@ fn verify_package_sha_against_upstream(version: &str, package_sha: &str) -> Resu
     let base = format!("https://github.com/yumaoss/flrx/releases/download/v{norm_ver}");
     let checksums_url = format!("{base}/checksums.txt");
     let signature_url = format!("{base}/{}", flyx_common::release::RELEASE_SIGNATURE_FILE);
+    let expected_version = norm_ver.clone();
     // Run the isolated current_thread Tokio runtime on a dedicated OS
     // thread so this helper can never panic with "Cannot start a
     // runtime from within a runtime" even if called inside an async
@@ -2199,7 +2200,11 @@ fn verify_package_sha_against_upstream(version: &str, package_sha: &str) -> Resu
                 4096,
             )
             .await?;
-            flyx_common::release::verify_release_checksums(&checksums, &signature)?;
+            flyx_common::release::verify_release_checksums_for_version(
+                &checksums,
+                &signature,
+                &expected_version,
+            )?;
             String::from_utf8(checksums)
                 .map_err(|_| "checksums.txt 非 UTF-8 文本，拒绝升级".to_string())
         })

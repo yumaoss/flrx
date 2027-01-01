@@ -4794,6 +4794,31 @@ pub fn subscription_owner_active(
             && (owner_exp_time <= 0 || owner_exp_time > now_ms))
 }
 
+/// Owner gate including the user's global traffic quota: subscription
+/// traffic is added to the owner's `in_flow`/`out_flow`, so a user over
+/// their flow limit loses kernel subscription access just like their
+/// forwards are paused by quota enforcement.
+pub fn subscription_owner_active_quota(
+    user_id: i64,
+    owner_exists: bool,
+    owner_status: i32,
+    owner_exp_time: i64,
+    owner_flow_gb: i64,
+    owner_flow_mib: i64,
+    owner_in_flow: i64,
+    owner_out_flow: i64,
+    now_ms: i64,
+) -> bool {
+    if !subscription_owner_active(user_id, owner_exists, owner_status, owner_exp_time, now_ms) {
+        return false;
+    }
+    if user_id <= 0 {
+        return true;
+    }
+    let limit = crate::routes::helpers::compute_flow_limit_bytes(owner_flow_gb, owner_flow_mib);
+    limit <= 0 || owner_in_flow.saturating_add(owner_out_flow) < limit
+}
+
 /// Map inbound_id -> client credentials entitled to use it, computed from
 /// the same selector logic that renders subscription bodies, so what a
 /// subscription is shown is exactly what the kernel accepts.
@@ -4825,11 +4850,12 @@ fn clients_by_inbound(conn: &Connection) -> HashMap<i64, Vec<ClientCred>> {
         }
     }
 
-    let subs: Vec<(i64, String, String, String, i32, String, String, String, i64, i32, i64, i64, i64, i64, i64, i32, i64, i32)> =
+    let subs: Vec<(i64, String, String, String, i32, String, String, String, i64, i32, i64, i64, i64, i64, i64, i32, i64, i32, i64, i64, i64, i64)> =
         conn.prepare(
             "SELECT s.id, s.uuid, s.password, s.group_ids, s.source_all, s.inbound_ids, s.source_ids, s.options,
                     s.expire_time, s.enabled, s.upload_bytes, s.download_bytes, s.traffic_limit, s.ip_suspended_until,
-                    s.user_id, COALESCE(u.status, 0), COALESCE(u.exp_time, 0), (u.id IS NOT NULL)
+                    s.user_id, COALESCE(u.status, 0), COALESCE(u.exp_time, 0), (u.id IS NOT NULL),
+                    COALESCE(u.flow, 0), COALESCE(u.flow_mib, 0), COALESCE(u.in_flow, 0), COALESCE(u.out_flow, 0)
              FROM subscription s LEFT JOIN \"user\" u ON u.id = s.user_id ORDER BY s.id ASC",
         )
         .ok()
@@ -4839,6 +4865,7 @@ fn clients_by_inbound(conn: &Connection) -> HashMap<i64, Vec<ClientCred>> {
                     r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,
                     r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?,
                     r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?, r.get(16)?, r.get(17)?,
+                    r.get(18)?, r.get(19)?, r.get(20)?, r.get(21)?,
                 ))
             })
             .ok()
@@ -4848,7 +4875,8 @@ fn clients_by_inbound(conn: &Connection) -> HashMap<i64, Vec<ClientCred>> {
 
     for (id, uuid, password, group_ids, source_all, inbound_ids, source_ids, options,
          expire_time, enabled, upload, download, limit, ip_suspended_until,
-         user_id, owner_status, owner_exp, owner_exists) in subs
+         user_id, owner_status, owner_exp, owner_exists,
+         owner_flow_gb, owner_flow_mib, owner_in_flow, owner_out_flow) in subs
     {
         let uuid = match crate::subscription_crypto::decrypt_with_process(
             crate::subscription_crypto::CredentialKind::Uuid,
@@ -4875,7 +4903,10 @@ fn clients_by_inbound(conn: &Connection) -> HashMap<i64, Vec<ClientCred>> {
         }
         if !subscription_is_active(
             enabled, expire_time, upload, download, limit, ip_suspended_until, now,
-        ) || !subscription_owner_active(user_id, owner_exists != 0, owner_status, owner_exp, now)
+        ) || !subscription_owner_active_quota(
+            user_id, owner_exists != 0, owner_status, owner_exp,
+            owner_flow_gb, owner_flow_mib, owner_in_flow, owner_out_flow, now,
+        )
         {
             continue;
         }
@@ -14103,14 +14134,16 @@ fn precheck_kernel_metered(
         return Ok(false);
     }
     let now = Utc::now().timestamp_millis();
-    let subs: Vec<(String, String, String, i32, String, String, String, i64, i32, i64, i64, i64, i64, i64, i32, i64, i32)> = {
+    let subs: Vec<(String, String, String, i32, String, String, String, i64, i32, i64, i64, i64, i64, i64, i32, i64, i32, i64, i64, i64, i64)> = {
         let mut stmt = conn
             .prepare(
                 "SELECT s.uuid, s.password, s.group_ids, s.source_all, s.inbound_ids, s.source_ids, s.options,
                         s.expire_time, s.enabled, s.upload_bytes, s.download_bytes,
                         s.traffic_limit, s.ip_suspended_until,
                         s.user_id, COALESCE(u.status, 0), COALESCE(u.exp_time, 0),
-                        (u.id IS NOT NULL)
+                        (u.id IS NOT NULL),
+                        COALESCE(u.flow, 0), COALESCE(u.flow_mib, 0),
+                        COALESCE(u.in_flow, 0), COALESCE(u.out_flow, 0)
                  FROM subscription s LEFT JOIN \"user\" u ON u.id = s.user_id",
             )
             .map_err(|e| format!("数据库错误：预检读取订阅失败: {e}"))?;
@@ -14120,7 +14153,7 @@ fn precheck_kernel_metered(
                     r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?,
                     r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?,
                     r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?,
-                    r.get(15)?, r.get(16)?,
+                    r.get(15)?, r.get(16)?, r.get(17)?, r.get(18)?, r.get(19)?, r.get(20)?,
                 ))
             })
             .map_err(|e| format!("数据库错误：预检读取订阅失败: {e}"))?;
@@ -14128,7 +14161,9 @@ fn precheck_kernel_metered(
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| format!("数据库错误：预检读取订阅失败: {e}"))?
     };
-    for (uuid, password, gids, all, ibs, srcs, opts, exp, en, up, down, limit, susp, uid, ust, uexp, uexists) in subs {
+    for (uuid, password, gids, all, ibs, srcs, opts, exp, en, up, down, limit, susp, uid, ust, uexp, uexists,
+         owner_flow_gb, owner_flow_mib, owner_in_flow, owner_out_flow) in subs
+    {
         let uuid = match crate::subscription_crypto::decrypt_with_process(
             crate::subscription_crypto::CredentialKind::Uuid,
             &uuid,
@@ -14157,7 +14192,10 @@ fn precheck_kernel_metered(
             continue;
         }
         if !subscription_is_active(en, exp, up, down, limit, susp, now)
-            || !subscription_owner_active(uid, uexists != 0, ust, uexp, now)
+            || !subscription_owner_active_quota(
+                uid, uexists != 0, ust, uexp,
+                owner_flow_gb, owner_flow_mib, owner_in_flow, owner_out_flow, now,
+            )
         {
             continue;
         }
@@ -19172,14 +19210,16 @@ pub fn rotate_single_credential_inbound_ids_if_unshared_result(
     let now = Utc::now().timestamp_millis();
     type SubRow = (
         i64, String, i32, String, String, String, i32, i64, i64, i64, i64, i64, i64, i32,
-        i64, i32,
+        i64, i32, i64, i64, i64, i64,
     );
     let rows: Vec<SubRow> = conn
         .prepare(
             "SELECT s.id, s.group_ids, s.source_all, s.inbound_ids, s.source_ids, s.options,
                     s.enabled, s.expire_time, s.upload_bytes, s.download_bytes, s.traffic_limit,
                     s.ip_suspended_until, s.user_id, COALESCE(u.status, 0),
-                    COALESCE(u.exp_time, 0), (u.id IS NOT NULL)
+                    COALESCE(u.exp_time, 0), (u.id IS NOT NULL),
+                    COALESCE(u.flow, 0), COALESCE(u.flow_mib, 0),
+                    COALESCE(u.in_flow, 0), COALESCE(u.out_flow, 0)
              FROM subscription s LEFT JOIN \"user\" u ON u.id = s.user_id",
         )
         .map_err(|e| anyhow!("共享凭据轮换共享面查询失败: {e}"))?
@@ -19188,6 +19228,7 @@ pub fn rotate_single_credential_inbound_ids_if_unshared_result(
                 r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,
                 r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?,
                 r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?,
+                r.get(16)?, r.get(17)?, r.get(18)?, r.get(19)?,
             ))
         })
         .map_err(|e| anyhow!("共享凭据轮换共享面读取失败: {e}"))?
@@ -19197,13 +19238,17 @@ pub fn rotate_single_credential_inbound_ids_if_unshared_result(
     for (
         sid, group_ids, source_all, inbound_ids, source_ids, options, enabled, expire,
         up, down, limit, ip_susp, user_id, owner_status, owner_exp, owner_exists,
+        owner_flow_gb, owner_flow_mib, owner_in_flow, owner_out_flow,
     ) in rows
     {
         if Some(sid) == exclude_subscription_id {
             continue;
         }
         if !subscription_is_active(enabled, expire, up, down, limit, ip_susp, now)
-            || !subscription_owner_active(user_id, owner_exists != 0, owner_status, owner_exp, now)
+            || !subscription_owner_active_quota(
+                user_id, owner_exists != 0, owner_status, owner_exp,
+                owner_flow_gb, owner_flow_mib, owner_in_flow, owner_out_flow, now,
+            )
         {
             continue;
         }
@@ -19314,28 +19359,34 @@ pub async fn reconcile_subscription_access(state: &AppState) {
     let now = Utc::now().timestamp_millis();
     let transitions: Vec<(i64, bool)> = {
         let Ok(conn) = state.db.get() else { return };
-        let rows: Vec<(i64, i32, i64, i64, i64, i64, i64, i32, i64, i32, i64, i32)> = conn
+        let rows: Vec<(i64, i32, i64, i64, i64, i64, i64, i32, i64, i32, i64, i32, i64, i64, i64, i64)> = conn
             .prepare(
                 "SELECT s.id, s.enabled, s.expire_time, s.upload_bytes, s.download_bytes,
                         s.traffic_limit, s.ip_suspended_until, s.applied_active,
                         s.user_id, COALESCE(u.status, 0), COALESCE(u.exp_time, 0),
-                        (u.id IS NOT NULL)
+                        (u.id IS NOT NULL),
+                        COALESCE(u.flow, 0), COALESCE(u.flow_mib, 0),
+                        COALESCE(u.in_flow, 0), COALESCE(u.out_flow, 0)
                  FROM subscription s LEFT JOIN \"user\" u ON u.id = s.user_id
                  ORDER BY s.id ASC",
             )
             .ok()
             .and_then(|mut stmt| {
                 stmt.query_map([], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?))
                 })
                 .ok()
                 .map(|it| it.flatten().collect())
             })
             .unwrap_or_default();
         let mut out = Vec::new();
-        for (id, enabled, expire, up, down, limit, ip_susp, applied, user_id, owner_status, owner_exp, owner_exists) in rows {
+        for (id, enabled, expire, up, down, limit, ip_susp, applied, user_id, owner_status, owner_exp, owner_exists,
+             owner_flow_gb, owner_flow_mib, owner_in_flow, owner_out_flow) in rows {
             let desired = subscription_is_active(enabled, expire, up, down, limit, ip_susp, now)
-                && subscription_owner_active(user_id, owner_exists != 0, owner_status, owner_exp, now);
+                && subscription_owner_active_quota(
+                    user_id, owner_exists != 0, owner_status, owner_exp,
+                    owner_flow_gb, owner_flow_mib, owner_in_flow, owner_out_flow, now,
+                );
             let needs = (desired && applied != 1) || (!desired && applied != 0);
             if needs {
                 if !desired && applied == 1 {
@@ -19451,6 +19502,79 @@ fn mux_backend_for_target(
     }
 }
 
+fn cidr_ip_prefix(raw: &str) -> Option<(std::net::IpAddr, u8)> {
+    let norm = normalize_cidr(raw)?;
+    let (ip_s, prefix_s) = norm.split_once('/')?;
+    Some((ip_s.parse().ok()?, prefix_s.parse().ok()?))
+}
+
+fn cidr_intersection(a: &str, b: &str) -> Option<String> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let (ip_a, p_a) = cidr_ip_prefix(a)?;
+    let (ip_b, p_b) = cidr_ip_prefix(b)?;
+    let (is_v6, bits_a, bits_b, width) = match (ip_a, ip_b) {
+        (IpAddr::V4(x), IpAddr::V4(y)) => (false, u32::from(x) as u128, u32::from(y) as u128, 32u8),
+        (IpAddr::V6(x), IpAddr::V6(y)) => (true, u128::from(x), u128::from(y), 128u8),
+        _ => return None,
+    };
+    let max_mask = if width == 128 {
+        u128::MAX
+    } else {
+        (1u128 << width) - 1
+    };
+    let mask = |prefix: u8| -> u128 {
+        if prefix == 0 {
+            0
+        } else {
+            max_mask & (u128::MAX << (width - prefix))
+        }
+    };
+    let min_p = p_a.min(p_b);
+    if (bits_a & mask(min_p)) != (bits_b & mask(min_p)) {
+        return None;
+    }
+    let p = p_a.max(p_b);
+    let net = bits_a & mask(p);
+    let ip = if is_v6 {
+        IpAddr::V6(Ipv6Addr::from(net))
+    } else {
+        IpAddr::V4(Ipv4Addr::from(net as u32))
+    };
+    Some(format!("{ip}/{p}"))
+}
+
+fn intersect_allow_lists(existing: &[String], required: &[String]) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for a in existing {
+        for b in required {
+            if let Some(net) = cidr_intersection(a, b) {
+                if !out.contains(&net) {
+                    out.push(net);
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    if out.is_empty() {
+        return Err("端口复用显式 allow 与后端入站白名单无交集".to_string());
+    }
+    Ok(out)
+}
+
+fn strip_loopback_allow(cidrs: Vec<String>) -> Result<Vec<String>, String> {
+    let out: Vec<String> = cidrs
+        .into_iter()
+        .filter(|raw| {
+            cidr_ip_prefix(raw).is_none_or(|(ip, _)| !ip.is_loopback())
+        })
+        .collect();
+    if out.is_empty() {
+        return Err("后端入站白名单仅含回环地址，无法映射为 mux 路由源地址限制".to_string());
+    }
+    Ok(out)
+}
+
 /// Mirror backend inbound source-whitelist and PROXY-protocol settings
 /// into the SNI mux config. The kernel nft allow list always permits
 /// loopback (so the mux can reach the backend), so without this the
@@ -19507,24 +19631,34 @@ fn mirror_mux_policies(
         if let Some(backend) = mux_backend_for_target(&backends, node_id, &route.target)? {
             route.proxy_protocol = backend.accept_proxy_protocol;
             if backend.relay_whitelist || !backend.whitelist_extra.trim().is_empty() {
-                route.allow = build_allow_list_for(
+                let required = strip_loopback_allow(build_allow_list_for(
                     conn,
                     backend.id,
                     backend.relay_whitelist,
                     &backend.whitelist_extra,
-                )?;
+                )?.unwrap_or_default())
+                .map_err(anyhow::Error::msg)?;
+                route.allow = Some(match &route.allow {
+                    Some(existing) if !existing.is_empty() => {
+                        intersect_allow_lists(existing, &required)
+                            .map_err(anyhow::Error::msg)?
+                    }
+                    _ => required,
+                });
             }
         }
     }
     if let Some(backend) = mux_backend_for_target(&backends, node_id, fallback_target)? {
         *fallback_proxy = backend.accept_proxy_protocol;
         if backend.relay_whitelist || !backend.whitelist_extra.trim().is_empty() {
-            *fallback_allow = build_allow_list_for(
+            let required = strip_loopback_allow(build_allow_list_for(
                 conn,
                 backend.id,
                 backend.relay_whitelist,
                 &backend.whitelist_extra,
-            )?;
+            )?.unwrap_or_default())
+            .map_err(anyhow::Error::msg)?;
+            *fallback_allow = Some(required);
         }
     }
     Ok(())
@@ -19562,6 +19696,23 @@ pub async fn sync_node_port_mux(state: &AppState, node_id: i64) -> Result<()> {
                     &mut effective_fb_proxy,
                     &mut fallback_allow,
                 )?;
+                if fallback_allow.is_some() {
+                    let agent_version: String = conn
+                        .query_row(
+                            "SELECT COALESCE(version, '') FROM node WHERE id = ?1",
+                            params![node_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or_default();
+                    let supported = crate::routes::node::normalize_release_version(&agent_version)
+                        .is_some_and(|v| !crate::routes::node::is_version_downgrade(&v, "4.4.0"));
+                    if !supported {
+                        return Err(anyhow!(
+                            "节点 {node_id} agent 版本 {:?} 不支持 SNI mux fallbackAllow（需 ≥ 4.4.0），拒绝静默下发，请先升级 agent",
+                            agent_version
+                        ));
+                    }
+                }
                 let effective_rules_json = serde_json::to_string(&routes)?;
                 let fallback_allow_json = serde_json::to_string(&fallback_allow)?;
                 let hash_raw = format!(
@@ -20989,6 +21140,13 @@ mod tests {
         assert!(!subscription_owner_active(5, false, 1, 0, now));
         assert!(!subscription_owner_active(5, true, 0, 0, now));
         assert!(!subscription_owner_active(5, true, 1, now, now));
+        // Owner flow quota: 1 GiB limit blocks once combined flow reaches it;
+        // flow_mib takes precedence over flow (GiB).
+        let gib = 1024_i64 * 1024 * 1024;
+        assert!(subscription_owner_active_quota(5, true, 1, 0, 1, 0, gib - 1, 0, now));
+        assert!(!subscription_owner_active_quota(5, true, 1, 0, 1, 0, 0, gib, now));
+        assert!(!subscription_owner_active_quota(5, true, 1, 0, 0, 1, 1 << 20, 0, now));
+        assert!(subscription_owner_active_quota(0, false, 0, 0, 0, 0, 0, 0, now));
     }
 
     #[test]
@@ -21162,7 +21320,7 @@ mod tests {
         assert!(routes[0].proxy_protocol);
         let allow = routes[0].allow.as_ref().unwrap();
         assert!(allow.iter().any(|c| c == "203.0.113.9/32"), "{allow:?}");
-        assert!(allow.iter().any(|c| c == "127.0.0.1/32"), "{allow:?}");
+        assert!(!allow.iter().any(|c| c.contains("127.0.0.1") || c == "::1/128"), "{allow:?}");
         assert!(routes[1].proxy_protocol);
         let allow = routes[1].allow.as_ref().unwrap();
         assert!(allow.iter().any(|c| c == "198.51.100.4/32"), "{allow:?}");

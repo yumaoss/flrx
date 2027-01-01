@@ -152,7 +152,9 @@ fi
 
 # If local build artifacts are missing, download the release bundle
 # from GitHub (override with FLYX_RELEASE_BASE / FLYX_VERSION).
-RELEASE_PUBKEY_PEM='-----BEGIN PUBLIC KEY-----
+# One or more stacked PEM blocks (rotation transition: keep old + new
+# while publishing a release accepted by old installers).
+RELEASE_PUBKEYS_PEM='-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEA06BUt34Z8y7NycVOXcH/1bXr43+L/kVm/HGsbau0i+A=
 -----END PUBLIC KEY-----'
 verify_signed_release() {
@@ -169,15 +171,100 @@ verify_signed_release() {
   local tmpd
   tmpd="$(mktemp -d)" || return 1
   chmod 700 "$tmpd"
-  printf '%s\n' "$RELEASE_PUBKEY_PEM" > "$tmpd/pub.pem"
+  printf '%s\n' "$RELEASE_PUBKEYS_PEM" | awk -v d="$tmpd" '
+    /-----BEGIN PUBLIC KEY-----/ { n++; f = d "/key" n ".pem" }
+    n > 0 { print > f }
+    /-----END PUBLIC KEY-----/ { if (f != "") close(f); f = "" }
+  '
   { printf 'flyx-release-v1\0'; cat "$sums"; } > "$tmpd/msg"
-  if ! openssl pkeyutl -verify -pubin -inkey "$tmpd/pub.pem" -rawin -in "$tmpd/msg" -sigfile "$sig" >/dev/null 2>&1; then
+  local ok=0 pub
+  for pub in "$tmpd"/key*.pem; do
+    [ -f "$pub" ] || continue
+    if openssl pkeyutl -verify -pubin -inkey "$pub" -rawin -in "$tmpd/msg" -sigfile "$sig" >/dev/null 2>&1; then
+      ok=1
+      break
+    fi
+  done
+  if [ "$ok" != "1" ]; then
     rm -rf "$tmpd"
     echo "发布清单签名校验失败，拒绝安装" >&2
     return 1
   fi
   rm -rf "$tmpd"
   return 0
+}
+
+
+# Signed release version binding: checksums.txt carries a marker inside
+# the signed bytes; explicit FLYX_VERSION must agree, the versioned
+# binary must match, and downgrades require FLYX_ALLOW_DOWNGRADE=1.
+normalize_release_version() {
+  local raw="$1" v
+  v="${raw#v}"
+  v="${v#V}"
+  if ! printf '%s' "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$'; then
+    return 1
+  fi
+  printf '%s' "$v"
+}
+release_manifest_version_file() {
+  sed -n 's/^[[:space:]]*# flyx-release-version:[[:space:]]*//p' "$1" | tr -d '\r' | head -n1
+}
+release_version_lt() {
+  [ "$1" != "$2" ] || return 1
+  [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n1)" = "$1" ]
+}
+verify_release_version_against_installed() {
+  local expected="$1" bin="$2" label="$3" cur_raw cur
+  if [ ! -x "$bin" ]; then
+    return 0
+  fi
+  cur_raw="$("$bin" --version 2>/dev/null | awk -v l="$label" '$1==l {print $2; exit}')" || true
+  cur="$(normalize_release_version "$cur_raw" 2>/dev/null)" || return 0
+  if release_version_lt "$expected" "$cur"; then
+    if [ "${FLYX_ALLOW_DOWNGRADE:-}" != "1" ]; then
+      echo "检测到降级：已安装 v${cur}，发布包 v${expected}；默认拒绝静默降级，确需降级请设置 FLYX_ALLOW_DOWNGRADE=1 后重试" >&2
+      return 1
+    fi
+    echo "警告: 已按 FLYX_ALLOW_DOWNGRADE=1 允许降级 v${cur} -> v${expected}" >&2
+  fi
+  return 0
+}
+verify_release_binary_version() {
+  local bin="$1" label="$2" expected="$3" raw ver
+  raw="$("$bin" --version 2>/dev/null | awk -v l="$label" '$1==l {print $2; exit}')" || true
+  if ! ver="$(normalize_release_version "$raw")"; then
+    echo "无法从发布包内 ${label} --version 解析有效版本号（输出: ${raw:-空}），拒绝安装" >&2
+    return 1
+  fi
+  if [ "$ver" != "$expected" ]; then
+    echo "发布包内 ${label} 版本 v${ver} 与签名清单版本 v${expected} 不一致，拒绝安装" >&2
+    return 1
+  fi
+  return 0
+}
+resolve_expected_release_version() {
+  local sums="$1" requested="${2:-}" manifest_raw manifest="" expected
+  if [ -n "$requested" ]; then
+    requested="$(normalize_release_version "$requested")" || { echo "FLYX_VERSION 格式无效: $requested" >&2; return 1; }
+  fi
+  manifest_raw="$(release_manifest_version_file "$sums")"
+  if [ -n "$manifest_raw" ]; then
+    manifest="$(normalize_release_version "$manifest_raw")" || { echo "发布清单版本标记格式无效: $manifest_raw" >&2; return 1; }
+  fi
+  if [ -n "$requested" ] && [ -n "$manifest" ] && [ "$requested" != "$manifest" ]; then
+    echo "请求版本 v${requested} 与签名清单版本 v${manifest} 不一致（疑似重放旧发布），拒绝安装" >&2
+    return 1
+  fi
+  if [ -z "$manifest" ] && [ -z "$requested" ]; then
+    echo "最新版发布清单缺少签名版本标记，拒绝安装无法绑定版本的发布包" >&2
+    return 1
+  fi
+  if [ -z "$manifest" ]; then
+    echo "警告: 显式指定的旧版发布清单未带签名版本标记，将按请求版本 v${requested} 与包内二进制 --version 校验" >&2
+    manifest="$requested"
+  fi
+  printf '%s' "$manifest"
 }
 
 download_release_bundle() {
@@ -205,6 +292,11 @@ download_release_bundle() {
   curl -fsL --proto '=https' -o "$tmp/checksums.txt" "${base}/checksums.txt" || { echo "下载 checksums.txt 失败，拒绝安装未校验的发布包" >&2; return 1; }
   curl -fsL --proto '=https' -o "$tmp/checksums.txt.sig" "${base}/checksums.txt.sig" || { echo "下载 checksums.txt.sig 失败，拒绝安装未签名发布包" >&2; return 1; }
   verify_signed_release "$tmp/checksums.txt" "$tmp/checksums.txt.sig" || return 1
+  local req_ver="${FLYX_VERSION:-}"
+  if [ "$req_ver" = "latest" ]; then req_ver=""; fi
+  local release_version
+  release_version="$(resolve_expected_release_version "$tmp/checksums.txt" "$req_ver")" || return 1
+  verify_release_version_against_installed "$release_version" "/usr/local/bin/flyx-agent" "flyx-agent" || return 1
   expected="$(awk -v a="$asset" '$2 == a || $2 == "*"a {print $1; exit}' "$tmp/checksums.txt")"
   if ! [[ "$expected" =~ ^[0-9a-fA-F]{64}$ ]]; then
     echo "checksums.txt 中缺少 ${asset} 的合法 SHA-256，拒绝安装" >&2; return 1
@@ -225,6 +317,7 @@ download_release_bundle() {
   tar --no-same-owner --no-same-permissions -xzf "$tmp/$asset" -C "$tmp"
   REPO_ROOT="$(find "$tmp" -maxdepth 2 -type d -name scripts | head -1 | xargs -r dirname)"
   [ -n "$REPO_ROOT" ] && [ -d "$REPO_ROOT/scripts" ] || { echo "发布包结构异常" >&2; return 1; }
+  verify_release_binary_version "$REPO_ROOT/target/release/flyx-agent" "flyx-agent" "$release_version" || return 1
   SCRIPT_DIR="$REPO_ROOT/scripts"
 }
 
@@ -652,10 +745,11 @@ chmod 700 "$DATA_DIR"
 # dropped and logged) and write the result to BOTH files: the legacy
 # name stays a byte-identical mirror so downgrading to an old
 # agent (which only reads the legacy name) still sees the
-# tune. Pre-create both files agent-owned 600: the unit's
-# single-file ReadWritePaths entries need them to exist before
-# systemd sets up the mount namespace. A failed install rolls
-# both files back from the backup above.
+# tune. Pre-create both files root-owned 0644: the root daemon's
+# ReadWritePaths entries need them to exist before systemd sets up
+# the mount namespace, and the unprivileged agent must only read
+# (never write) boot-loaded sysctl configuration. A failed install
+# rolls both files back from the backup above.
 mkdir -p /etc/sysctl.d
 if tune_has_managed_key "$LEGACY_TUNE_PATH" && tune_has_managed_key "$TUNE_PATH"; then
   if cmp -s "$LEGACY_TUNE_PATH" "$TUNE_PATH"; then
@@ -674,8 +768,8 @@ cat "$_tune_merge_tmp" > "$TUNE_PATH"
 cat "$_tune_merge_tmp" > "$LEGACY_TUNE_PATH"
 rm -f "$_tune_merge_tmp"
 touch "$TUNE_PATH" "$LEGACY_TUNE_PATH"
-chown flyx-agent:flyx-agent "$TUNE_PATH" "$LEGACY_TUNE_PATH"
-chmod 600 "$TUNE_PATH" "$LEGACY_TUNE_PATH"
+chown root:root "$TUNE_PATH" "$LEGACY_TUNE_PATH"
+chmod 644 "$TUNE_PATH" "$LEGACY_TUNE_PATH"
 # Migrate an existing root deployment: the data dir becomes
 # flyx-agent-owned (except the sing-box acme store, kernel-owned; see
 # chown_tree_excluding_acme). /etc/flyx-agent stays root:flyx-agent 0750

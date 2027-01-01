@@ -83,7 +83,16 @@ fn client_ip(headers: &HeaderMap, peer: Option<Extension<ConnectInfo<std::net::S
 }
 
 /// Issue the same session payload/cookie as password login.
-fn issue_session(state: &AppState, headers: &HeaderMap, user_id: i64, username: &str, role_id: i32, pwd_changed_at: i64, token_version: i64) -> Response {
+fn issue_session(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer: Option<std::net::SocketAddr>,
+    user_id: i64,
+    username: &str,
+    role_id: i32,
+    pwd_changed_at: i64,
+    token_version: i64,
+) -> Response {
     let now = Utc::now().timestamp_millis();
     let token = match generate_token_at(user_id, username, role_id, &state.jwt_secret, now, token_version) {
         Ok(t) => t,
@@ -98,7 +107,7 @@ fn issue_session(state: &AppState, headers: &HeaderMap, user_id: i64, username: 
         "requirePasswordChange": pwd_changed_at == 0,
     }))
     .into_response();
-    let cookie = build_session_cookie(&token, request_is_secure(headers));
+    let cookie = build_session_cookie(&token, request_is_secure(headers, peer));
     if let Ok(value) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().append(header::SET_COOKIE, value);
     }
@@ -508,7 +517,8 @@ fn oauth_states() -> &'static Mutex<HashMap<String, OAuthState>> {
 
 const MAX_PENDING_STATES: usize = 4096;
 
-fn begin_github(state: &AppState, headers: &HeaderMap, trusted_peer: bool, flow: &'static str, user_id: i64, redirect_uri: &str) -> Response {
+fn begin_github(state: &AppState, headers: &HeaderMap, peer: Option<std::net::SocketAddr>, flow: &'static str, user_id: i64, redirect_uri: &str) -> Response {
+    let trusted_peer = peer_is_trusted_proxy(peer);
     if !valid_redirect_uri(redirect_uri, headers, trusted_peer) {
         return err_msg("回调地址无效：必须是面板域名下的 /github-callback 页面（https，本地开发可用 http://localhost）").into_response();
     }
@@ -562,7 +572,7 @@ fn begin_github(state: &AppState, headers: &HeaderMap, trusted_peer: bool, flow:
         urlencoding::encode("read:user"),
     );
     let mut resp = ok(json!({ "url": url })).into_response();
-    let secure = redirect_uri.trim().starts_with("https://") || request_is_secure(headers);
+    let secure = redirect_uri.trim().starts_with("https://") || request_is_secure(headers, peer);
     if let Ok(value) = HeaderValue::from_str(&oauth_bind_cookie(&bind_token, secure, 600)) {
         resp.headers_mut().append(header::SET_COOKIE, value);
     }
@@ -575,12 +585,12 @@ pub async fn github_login_begin(
     peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
     Json(req): Json<Value>,
 ) -> Response {
-    let trusted_peer = peer_is_trusted_proxy(peer.as_ref().map(|Extension(ConnectInfo(a))| *a));
+    let peer_addr = peer.as_ref().map(|Extension(ConnectInfo(a))| *a);
     let ip = client_ip(&headers, peer);
     if !alt_auth_rate_ok(&state, "github_login_begin", &ip).await {
         return err_msg("请求过于频繁，请稍后再试").into_response();
     }
-    begin_github(&state, &headers, trusted_peer, "login", 0, &str_field(&req, &["redirectUri"]))
+    begin_github(&state, &headers, peer_addr, "login", 0, &str_field(&req, &["redirectUri"]))
 }
 
 pub async fn github_bind_begin(
@@ -590,12 +600,12 @@ pub async fn github_bind_begin(
     peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
     Json(req): Json<Value>,
 ) -> Response {
-    let trusted_peer = peer_is_trusted_proxy(peer.as_ref().map(|Extension(ConnectInfo(a))| *a));
+    let peer_addr = peer.as_ref().map(|Extension(ConnectInfo(a))| *a);
     let ip = client_ip(&headers, peer);
     if let Err(resp) = verify_admin_password(&state, &auth, &str_field(&req, &["password"]), &ip).await {
         return resp;
     }
-    begin_github(&state, &headers, trusted_peer, "bind", auth.user_id, &str_field(&req, &["redirectUri"]))
+    begin_github(&state, &headers, peer_addr, "bind", auth.user_id, &str_field(&req, &["redirectUri"]))
 }
 
 /// Verify the begin-time binding cookie and build the clear-cookie
@@ -607,8 +617,12 @@ fn check_oauth_bind_cookie(headers: &HeaderMap, entry: &OAuthState) -> bool {
     }
 }
 
-fn clear_oauth_bind_cookie(resp: &mut Response, headers: &HeaderMap) {
-    if let Ok(value) = HeaderValue::from_str(&oauth_bind_cookie("", request_is_secure(headers), 0)) {
+fn clear_oauth_bind_cookie(
+    resp: &mut Response,
+    headers: &HeaderMap,
+    peer: Option<std::net::SocketAddr>,
+) {
+    if let Ok(value) = HeaderValue::from_str(&oauth_bind_cookie("", request_is_secure(headers, peer), 0)) {
         resp.headers_mut().append(header::SET_COOKIE, value);
     }
 }
@@ -707,6 +721,7 @@ pub async fn github_login_finish(
     peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
     Json(req): Json<Value>,
 ) -> Response {
+    let peer_addr = peer.as_ref().map(|Extension(ConnectInfo(a))| *a);
     let ip = client_ip(&headers, peer);
     if !alt_auth_rate_ok(&state, "github_login_finish", &ip).await {
         return err_msg("请求过于频繁，请稍后再试").into_response();
@@ -749,8 +764,8 @@ pub async fn github_login_finish(
         return err_msg("账号已被禁用").into_response();
     }
     audit(&state, user_id, &username, "login.success", &ip, "github");
-    let mut resp = issue_session(&state, &headers, user_id, &username, role_id, pwd_changed_at, token_version);
-    clear_oauth_bind_cookie(&mut resp, &headers);
+    let mut resp = issue_session(&state, &headers, peer_addr, user_id, &username, role_id, pwd_changed_at, token_version);
+    clear_oauth_bind_cookie(&mut resp, &headers, peer_addr);
     resp
 }
 
@@ -764,6 +779,7 @@ pub async fn github_bind_finish(
     if auth.role_id != 0 {
         return err_code(403, "仅管理员可操作").into_response();
     }
+    let peer_addr = peer.as_ref().map(|Extension(ConnectInfo(a))| *a);
     let ip = client_ip(&headers, peer);
     let code = str_field(&req, &["code"]);
     let state_value = str_field(&req, &["state"]);
@@ -803,7 +819,7 @@ pub async fn github_bind_finish(
     }
     audit(&state, auth.user_id, &auth.username, "github.bind", &ip, &github_login);
     let mut resp = ok(json!({ "login": github_login })).into_response();
-    clear_oauth_bind_cookie(&mut resp, &headers);
+    clear_oauth_bind_cookie(&mut resp, &headers, peer_addr);
     resp
 }
 
@@ -1563,6 +1579,7 @@ pub async fn passkey_login_finish(
     peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
     Json(req): Json<Value>,
 ) -> Response {
+    let peer_addr = peer.as_ref().map(|Extension(ConnectInfo(a))| *a);
     let ip = client_ip(&headers, peer);
     if !alt_auth_rate_ok(&state, "passkey_login_finish", &ip).await {
         return err_msg("请求过于频繁，请稍后再试").into_response();
@@ -1660,7 +1677,7 @@ pub async fn passkey_login_finish(
         Err(_) => return err_code(-2, "数据库错误").into_response(),
     }
     audit(&state, uid, &username, "login.success", &ip, "passkey");
-    issue_session(&state, &headers, uid, &username, role_id, pwd_changed_at, token_version)
+    issue_session(&state, &headers, peer_addr, uid, &username, role_id, pwd_changed_at, token_version)
 }
 
 pub async fn passkey_list(State(state): State<AppState>, Extension(auth): Extension<AuthUser>) -> ApiResult {

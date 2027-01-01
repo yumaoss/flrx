@@ -380,6 +380,12 @@ async fn security_headers_middleware(
 ) -> Response {
     let started = std::time::Instant::now();
     let method = req.method().clone();
+    let req_secure = crate::middleware::request_is_secure(
+        req.headers(),
+        req.extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|c| c.0),
+    );
     // Path only, never the query string: subscription/WS URLs carry
     // tokens there and must not land in logs. The subscription token
     // is in the path itself, so the logged copy is redacted (M5);
@@ -472,6 +478,12 @@ async fn security_headers_middleware(
             HeaderValue::from_static("no-store"),
         );
     }
+    if req_secure {
+        headers.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        );
+    }
     resp
 }
 
@@ -480,6 +492,7 @@ async fn api_or_frontend_fallback(
     method: Method,
     uri: Uri,
     req_headers: HeaderMap,
+    peer: Option<axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
 ) -> impl IntoResponse {
     let path = uri.path();
     if path.starts_with("/api/") {
@@ -495,7 +508,10 @@ async fn api_or_frontend_fallback(
     let clean = path.trim_start_matches('/');
     let mut resp = serve_frontend_asset(&state, clean).await;
     if method == Method::GET && (path == "/login" || path == "/login/") {
-        let is_secure = crate::middleware::request_is_secure(&req_headers);
+        let is_secure = crate::middleware::request_is_secure(
+            &req_headers,
+            peer.map(|axum::extract::Extension(axum::extract::ConnectInfo(a))| a),
+        );
         if let Some(cookie) =
             crate::cf_access::maybe_bridge_cookie_for_login(&state, &req_headers, is_secure).await
         {

@@ -20,7 +20,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::IpAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
@@ -223,6 +223,10 @@ enum DaemonRequest {
     },
     SysctlProbe {
         path: String,
+    },
+    TuneConf {
+        path: String,
+        content: String,
     },
 }
 
@@ -881,6 +885,72 @@ pub(crate) fn validate_sysctl_write(path: &str, value: &str) -> Result<()> {
     crate::tune::validate_daemon_sysctl_write(path, value).map_err(|e| anyhow!(e))
 }
 
+fn write_tune_conf_daemon(path: &str, content: &str) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if !crate::tune::is_tune_conf_path(path) {
+        bail!("调优持久化路径不在允许范围: {path}");
+    }
+    crate::tune::validate_tune_conf_content(content).map_err(|e| anyhow!(e))?;
+    let path_ref = Path::new(path);
+    let parent = path_ref
+        .parent()
+        .ok_or_else(|| anyhow!("调优持久化路径缺少父目录"))?;
+    let parent_meta = std::fs::symlink_metadata(parent)
+        .map_err(|e| anyhow!("检查调优持久化目录失败: {e}"))?;
+    if parent_meta.file_type().is_symlink()
+        || !parent_meta.is_dir()
+        || parent_meta.uid() != 0
+        || parent_meta.mode() & 0o022 != 0
+    {
+        bail!("调优持久化目录属性不安全（需 root 所有、非组/其他可写、非符号链接）");
+    }
+    let existing = std::fs::symlink_metadata(path_ref)
+        .map_err(|e| anyhow!("读取调优持久化文件失败（请重跑安装脚本预创建）: {e}"))?;
+    if existing.file_type().is_symlink() || !existing.is_file() {
+        bail!("调优持久化文件不是真实普通文件，拒绝写入: {path}");
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let mut file = opts
+        .open(path_ref)
+        .map_err(|e| anyhow!("打开调优持久化文件失败: {e}"))?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        bail!("调优持久化文件不是真实普通文件，拒绝写入: {path}");
+    }
+    let nlink = meta.nlink();
+    if nlink > 1 {
+        let other = if path == crate::tune::SYSCTL_CONF_PATH {
+            crate::tune::LEGACY_SYSCTL_CONF_PATH
+        } else {
+            crate::tune::SYSCTL_CONF_PATH
+        };
+        let same_pair = std::fs::symlink_metadata(other)
+            .ok()
+            .is_some_and(|m| {
+                !m.file_type().is_symlink()
+                    && m.is_file()
+                    && m.dev() == meta.dev()
+                    && m.ino() == meta.ino()
+            });
+        if !(nlink == 2 && same_pair) {
+            bail!("调优持久化文件存在额外硬链接，拒绝写入: {path}");
+        }
+    }
+    let fd = file.as_raw_fd();
+    if unsafe { libc::fchown(fd, 0, 0) } != 0 {
+        bail!("设置调优持久化文件属主失败: {}", std::io::Error::last_os_error());
+    }
+    if unsafe { libc::fchmod(fd, 0o644) } != 0 {
+        bail!("设置调优持久化文件权限失败: {}", std::io::Error::last_os_error());
+    }
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()?;
+    Ok(())
+}
+
 fn response_to_cmd(resp: DaemonResponse) -> Result<RemoteCmdOutput> {
     if !resp.ok {
         bail!("{}", resp.error.unwrap_or_else(|| "daemon 命令执行失败".into()));
@@ -997,6 +1067,24 @@ pub(crate) fn sysctl_probe_sync(path: &str) -> Result<(), String> {
             .error
             .unwrap_or_else(|| "sysctl 不可写".to_string()))
     }
+}
+
+/// Write a root-owned, root-daemon-validated tune conf file under
+/// /etc/sysctl.d. The agent has no write access there; the daemon
+/// checks the path, managed-key content, ownership/mode and shared
+/// inode rules before rewriting the pre-created file in place.
+pub(crate) fn tune_conf_write_sync(path: &str, content: &str) -> Result<()> {
+    let (resp, _) = request_response(
+        &DaemonRequest::TuneConf {
+            path: path.to_string(),
+            content: content.to_string(),
+        },
+        Duration::from_secs(5),
+    )?;
+    if !resp.ok {
+        bail!("{}", resp.error.unwrap_or_else(|| "调优持久化写入失败".into()));
+    }
+    Ok(())
 }
 
 /// Write a /proc/sys file from the agent. With the shipped unit the
@@ -1652,6 +1740,16 @@ async fn handle_connection(mut stream: UnixStream) -> Result<()> {
                         Err(e) => DaemonResponse::err(format!("sysctl 探测任务异常: {e}")),
                     }
                 }
+            };
+            write_json_async(&mut stream, &resp).await?;
+        }
+        DaemonRequest::TuneConf { path, content } => {
+            let res = tokio::task::spawn_blocking(move || write_tune_conf_daemon(&path, &content))
+                .await
+                .map_err(|e| anyhow!("调优持久化任务异常: {e}"))?;
+            let resp = match res {
+                Ok(()) => DaemonResponse::ok(),
+                Err(e) => DaemonResponse::err(format!("{e:#}")),
             };
             write_json_async(&mut stream, &resp).await?;
         }

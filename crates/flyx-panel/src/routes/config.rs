@@ -371,7 +371,23 @@ fn strip_disallowed_cert_paths(security: &str) -> (String, Vec<String>) {
     };
     let mut stripped = Vec::new();
     fn clean_obj(obj: &mut serde_json::Map<String, Value>, stripped: &mut Vec<String>) {
-        for key in ["certFile", "certPath", "keyFile", "keyPath", "certificateFile", "key_file", "cert_file"] {
+        for key in [
+            "certFile",
+            "certPath",
+            "keyFile",
+            "keyPath",
+            "certificateFile",
+            "certificatePath",
+            "certificate_path",
+            "certificate_file",
+            "cert_path",
+            "key_path",
+            "certfile",
+            "keyfile",
+            "certificatefile",
+            "key_file",
+            "cert_file",
+        ] {
             if let Some(path) = obj.get(key).and_then(|v| v.as_str()) {
                 if !path.trim().is_empty() && !cert_path_allowed(path) {
                     stripped.push(path.to_string());
@@ -4990,16 +5006,27 @@ pub async fn backup_import(
                         true
                     } else {
                         tx.query_row(
-                            "SELECT status, exp_time FROM \"user\" WHERE id = ?1",
+                            "SELECT status, exp_time, COALESCE(flow, 0), COALESCE(flow_mib, 0),
+                                    COALESCE(in_flow, 0), COALESCE(out_flow, 0)
+                             FROM \"user\" WHERE id = ?1",
                             params![user_id],
-                            |r| Ok((r.get::<_, i32>(0)?, r.get::<_, i64>(1)?)),
+                            |r| {
+                                Ok((
+                                    r.get::<_, i32>(0)?,
+                                    r.get::<_, i64>(1)?,
+                                    r.get::<_, i64>(2)?,
+                                    r.get::<_, i64>(3)?,
+                                    r.get::<_, i64>(4)?,
+                                    r.get::<_, i64>(5)?,
+                                ))
+                            },
                         )
                         .optional()
                         .ok()
                         .flatten()
-                        .map(|(st, uexp)| {
-                            crate::kernel::render::subscription_owner_active(
-                                user_id, true, st, uexp, now,
+                        .map(|(st, uexp, fgb, fmib, inf, outf)| {
+                            crate::kernel::render::subscription_owner_active_quota(
+                                user_id, true, st, uexp, fgb, fmib, inf, outf, now,
                             )
                         })
                         .unwrap_or(false)
@@ -5531,11 +5558,12 @@ mod tests {
 
     #[test]
     fn cert_paths_stripped_outside_allowlist() {
-        let security = r#"{"type":"tls","certFile":"/root/.ssh/id_rsa","keyFile":"/etc/ssl/key.pem","tls":{"certificateFile":"/etc/passwd"}}"#;
+        let security = r#"{"type":"tls","certFile":"/root/.ssh/id_rsa","keyFile":"/etc/ssl/key.pem","tls":{"certificateFile":"/etc/passwd","certificatePath":"/root/a","key_path":"/root/b","certificate_path":"/root/c","keyPath":"/root/d","certificate_file":"/root/e"}}"#;
         let (cleaned, stripped) = strip_disallowed_cert_paths(security);
-        assert_eq!(stripped.len(), 2);
+        assert_eq!(stripped.len(), 7);
         assert!(!cleaned.contains("id_rsa"));
         assert!(!cleaned.contains("/etc/passwd"));
+        assert!(!cleaned.contains("/root/"));
         assert!(cleaned.contains("/etc/ssl/key.pem"));
         assert!(cert_path_allowed("/etc/letsencrypt/live/x/fullchain.pem"));
         assert!(!cert_path_allowed("/etc/ssl/../shadow"));

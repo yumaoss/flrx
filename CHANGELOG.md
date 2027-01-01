@@ -1,5 +1,9 @@
 # Changelog
 
+## v4.4.0 (未发布)
+
+- **安全加固与实机复查修复**：root daemon 增加受管调优配置落盘 RPC（`/etc/sysctl.d/99-zz-flyx-tune.conf` 与旧镜像 root:root 0644，agent unit 不再放行写入，daemon 仅接受受管键/类型校验后的内容）；调优 restore 接受内核 u32 上限及 tab 分隔值；Cookie `Secure`/HSTS 仅信任可信反代对端；发布清单签名绑定版本标记并支持多公钥钉选，安装脚本校验包内版本并默认拒绝静默降级；用户流量配额覆盖已计量订阅/内核流量并驱动订阅与转发双侧停用；WireGuard 撤销时轮换密钥/PSK；SNI mux 路由/fallback 自动镜像后端入站白名单并按 agent 版本门控 `fallbackAllow`（显式 allow 取交集、剔除回环）；conntrack 清理限定本机目的地址；计数每次上报变化持久化基线并在优雅停机时补抓尾部；订阅 token/uuid/password 主密钥加密落库；降级标记/本地私网授权要求 root 所有且组/其他不可写；节点到期/配额字段明示仅用于展示提醒。
+
 ## v4.3.40 (2026-12-31)
 
 - **升级动作清单**：升级前备份 DB 与 master.key；先升面板、再用一键升级把 agent 升到同版、浏览器硬刷新一次。R-03 early unit 启动自检：agent 升到同版后重启 agent，确认探针的 `flyx-fw-early.service` 未装/未启用告警消失（启动时自动补装/更新，不再滞后一版）；若探针明示无权限，按提示在该节点重跑一次安装脚本

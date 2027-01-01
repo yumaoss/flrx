@@ -53,8 +53,11 @@ RuntimeDirectoryPreserve=yes
 # Kernel proxy children inherit this namespace and need to read their
 # configs/binary and write the sing-box ACME store / mita runtime dir.
 # /proc/sys/net is bound writable so the daemon can apply ip_forward
-# and tune sysctls under ProtectKernelTunables=yes.
-ReadWritePaths=/var/lib/flyx-agent -/run/mita /proc/sys/net
+# and tune sysctls under ProtectKernelTunables=yes. The two sysctl.d
+# tune files are pre-created root-owned by the installer; only the
+# daemon's validated TuneConf RPC rewrites them (agents must never be
+# able to persist arbitrary sysctl settings for root boot loading).
+ReadWritePaths=/var/lib/flyx-agent -/run/mita /proc/sys/net -/etc/sysctl.d/99-zz-flyx-tune.conf -/etc/sysctl.d/99-flyx-tune.conf
 ReadOnlyPaths=/proc/sys/kernel /proc/sys/fs /proc/sys/vm
 UMask=0077
 LimitNOFILE=1048576

@@ -4,8 +4,8 @@ use crate::kernel::render::{
     sync_node_port_mux,
 };
 use crate::nft_sync::{
-    capped_counter_delta, ingest_nft_counters, sat_add_sql, sync_node_nft_forwards,
-    MAX_TELEMETRY_SAMPLES,
+    capped_counter_delta, enforce_user_forward_quota, ingest_nft_counters, sat_add_sql,
+    sync_node_nft_forwards, MAX_TELEMETRY_SAMPLES,
 };
 use crate::routes::monitor::{probe_node_latency_points, run_service_check};
 use crate::routes::subscription::{refresh_remote_source_by_id, refresh_template_by_id};
@@ -81,8 +81,20 @@ pub fn register_ws_hooks(state: AppState) {
                 // frame (throttled + single-flight) cuts the ban
                 // latency from up to a minute (60s tick) to roughly
                 // the agent telemetry interval plus one kernel sync.
-                if ingest_kernel_status(&tele_state, node_id, &ks) {
+                let (access_may_change, affected_users) =
+                    ingest_kernel_status(&tele_state, node_id, &ks);
+                if access_may_change {
                     spawn_reconcile_subscription_access(&tele_state, false);
+                }
+                if !affected_users.is_empty() {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        for uid in affected_users {
+                            let st = tele_state.clone();
+                            handle.spawn(async move {
+                                enforce_user_forward_quota(&st, uid).await;
+                            });
+                        }
+                    }
                 }
             }
         },
@@ -297,7 +309,11 @@ fn sanitize_binary_version(raw: &str) -> String {
     }
 }
 
-fn ingest_kernel_status(state: &AppState, node_id: i64, ks: &KernelStatus) -> bool {
+fn ingest_kernel_status(
+    state: &AppState,
+    node_id: i64,
+    ks: &KernelStatus,
+) -> (bool, HashSet<i64>) {
     // M15: bound array sizes before touching the DB. A 4 MiB frame could
     // otherwise carry tens of thousands of samples / arbitrary keys.
     if ks.kernels.len() > 64
@@ -315,7 +331,7 @@ fn ingest_kernel_status(state: &AppState, node_id: i64, ks: &KernelStatus) -> bo
             user_ips = ks.user_ips.len(),
             "dropping oversized kernel status telemetry"
         );
-        return false;
+        return (false, HashSet::new());
     }
     if !ks.stats_error.is_empty() {
         // Metering degradation (e.g. official sing-box without
@@ -324,17 +340,17 @@ fn ingest_kernel_status(state: &AppState, node_id: i64, ks: &KernelStatus) -> bo
         warn!(node_id, stats_error = %sanitize_kernel_last_error(&ks.stats_error), "kernel stats collection degraded");
     }
     let Ok(mut conn) = state.db.get() else {
-        return false;
+        return (false, HashSet::new());
     };
     // M3: one Immediate transaction for the whole ingest. Previously each
     // statement autocommitted, so concurrent telemetry frames could read
     // the same baseline and double-bill, and a mid-way failure advanced
     // baselines without billing.
     match ingest_kernel_status_tx(&mut conn, node_id, ks) {
-        Ok(access_may_change) => access_may_change,
+        Ok(result) => result,
         Err(err) => {
             warn!(node_id, %err, "kernel status ingest rolled back");
-            false
+            (false, HashSet::new())
         }
     }
 }
@@ -343,8 +359,9 @@ fn ingest_kernel_status_tx(
     conn: &mut Connection,
     node_id: i64,
     ks: &KernelStatus,
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<(bool, HashSet<i64>)> {
     let mut access_may_change = false;
+    let mut affected_users: HashSet<i64> = HashSet::new();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let now = Utc::now().timestamp_millis();
 
@@ -573,6 +590,63 @@ fn ingest_kernel_status_tx(
                 ),
                 params![sub_id, traffic_bucket, up_delta, down_delta],
             )?;
+            // User-level flow quota covers subscription/kernel traffic
+            // too: attribute the same delta to the owning user so both
+            // subscription access (owner_active_quota) and forward quota
+            // enforcement see one shared total.
+            let owner_id: Option<i64> = tx
+                .query_row(
+                    "SELECT user_id FROM subscription WHERE id = ?1",
+                    params![sub_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .filter(|uid| *uid > 0);
+            if let Some(uid) = owner_id {
+                tx.execute(
+                    &format!(
+                        "UPDATE \"user\" SET {}, {}, updated_time = ?3 WHERE id = ?4",
+                        sat_add_sql("in_flow", "?1"),
+                        sat_add_sql("out_flow", "?2")
+                    ),
+                    params![up_delta, down_delta, now, uid],
+                )?;
+                let total_delta = up_delta.saturating_add(down_delta);
+                if total_delta > 0 {
+                    let hour_label = Utc::now().format("%Y-%m-%d %H:00").to_string();
+                    let existing_id: Option<i64> = tx
+                        .query_row(
+                            "SELECT id FROM statistics_flow WHERE user_id = ?1 AND time = ?2",
+                            params![uid, hour_label],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if let Some(sid) = existing_id {
+                        tx.execute(
+                            &format!(
+                                "UPDATE statistics_flow SET {}, {} WHERE id = ?2",
+                                sat_add_sql("flow", "?1"),
+                                sat_add_sql("total_flow", "?1")
+                            ),
+                            params![total_delta, sid],
+                        )?;
+                    } else {
+                        let user_total: i64 = tx
+                            .query_row(
+                                "SELECT in_flow + out_flow FROM \"user\" WHERE id = ?1",
+                                params![uid],
+                                |r| r.get(0),
+                            )
+                            .optional()?
+                            .unwrap_or(total_delta);
+                        tx.execute(
+                            "INSERT INTO statistics_flow (user_id, flow, total_flow, time, created_time) VALUES (?1, ?2, ?3, ?4, ?5)",
+                            params![uid, total_delta, user_total, hour_label, now],
+                        )?;
+                    }
+                }
+                affected_users.insert(uid);
+            }
         }
     }
 
@@ -627,7 +701,7 @@ fn ingest_kernel_status_tx(
         }
     }
     tx.commit()?;
-    Ok(access_may_change)
+    Ok((access_may_change, affected_users))
 }
 
 /// Minimum spacing between event-triggered access reconciles. Agent
@@ -664,7 +738,7 @@ impl Drop for AtomicFlagGuard {
 /// interval are dropped because the running/next round or the 15s
 /// periodic tick observes the same DB state. `force` (monthly
 /// reset, periodic tick) bypasses the interval but not single-flight.
-fn spawn_reconcile_subscription_access(state: &AppState, force: bool) {
+pub(crate) fn spawn_reconcile_subscription_access(state: &AppState, force: bool) {
     use std::sync::atomic::Ordering;
     let now_ms = Utc::now().timestamp_millis();
     if !reconcile_due(RECONCILE_LAST_START_MS.load(Ordering::SeqCst), now_ms, force) {
@@ -1984,6 +2058,68 @@ fn prune_old_history(state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscription_traffic_updates_owner_user_flow_and_reports_owner() {
+        let (pool, _jwt) = crate::db::init_memory_pool("test-jwt-secret").unwrap();
+        let mut conn = pool.get().unwrap();
+        conn.execute_batch(
+            "INSERT INTO node (id, name, secret, server_ip, created_time)
+             VALUES (1, 'n1', 'secret-0123456789abcdef0123456789', '192.0.2.1', 0);
+             INSERT INTO node_inbound (id, kernel_id, node_id, name, protocol, port, source_id, created_time, updated_time)
+             VALUES (10, 1, 1, 'in', 'vless', 443, 0, 0, 0);
+             INSERT INTO \"user\" (id, user, pwd, role_id, flow_mib, in_flow, out_flow, created_time)
+             VALUES (7, 'alice', 'x', 1, 1, 0, 0, 0);
+             INSERT INTO subscription (id, name, token, source_all, inbound_ids, user_id, created_time, updated_time)
+             VALUES (1, 'sub', 'token', 0, '10', 7, 0, 0);",
+        )
+        .unwrap();
+        let ks = KernelStatus {
+            users: vec![
+                flyx_common::protocol::UserCounter {
+                    id: 1,
+                    dir: "up".into(),
+                    bytes: 500,
+                },
+                flyx_common::protocol::UserCounter {
+                    id: 1,
+                    dir: "down".into(),
+                    bytes: 700,
+                },
+            ],
+            epoch: "e1".into(),
+            ..Default::default()
+        };
+        let (access, affected) = ingest_kernel_status_tx(&mut conn, 1, &ks).unwrap();
+        assert!(access);
+        assert!(affected.contains(&7));
+        let (in_flow, out_flow): (i64, i64) = conn
+            .query_row(
+                "SELECT in_flow, out_flow FROM \"user\" WHERE id = 7",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((in_flow, out_flow), (500, 700));
+        let (sub_up, sub_down): (i64, i64) = conn
+            .query_row(
+                "SELECT upload_bytes, download_bytes FROM subscription WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((sub_up, sub_down), (500, 700));
+        // Identical cumulative sample is a zero delta (no double billing).
+        let _ = ingest_kernel_status_tx(&mut conn, 1, &ks).unwrap();
+        let (in_flow, out_flow): (i64, i64) = conn
+            .query_row(
+                "SELECT in_flow, out_flow FROM \"user\" WHERE id = 7",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((in_flow, out_flow), (500, 700));
+    }
 
     #[test]
     fn exit_probe_cache_dedupes_same_exit_and_target() {

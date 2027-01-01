@@ -2141,7 +2141,7 @@ set -euo pipefail
 PANEL_ADDR='{panel_host}'
 PANEL_SCHEME='{scheme}'
 NODE_SECRET='{secret}'
-RELEASE_PUBKEY_PEM='-----BEGIN PUBLIC KEY-----
+RELEASE_PUBKEYS_PEM='-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEA06BUt34Z8y7NycVOXcH/1bXr43+L/kVm/HGsbau0i+A=
 -----END PUBLIC KEY-----'
 verify_signed_release() {{
@@ -2158,14 +2158,82 @@ verify_signed_release() {{
   local tmpd
   tmpd="$(mktemp -d)" || return 1
   chmod 700 "$tmpd"
-  printf '%s\n' "$RELEASE_PUBKEY_PEM" > "$tmpd/pub.pem"
+  printf '%s\n' "$RELEASE_PUBKEYS_PEM" | awk -v d="$tmpd" '
+    /-----BEGIN PUBLIC KEY-----/ {{ n++; f = d "/key" n ".pem" }}
+    n > 0 {{ print > f }}
+    /-----END PUBLIC KEY-----/ {{ if (f != "") close(f); f = "" }}
+  '
   {{ printf 'flyx-release-v1\0'; cat "$sums"; }} > "$tmpd/msg"
-  if ! openssl pkeyutl -verify -pubin -inkey "$tmpd/pub.pem" -rawin -in "$tmpd/msg" -sigfile "$sig" >/dev/null 2>&1; then
+  local ok=0 pub
+  for pub in "$tmpd"/key*.pem; do
+    [ -f "$pub" ] || continue
+    if openssl pkeyutl -verify -pubin -inkey "$pub" -rawin -in "$tmpd/msg" -sigfile "$sig" >/dev/null 2>&1; then
+      ok=1
+      break
+    fi
+  done
+  if [ "$ok" != "1" ]; then
     rm -rf "$tmpd"
     echo "发布清单签名校验失败，拒绝安装" >&2
     return 1
   fi
   rm -rf "$tmpd"
+  return 0
+}}
+
+normalize_release_version() {{
+  local raw="$1" v
+  v="${{raw#v}}"
+  v="${{v#V}}"
+  if ! printf '%s' "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$'; then
+    return 1
+  fi
+  printf '%s' "$v"
+}}
+release_version_lt() {{
+  [ "$1" != "$2" ] || return 1
+  [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n1)" = "$1" ]
+}}
+verify_release_version_against_installed() {{
+  local expected="$1" bin="$2" label="$3" cur_raw cur
+  if [ ! -x "$bin" ]; then
+    return 0
+  fi
+  cur_raw="$("$bin" --version 2>/dev/null | awk -v l="$label" '$1==l {{print $2; exit}}')" || true
+  cur="$(normalize_release_version "$cur_raw" 2>/dev/null)" || return 0
+  if release_version_lt "$expected" "$cur"; then
+    if [ "${{FLYX_ALLOW_DOWNGRADE:-}}" != "1" ]; then
+      echo "检测到降级：已安装 v${{cur}}，发布包 v${{expected}}；默认拒绝静默降级，确需降级请设置 FLYX_ALLOW_DOWNGRADE=1 后重试" >&2
+      return 1
+    fi
+    echo "警告: 已按 FLYX_ALLOW_DOWNGRADE=1 允许降级 v${{cur}} -> v${{expected}}" >&2
+  fi
+  return 0
+}}
+verify_release_binary_version() {{
+  local bin="$1" label="$2" expected="$3" raw ver
+  raw="$("$bin" --version 2>/dev/null | awk -v l="$label" '$1==l {{print $2; exit}}')" || true
+  if ! ver="$(normalize_release_version "$raw")"; then
+    echo "无法从发布包内 ${{label}} --version 解析有效版本号（输出: ${{raw:-空}}），拒绝安装" >&2
+    return 1
+  fi
+  if [ "$ver" != "$expected" ]; then
+    echo "发布包内 ${{label}} 版本 v${{ver}} 与签名清单版本 v${{expected}} 不一致，拒绝安装" >&2
+    return 1
+  fi
+  return 0
+}}
+verify_manifest_version_file() {{
+  local sums="$1" expected="$2" raw ver
+  raw="$(sed -n 's/^[[:space:]]*# flyx-release-version:[[:space:]]*//p' "$sums" | tr -d '\r' | head -n1)"
+  if ! ver="$(normalize_release_version "$raw")"; then
+    echo "发布清单缺少有效签名版本标记，拒绝安装无法绑定版本的发布包" >&2
+    return 1
+  fi
+  if [ "$ver" != "$expected" ]; then
+    echo "发布清单版本 v${{ver}} 与请求版本 v${{expected}} 不一致（疑似重放旧发布），拒绝安装" >&2
+    return 1
+  fi
   return 0
 }}
 
@@ -2655,10 +2723,11 @@ chmod 700 "$DATA_DIR"
 # dropped and logged) and write the result to BOTH files: the legacy
 # name stays a byte-identical mirror so downgrading to an old
 # agent (which only reads the legacy name) still sees the
-# tune. Pre-create both files agent-owned 600: the unit's
-# single-file ReadWritePaths entries need them to exist before
-# systemd sets up the mount namespace. A failed install rolls
-# both files back from the backup above.
+# tune. Pre-create both files root-owned 0644: the root daemon's
+# ReadWritePaths entries need them to exist before systemd sets up
+# the mount namespace, and the unprivileged agent must only read
+# (never write) boot-loaded sysctl configuration. A failed install
+# rolls both files back from the backup above.
 mkdir -p /etc/sysctl.d
 if tune_has_managed_key "$LEGACY_TUNE_PATH" && tune_has_managed_key "$TUNE_PATH"; then
   if cmp -s "$LEGACY_TUNE_PATH" "$TUNE_PATH"; then
@@ -2677,8 +2746,8 @@ cat "$_tune_merge_tmp" > "$TUNE_PATH"
 cat "$_tune_merge_tmp" > "$LEGACY_TUNE_PATH"
 rm -f "$_tune_merge_tmp"
 touch "$TUNE_PATH" "$LEGACY_TUNE_PATH"
-chown flyx-agent:flyx-agent "$TUNE_PATH" "$LEGACY_TUNE_PATH"
-chmod 600 "$TUNE_PATH" "$LEGACY_TUNE_PATH"
+chown root:root "$TUNE_PATH" "$LEGACY_TUNE_PATH"
+chmod 644 "$TUNE_PATH" "$LEGACY_TUNE_PATH"
 # Preserve an existing config that already targets this panel and
 # node: local policy fields (allow_private_targets,
 # download_hosts) must survive a migration re-run. Anything else
@@ -2978,6 +3047,8 @@ chmod 700 "$TMP_DIR"
 curl -fsSL '{clean_base}/api/v1/open_api/agent/release/{version}/checksums.txt?token={dl_token}' -o "$TMP_DIR/checksums.txt"
 curl -fsSL '{clean_base}/api/v1/open_api/agent/release/{version}/checksums.txt.sig?token={dl_token}' -o "$TMP_DIR/checksums.txt.sig"
 verify_signed_release "$TMP_DIR/checksums.txt" "$TMP_DIR/checksums.txt.sig" || {{ rm -rf "$TMP_DIR"; exit 1; }}
+verify_manifest_version_file "$TMP_DIR/checksums.txt" "{version}" || {{ rm -rf "$TMP_DIR"; exit 1; }}
+verify_release_version_against_installed "{version}" "$BIN_PATH" "flyx-agent" || {{ rm -rf "$TMP_DIR"; exit 1; }}
 curl -fsSL "{clean_base}/api/v1/open_api/agent/release/{version}/$ASSET?token={dl_token}" -o "$TMP_DIR/$ASSET"
 EXPECTED_SHA="$(awk -v asset="$ASSET" '{{ n = $2; sub(/^\*/, "", n); sub(/.*\//, "", n); if (n == asset) {{ print $1; exit }} }}' "$TMP_DIR/checksums.txt")"
 if [ -z "$EXPECTED_SHA" ] || [ "$EXPECTED_SHA" != "$PINNED_SHA" ]; then
@@ -2992,6 +3063,7 @@ if ! echo "$EXPECTED_SHA  $TMP_DIR/$ASSET" | sha256sum -c -; then
 fi
 mkdir -p "$TMP_DIR/extract"
 tar -xzf "$TMP_DIR/$ASSET" -C "$TMP_DIR/extract" 'flrx-v{version}/target/release/flyx-agent'
+verify_release_binary_version "$TMP_DIR/extract/flrx-v{version}/target/release/flyx-agent" "flyx-agent" "{version}" || {{ rm -rf "$TMP_DIR"; exit 1; }}
 install -m 0755 -o root -g root "$TMP_DIR/extract/flrx-v{version}/target/release/flyx-agent" "$BIN_PATH.tmp"
 mv -f "$BIN_PATH.tmp" "$BIN_PATH"
 rm -rf "$TMP_DIR"
@@ -3016,14 +3088,16 @@ esac
 mkdir -p -m 700 "$CFG_DIR" "$DATA_DIR"
 mkdir -p -m 755 /usr/local/bin
 if [ -n "$EXPECTED_SHA" ]; then
+  verify_release_version_against_installed "{panel_version}" "$BIN_PATH" "flyx-agent" || exit 1
   curl -fsSL -H "X-Node-Secret: $NODE_SECRET" '{clean_base}/api/v1/open_api/agent/binary?arch='"$ARCH" -o "$BIN_PATH.tmp"
   if ! echo "$EXPECTED_SHA  $BIN_PATH.tmp" | sha256sum -c -; then
     rm -f "$BIN_PATH.tmp"
     echo "flyx-agent 二进制 SHA-256 校验失败，终止安装" >&2
     exit 1
   fi
-  chown root:root "$BIN_PATH.tmp"
   chmod 0755 "$BIN_PATH.tmp"
+  verify_release_binary_version "$BIN_PATH.tmp" "flyx-agent" "{panel_version}" || {{ rm -f "$BIN_PATH.tmp"; exit 1; }}
+  chown root:root "$BIN_PATH.tmp"
   mv -f "$BIN_PATH.tmp" "$BIN_PATH"
 elif [ -n "$GH_ARCH" ]; then
   ASSET="flrx-linux-${{GH_ARCH}}.tar.gz"
@@ -3034,6 +3108,8 @@ elif [ -n "$GH_ARCH" ]; then
   curl -fsSL --proto '=https' --retry 3 "$GH_BASE/checksums.txt" -o "$TMP_DIR/checksums.txt"
   curl -fsSL --proto '=https' --retry 3 "$GH_BASE/checksums.txt.sig" -o "$TMP_DIR/checksums.txt.sig"
   verify_signed_release "$TMP_DIR/checksums.txt" "$TMP_DIR/checksums.txt.sig" || {{ rm -rf "$TMP_DIR"; exit 1; }}
+  verify_manifest_version_file "$TMP_DIR/checksums.txt" "{panel_version}" || {{ rm -rf "$TMP_DIR"; exit 1; }}
+  verify_release_version_against_installed "{panel_version}" "$BIN_PATH" "flyx-agent" || {{ rm -rf "$TMP_DIR"; exit 1; }}
   curl -fsSL --proto '=https' --retry 3 "$GH_BASE/$ASSET" -o "$TMP_DIR/$ASSET"
   EXPECTED_SHA="$(awk -v asset="$ASSET" '{{ n = $2; sub(/^\*/, "", n); sub(/.*\//, "", n); if (n == asset) {{ print $1; exit }} }}' "$TMP_DIR/checksums.txt")"
   if ! printf '%s' "$EXPECTED_SHA" | grep -Eq '^[0-9a-fA-F]{{64}}$'; then
@@ -3053,6 +3129,7 @@ elif [ -n "$GH_ARCH" ]; then
   fi
   mkdir -p "$TMP_DIR/extract"
   tar --no-same-owner --no-same-permissions -xzf "$TMP_DIR/$ASSET" -C "$TMP_DIR/extract" 'flrx-v{panel_version}/target/release/flyx-agent'
+  verify_release_binary_version "$TMP_DIR/extract/flrx-v{panel_version}/target/release/flyx-agent" "flyx-agent" "{panel_version}" || {{ rm -rf "$TMP_DIR"; exit 1; }}
   install -m 0755 -o root -g root "$TMP_DIR/extract/flrx-v{panel_version}/target/release/flyx-agent" "$BIN_PATH.tmp"
   mv -f "$BIN_PATH.tmp" "$BIN_PATH"
   rm -rf "$TMP_DIR"
@@ -3994,6 +4071,12 @@ pub(crate) async fn upgrade_one_node(
     if is_external {
         return (json!({ "id": id, "success": false, "message": "外部入口（无 Agent）不支持升级" }), None);
     }
+    let needs_v440_migration = current_version
+        .as_deref()
+        .and_then(normalize_release_version)
+        .is_some_and(|cur| {
+            is_version_downgrade(&cur, "4.4.0") && !is_version_downgrade(version, "4.4.0")
+        });
     // Downgrade needs explicit confirmation; old releases may
     // reintroduce fixed vulnerabilities.
     if let Some(current) = current_version.as_deref().filter(|v| !v.trim().is_empty()) {
@@ -4089,12 +4172,17 @@ pub(crate) async fn upgrade_one_node(
                 "node.upgrade_dispatched",
                 format!("node_id={id} version={version}"),
             );
+            let mut message = resp.message;
+            if needs_v440_migration {
+                message.push_str("；如该节点此前未重跑 v4.4.0 安装脚本，升级后请重跑一次安装脚本以更新 systemd unit 与 /etc/flyx-agent、sysctl 调优文件属主（旧 unit 权限过宽，调优持久化写入会被拒绝）");
+            }
             (
                 json!({
                     "id": id,
                     "success": true,
                     "version": version,
-                    "message": resp.message,
+                    "message": message,
+                    "migrationRequired": needs_v440_migration,
                     "staged": resp.data.as_ref().and_then(|d| d.get("staged")).and_then(|v| v.as_bool()).unwrap_or(false),
                 }),
                 Some(waiter),
@@ -4633,7 +4721,10 @@ mod upgrade_tests {
             "SupplementaryGroups=flyx-kernel",
             "AmbientCapabilities=CAP_NET_BIND_SERVICE",
             "CapabilityBoundingSet=CAP_NET_BIND_SERVICE",
-            "ReadWritePaths=/var/lib/flyx-agent -/etc/sysctl.d/99-zz-flyx-tune.conf -/etc/sysctl.d/99-flyx-tune.conf -/run/mita",
+            "ReadWritePaths=/var/lib/flyx-agent -/run/mita",
+            "ReadWritePaths=/var/lib/flyx-agent -/run/mita /proc/sys/net -/etc/sysctl.d/99-zz-flyx-tune.conf -/etc/sysctl.d/99-flyx-tune.conf",
+            "chown root:root \"$TUNE_PATH\" \"$LEGACY_TUNE_PATH\"",
+            "chmod 644 \"$TUNE_PATH\" \"$LEGACY_TUNE_PATH\"",
             "ReadOnlyPaths=/proc/sys/kernel /proc/sys/fs /proc/sys/vm /proc/sys/net",
             "NoNewPrivileges=yes",
             "Wants=network-pre.target flyx-agent-rootd.service",
@@ -4660,6 +4751,33 @@ mod upgrade_tests {
         // the unanchored substring.)
         assert!(!script.contains("\nTUNE_PATH=\"/etc/sysctl.d/99-flyx-tune.conf\""));
         assert!(!script.contains("ensure_system_user flyx-kernel || true"));
+    }
+
+    #[test]
+    fn agent_install_script_is_valid_bash_syntax() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let script = build_agent_install_script(
+            "panel.example.com:6365",
+            "wss",
+            "test-secret",
+            "# download block\n",
+            "",
+            "",
+        );
+        let mut child = Command::new("bash")
+            .arg("-n")
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("spawn bash -n");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success(), "generated install script has bash syntax errors");
     }
 
     #[test]
@@ -4747,8 +4865,8 @@ mod upgrade_tests {
             "有多个硬链接，请先移除多余硬链接后重试",
             // Both tune files pre-created and owned by the agent.
             "touch \"$TUNE_PATH\" \"$LEGACY_TUNE_PATH\"",
-            "chown flyx-agent:flyx-agent \"$TUNE_PATH\" \"$LEGACY_TUNE_PATH\"",
-            "chmod 600 \"$TUNE_PATH\" \"$LEGACY_TUNE_PATH\"",
+            "chown root:root \"$TUNE_PATH\" \"$LEGACY_TUNE_PATH\"",
+            "chmod 644 \"$TUNE_PATH\" \"$LEGACY_TUNE_PATH\"",
             // Existing same-node config (local policy) preserved.
             "KEEP_CONFIG=0",
             // FW-28: early unit symlink refused; custom
@@ -4788,6 +4906,8 @@ mod upgrade_tests {
         assert!(!script.contains("\nrm -f \"$LEGACY_TUNE_PATH\"\ntouch"));
         assert!(!script.contains("chown -R flyx-agent:flyx-agent"));
         assert!(!script.contains("chown -R root:root"));
+        assert!(!script.contains("chown flyx-agent:flyx-agent \"$TUNE_PATH\" \"$LEGACY_TUNE_PATH\""));
+        assert!(!script.contains("chmod 600 \"$TUNE_PATH\" \"$LEGACY_TUNE_PATH\""));
         // Drop-in check precedes user creation and backup.
         let dropin = script.find("flyx-agent.service.d").unwrap();
         assert!(dropin < script.find("ensure_system_user()").unwrap());
