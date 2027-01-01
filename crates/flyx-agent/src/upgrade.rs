@@ -972,24 +972,20 @@ fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex_digest(hasher))
 }
 
-/// Record hash+version for a freshly written backup. Best effort:
-/// failure to write the sidecar must not fail the upgrade, but it
-/// is logged because rollback then has no hash to verify.
-fn write_bak_sidecar(bak: &Path) {
+/// Record hash+version for a freshly written backup. Rollback now
+/// requires the sidecar, so failing to write it makes the backup
+/// unusable and must fail the in-place upgrade before target swap.
+fn write_bak_sidecar(bak: &Path) -> Result<()> {
     let version = crate::config::AGENT_VERSION;
-    match sha256_file(bak) {
-        Ok(hash) => {
-            let name = bak
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let content = format!("{hash}  {name}\n# flyx-agent version {version}\n");
-            if let Err(e) = crate::config::write_file_atomic(&bak_sidecar_path(bak), content.as_bytes()) {
-                warn!(%e, bak = %bak.display(), "failed to write backup hash sidecar; rollback will rely on ELF/smoke checks");
-            }
-        }
-        Err(e) => warn!(%e, bak = %bak.display(), "failed to hash backup binary for sidecar"),
-    }
+    let hash = sha256_file(bak)
+        .with_context(|| format!("计算备份哈希失败: {}", bak.display()))?;
+    let name = bak
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let content = format!("{hash}  {name}\n# flyx-agent version {version}\n");
+    crate::config::write_file_atomic(&bak_sidecar_path(bak), content.as_bytes())
+        .with_context(|| format!("写入备份哈希侧车失败: {}", bak.display()))
 }
 
 /// Verify a backup against its sidecar when one exists. Returns the
@@ -1536,18 +1532,14 @@ if [ -f "$target" ]; then
   cp "$target" "$bak_tmp" && chmod 755 "$bak_tmp" \
     || { rm -f "$bak_tmp" "$tmp"; exit 13; }
   bak_hash=$(sha256sum "$bak_tmp" 2>/dev/null | awk '{print $1}')
-  if [ -n "$bak_hash" ]; then
-    # Best-effort sidecar (a failure must not fail the install), but
-    # never write through a guessed path. chmod 644: mktemp creates
-    # 0600, and a non-root watchdog fallback must still be able to
-    # read the sidecar to verify the rollback.
-    sidecar_tmp=$(mktemp "$dir/.flyx-agent.bak.sha256.XXXXXX") || sidecar_tmp=""
-    if [ -n "$sidecar_tmp" ]; then
-      printf '%s  %s\n' "$bak_hash" "$(basename "$target").bak" > "$sidecar_tmp" \
-        && chmod 644 "$sidecar_tmp" \
-        || { rm -f "$sidecar_tmp"; sidecar_tmp=""; }
-    fi
-  fi
+  [ -n "$bak_hash" ] || { rm -f "$bak_tmp" "$tmp"; exit 13; }
+  # The sidecar is mandatory: rollback and the systemd watchdog refuse
+  # to restore a backup without it. Never write through a guessed path;
+  # chmod 644 so a non-root watchdog fallback can read it.
+  sidecar_tmp=$(mktemp "$dir/.flyx-agent.bak.sha256.XXXXXX") || { rm -f "$bak_tmp" "$tmp"; exit 13; }
+  printf '%s  %s\n' "$bak_hash" "$(basename "$target").bak" > "$sidecar_tmp" \
+    && chmod 644 "$sidecar_tmp" \
+    || { rm -f "$sidecar_tmp" "$bak_tmp" "$tmp"; exit 13; }
 fi
 # Commit backups first (installed targets stay unchanged if any backup
 # step fails), then swap in the main binary and daemon copy last.
@@ -1556,7 +1548,7 @@ if [ -n "$bak_tmp" ]; then
   bak_tmp=""
 fi
 if [ -n "$sidecar_tmp" ]; then
-  mv -f "$sidecar_tmp" "$target.bak.sha256" || rm -f "$sidecar_tmp"
+  mv -f "$sidecar_tmp" "$target.bak.sha256" || { rm -f "$sidecar_tmp" "$tmp"; exit 13; }
   sidecar_tmp=""
 fi
 if [ -n "$update_bak_tmp" ]; then
@@ -2103,7 +2095,7 @@ fn install_binary_file(
             MAX_BACKUP_BYTES,
         )
         .with_context(|| format!("备份当前二进制失败: {}", bak.display()))?;
-        write_bak_sidecar(&bak_written);
+        write_bak_sidecar(&bak_written)?;
         write_executable_atomic_from(&exe_dir, &exe_name, binary_path, max_candidate_bytes)?;
         Ok(bak_written)
     })();
@@ -2133,7 +2125,9 @@ fn install_binary_file(
                 &exe,
                 MAX_BACKUP_BYTES,
             ) {
-                write_bak_sidecar(&written);
+                if let Err(e) = write_bak_sidecar(&written) {
+                    warn!(%e, "failed to write staged backup sidecar");
+                }
                 staged_bak = written;
             }
             let staged =
@@ -2606,13 +2600,17 @@ mod tests {
         ] {
             assert!(PERSIST_SCRIPT.contains(template), "missing {template}");
         }
-        // The sidecar is written only into the mktemp file (never
-        // redirected onto a guessed path) and made world-readable:
-        // mktemp's 0600 would lock out a non-root watchdog fallback
-        // verifying the rollback hash.
+        // The sidecar is mandatory (rollback/watchdog require it),
+        // written only into the mktemp file (never redirected onto a
+        // guessed path), and made world-readable: mktemp's 0600 would
+        // lock out a non-root watchdog fallback verifying the backup.
         assert!(PERSIST_SCRIPT.contains("> \"$sidecar_tmp\""));
         assert!(PERSIST_SCRIPT.contains("chmod 644 \"$sidecar_tmp\""));
         assert!(PERSIST_SCRIPT.contains("mv -f \"$sidecar_tmp\" \"$target.bak.sha256\""));
+        assert!(!PERSIST_SCRIPT.contains("Best-effort sidecar"));
+        assert!(PERSIST_SCRIPT.contains(
+            "rm -f \"$sidecar_tmp\" \"$bak_tmp\" \"$tmp\"; exit 13"
+        ));
         // Failure exits keep their codes and clean up their temp.
         assert!(PERSIST_SCRIPT.contains("rm -f \"$bak_tmp\" \"$tmp\"; exit 13"));
         assert!(PERSIST_SCRIPT.contains("rm -f \"$tmp\"; exit 14"));
@@ -2769,7 +2767,7 @@ mod tests {
         std::fs::write(&bak, b"old-binary-bytes").unwrap();
         // No sidecar (older agent): allowed, no recorded version.
         assert_eq!(verify_bak_sidecar(&bak).unwrap(), None);
-        write_bak_sidecar(&bak);
+        write_bak_sidecar(&bak).unwrap();
         assert_eq!(
             verify_bak_sidecar(&bak).unwrap().as_deref(),
             Some(crate::config::AGENT_VERSION)
