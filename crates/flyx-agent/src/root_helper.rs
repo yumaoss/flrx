@@ -1140,6 +1140,10 @@ fn kernel_env_allowed(key: &str, value: &str) -> bool {
         && !value.chars().any(|c| c.is_control())
 }
 
+fn kernel_exec_paths_in_kdir(cwd: &Path, exe: &Path, kdir: &Path) -> bool {
+    cwd.starts_with(kdir) && exe.starts_with(kdir)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct KernelExecRequest {
     pub(crate) ktype: String,
@@ -1168,6 +1172,25 @@ pub(crate) fn validate_kernel_exec_request(req: &KernelExecRequest, caller: Call
         || !canonical_roots.iter().any(|r| real_exe.starts_with(r))
     {
         bail!("kernel-exec 路径不在受信任数据目录");
+    }
+    // Confine the spawn to this kernel type's directory (including
+    // its .flyx-staging/prev scratch dirs): the daemon derives the
+    // per-kernel uid from `ktype`, so an arbitrary binary elsewhere
+    // in the data dir must not be run under that identity.
+    let kernel_dir = canonical_roots.iter().find_map(|root| {
+        let kdir = root.join("kernels").join(&req.ktype);
+        std::fs::canonicalize(&kdir).ok()
+    });
+    let Some(kdir) = kernel_dir else {
+        bail!("kernel-exec 内核目录不存在或无法解析");
+    };
+    if !kernel_exec_paths_in_kdir(&real_cwd, &real_exe, &kdir) {
+        bail!(
+            "kernel-exec 路径不在内核 {} 目录: cwd={}, exe={}",
+            req.ktype,
+            real_cwd.display(),
+            real_exe.display()
+        );
     }
     let cwd_meta = std::fs::symlink_metadata(&cwd)?;
     if cwd_meta.file_type().is_symlink() || !cwd_meta.is_dir() {
@@ -1467,6 +1490,33 @@ mod tests {
             c,
         )
         .is_err());
+    }
+
+    #[test]
+    fn kernel_exec_paths_must_stay_in_kernel_dir() {
+        let kdir = Path::new("/var/lib/flyx-agent/kernels/xray");
+        assert!(kernel_exec_paths_in_kdir(kdir, &kdir.join("xray"), kdir));
+        assert!(kernel_exec_paths_in_kdir(
+            &kdir.join(".flyx-staging"),
+            &kdir.join(".flyx-staging/xray"),
+            kdir
+        ));
+        assert!(!kernel_exec_paths_in_kdir(
+            Path::new("/var/lib/flyx-agent/upgrade"),
+            &kdir.join("xray"),
+            kdir
+        ));
+        assert!(!kernel_exec_paths_in_kdir(
+            kdir,
+            Path::new("/var/lib/flyx-agent/kernels/singbox/sing-box"),
+            kdir
+        ));
+        // Component boundary: xray2 must not match xray.
+        assert!(!kernel_exec_paths_in_kdir(
+            Path::new("/var/lib/flyx-agent/kernels/xray2"),
+            Path::new("/var/lib/flyx-agent/kernels/xray2/xray"),
+            kdir
+        ));
     }
 
     #[test]
