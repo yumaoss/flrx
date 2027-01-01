@@ -523,7 +523,6 @@ pub async fn login(
     let cookie = build_session_cookie(&token, secure);
     let expires_at_ms = (login_started_ms.div_euclid(1000) + JWT_EXPIRE_DAYS * 86_400) * 1000;
     let mut resp = ok(json!({
-        "token": token,
         "role_id": role_id,
         "name": db_user,
         "userId": user_id,

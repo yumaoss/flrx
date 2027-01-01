@@ -67,17 +67,53 @@ async fn spawn_test_server() -> (String, reqwest::Client, watch::Sender<bool>) {
     (host, client, tx)
 }
 
+fn session_token_from_headers(headers: &reqwest::header::HeaderMap) -> String {
+    let set_cookie = headers
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|v| v.starts_with("flyx_session="))
+        .expect("login must set flyx_session cookie");
+    assert!(
+        set_cookie.contains("HttpOnly"),
+        "session cookie must be HttpOnly: {set_cookie}"
+    );
+    set_cookie
+        .split(';')
+        .next()
+        .unwrap()
+        .strip_prefix("flyx_session=")
+        .unwrap()
+        .to_string()
+}
+
+/// Log in through the public endpoint: the JWT must only be delivered
+/// in the HttpOnly Set-Cookie header, never in the JSON response body.
+async fn login_session(
+    client: &reqwest::Client,
+    host: &str,
+    username: &str,
+    password: &str,
+) -> (Value, String) {
+    let resp = client
+        .post(format!("http://{host}/api/v1/user/login"))
+        .json(&json!({"username": username, "password": password}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let token = session_token_from_headers(resp.headers());
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["code"], 0, "login failed for {username}: {body}");
+    assert!(
+        body["data"].get("token").is_none(),
+        "login response must not expose session token: {body}"
+    );
+    (body, token)
+}
+
 async fn login_token(client: &reqwest::Client, host: &str, username: &str, password: &str) -> String {
-    let resp = api_post(
-        client,
-        host,
-        "/api/v1/user/login",
-        None,
-        json!({"username": username, "password": password}),
-    )
-    .await;
-    assert_eq!(resp["code"], 0, "login failed for {username}: {resp}");
-    resp["data"]["token"].as_str().unwrap().to_string()
+    login_session(client, host, username, password).await.1
 }
 
 async fn fetch_agent_challenge(host: &str) -> String {
@@ -348,16 +384,8 @@ async fn full_panel_and_agent_nft_flow() {
     assert_eq!(unauth["code"], 401);
 
     // 2. Login as default admin_user / admin_user
-    let login = api_post(
-        &client,
-        &host,
-        "/api/v1/user/login",
-        None,
-        json!({"username": "admin_user", "password": "admin_user"}),
-    )
-    .await;
+    let (login, token) = login_session(&client, &host, "admin_user", "admin_user").await;
     assert_eq!(login["code"], 0);
-    let token = login["data"]["token"].as_str().unwrap().to_string();
     assert_eq!(login["data"]["requirePasswordChange"], false);
 
     // 3. Create a node (only agent mode allowed)
@@ -2245,17 +2273,9 @@ async fn default_password_lock() {
         .unwrap();
     }
 
-    let login_res = api_post(
-        &client,
-        &host,
-        "/api/v1/user/login",
-        None,
-        json!({"username": "admin_user", "password": "admin_user"}),
-    )
-    .await;
+    let (login_res, token) = login_session(&client, &host, "admin_user", "admin_user").await;
     assert_eq!(login_res["code"], 0);
     assert_eq!(login_res["data"]["requirePasswordChange"], true);
-    let token = login_res["data"]["token"].as_str().unwrap().to_string();
 
     // Admin APIs must be locked (403) until default password is changed
     let node_list = api_post(&client, &host, "/api/v1/node/list", Some(&token), json!({})).await;
@@ -3615,8 +3635,12 @@ async fn cookie_session_csrf_and_logout_revocation() {
     assert!(set_cookie.contains("HttpOnly"), "cookie not HttpOnly: {set_cookie}");
     assert!(set_cookie.contains("SameSite=Lax"), "cookie SameSite missing: {set_cookie}");
     let cookie = set_cookie.split(';').next().unwrap().to_string();
+    let token = cookie.strip_prefix("flyx_session=").unwrap().to_string();
     let login_body: Value = login_resp.json().await.unwrap();
-    let token = login_body["data"]["token"].as_str().unwrap().to_string();
+    assert!(
+        login_body["data"].get("token").is_none(),
+        "login response must not expose session token: {login_body}"
+    );
 
     // A request with only the HttpOnly cookie authenticates.
     let cookie_only_body: Value = client
@@ -3711,16 +3735,7 @@ async fn cookie_session_csrf_and_logout_revocation() {
     assert_eq!(after_logout_header["code"], 401, "old bearer token must be revoked after logout");
 
     // Password change also revokes sessions.
-    let login2 = client
-        .post(format!("{base}/api/v1/user/login"))
-        .json(&json!({"username": "admin_user", "password": "admin_user"}))
-        .send()
-        .await
-        .unwrap()
-        .json::<Value>()
-        .await
-        .unwrap();
-    let tok2 = login2["data"]["token"].as_str().unwrap().to_string();
+    let (_, tok2) = login_session(&client, &host, "admin_user", "admin_user").await;
     assert_eq!(
         api_post(
             &client,
@@ -3763,13 +3778,11 @@ async fn cookie_session_allows_configured_cors_origin() {
         .next()
         .unwrap()
         .to_string();
-    let token = login_resp
-        .json::<Value>()
-        .await
-        .unwrap()["data"]["token"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let login_body: Value = login_resp.json().await.unwrap();
+    assert!(
+        login_body["data"].get("token").is_none(),
+        "login response must not expose session token: {login_body}"
+    );
 
     let blocked: Value = client
         .post(format!("{base}/api/v1/node/list"))
@@ -3844,7 +3857,6 @@ async fn cookie_session_allows_configured_cors_origin() {
         .await
         .unwrap();
     assert_eq!(allowed["code"], 0);
-    let _ = token;
     let _ = pool;
     let _ = tx;
     let _ = shutdown_tx;

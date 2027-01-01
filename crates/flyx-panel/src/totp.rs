@@ -528,8 +528,8 @@ pub async fn totp_setup_confirm(
     drop(conn);
     clear_totp_failures(&state, &auth.username);
     audit(&state, &auth, "totp.enable", "");
-    // Re-issue this session at the new token_version (cookie for the
-    // browser, token field for Authorization-header clients).
+    // Re-issue this session at the new token_version via the HttpOnly
+    // cookie only; never return the JWT in the JSON body.
     let token = generate_token_at(
         auth.user_id,
         &auth.username,
@@ -542,7 +542,6 @@ pub async fn totp_setup_confirm(
     let mut resp = ok(json!({
         "enabled": true,
         "recoveryCodes": recovery,
-        "token": token,
     }))
     .into_response();
     if !token.is_empty() {
@@ -640,7 +639,6 @@ pub async fn totp_disable(
     .unwrap_or_default();
     let mut resp = ok(json!({
         "enabled": false,
-        "token": token,
     }))
     .into_response();
     if !token.is_empty() {

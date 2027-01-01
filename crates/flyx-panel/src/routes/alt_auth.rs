@@ -91,7 +91,6 @@ fn issue_session(state: &AppState, headers: &HeaderMap, user_id: i64, username: 
     };
     let expires_at_ms = (now.div_euclid(1000) + JWT_EXPIRE_DAYS * 86_400) * 1000;
     let mut resp = ok(json!({
-        "token": token,
         "role_id": role_id,
         "name": username,
         "userId": user_id,
