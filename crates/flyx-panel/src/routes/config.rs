@@ -3119,7 +3119,6 @@ pub async fn backup_import(
                     let name = n.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
                     let secret = n.get("secret").and_then(|v| v.as_str()).unwrap_or("").trim();
                     let server_ip = n.get("serverIp").and_then(|v| v.as_str()).unwrap_or("").trim();
-                    let port = n.get("port").and_then(|v| v.as_str()).unwrap_or("1-65535");
                     if secret == SECRET_MASK {
                         skipped_sensitive.push(skipped_entry(
                             "node_secret",
@@ -3177,15 +3176,45 @@ pub async fn backup_import(
                         }
                     };
                     let secret = effective_secret.as_str();
-                    let server_ip_v4 = n.get("serverIpV4").and_then(|v| v.as_str());
-                    let server_ip_v6 = n.get("serverIpV6").and_then(|v| v.as_str());
-                    let extra_ips = n.get("extraIPs").and_then(|v| v.as_str());
-                    let interface_name = n.get("interfaceName").and_then(|v| v.as_str());
+                    let server_ip_v4 = n
+                        .get("serverIpV4")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let server_ip_v6 = n
+                        .get("serverIpV6")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let extra_ips = n
+                        .get("extraIPs")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let interface_name = n
+                        .get("interfaceName")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
                     let remark = n.get("remark").and_then(|v| v.as_str());
                     let expiry_time = n.get("expiryTime").and_then(|v| v.as_i64());
                     let renewal_cycle = n.get("renewalCycle").and_then(|v| v.as_str());
-                    let tcp_listen_addr = n.get("tcpListenAddr").and_then(|v| v.as_str()).unwrap_or("[::]");
-                    let udp_listen_addr = n.get("udpListenAddr").and_then(|v| v.as_str()).unwrap_or("[::]");
+                    let tcp_listen_addr = n
+                        .get("tcpListenAddr")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("[::]");
+                    let udp_listen_addr = n
+                        .get("udpListenAddr")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("[::]");
+                    let raw_port = n
+                        .get("port")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("1-65535");
+                    let port = if raw_port.is_empty() { "1-65535" } else { raw_port };
                     let inx = n.get("inx").and_then(|v| v.as_i64()).unwrap_or(0);
                     let region = n.get("region").and_then(|v| v.as_str()).unwrap_or("");
                     let group_name = n.get("group").and_then(|v| v.as_str()).unwrap_or("");
@@ -3196,14 +3225,35 @@ pub async fn backup_import(
                     let traffic_calc = n.get("trafficCalc").and_then(|v| v.as_str()).unwrap_or("");
                     let traffic_reset_day = n.get("trafficResetDay").and_then(|v| v.as_i64()).unwrap_or(0);
                     let created_time = n.get("createdTime").and_then(|v| v.as_i64()).filter(|&v| v > 0).unwrap_or(now);
-                    // Old backups have no such field: default off.
-                    let download_via_panel = match n.get("downloadViaPanel").or_else(|| n.get("download_via_panel")) {
-                        Some(Value::Bool(b)) => i64::from(*b),
-                        Some(v) => i64::from(v.as_i64().unwrap_or(0) != 0),
-                        None => 0,
-                    };
+                    let raw_forward_mode = n
+                        .get("forwardMode")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if !raw_forward_mode.is_empty()
+                        && raw_forward_mode != "agent"
+                        && raw_forward_mode != "external"
+                    {
+                        record_import_error(
+                            &mut import_errors,
+                            &mut import_error_total,
+                            "nodes",
+                            &format!("节点 {name} forwardMode 非法（{raw_forward_mode}），未导入"),
+                        );
+                        continue;
+                    }
                     let is_external = n.get("external").and_then(|v| v.as_bool()).unwrap_or(false)
-                        || n.get("forwardMode").and_then(|v| v.as_str()) == Some("external");
+                        || raw_forward_mode == "external";
+                    // Old backups have no such field: default off.
+                    let download_via_panel = if is_external {
+                        0
+                    } else {
+                        match n.get("downloadViaPanel").or_else(|| n.get("download_via_panel")) {
+                            Some(Value::Bool(b)) => i64::from(*b),
+                            Some(v) => i64::from(v.as_i64().unwrap_or(0) != 0),
+                            None => 0,
+                        }
+                    };
                     let forward_mode = if is_external { "external" } else { "agent" };
                     let probe_port = if is_external {
                         n.get("probePort")
@@ -3215,6 +3265,25 @@ pub async fn backup_import(
                         0
                     };
 
+                    if let Err(e) = crate::routes::node::validate_node_fields(
+                        name,
+                        server_ip,
+                        server_ip_v4.unwrap_or(""),
+                        server_ip_v6.unwrap_or(""),
+                        extra_ips.unwrap_or(""),
+                        port,
+                        interface_name.unwrap_or(""),
+                        tcp_listen_addr,
+                        udp_listen_addr,
+                    ) {
+                        record_import_error(
+                            &mut import_errors,
+                            &mut import_error_total,
+                            "nodes",
+                            &format!("节点 {name} 字段校验失败，未导入: {e}"),
+                        );
+                        continue;
+                    }
                     let key_id = flyx_common::crypto::ws_auth_key_id(secret);
 
                     // Resurrecting/overwriting a live node supersedes
@@ -5779,6 +5848,98 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM node WHERE id = 16", [], |r| r.get(0))
             .unwrap();
         assert_eq!(node16, 1);
+    }
+
+    #[tokio::test]
+    async fn backup_import_validates_node_fields() {
+        let (pool, jwt) = crate::db::init_memory_pool("test-jwt-secret").unwrap();
+        let cfg = PanelConfig {
+            addr: "127.0.0.1:0".into(),
+            db_path: std::path::PathBuf::from(":memory:"),
+            jwt_secret: jwt.clone(),
+            frontend_dir: std::path::PathBuf::from("/nonexistent-frontend"),
+            builtin_status_theme_dir: std::path::PathBuf::from("/nonexistent-theme"),
+            status_themes_dir: std::path::PathBuf::from("/nonexistent-themes"),
+            version: "4.0.0-test".into(),
+            agent_bin_dir: std::path::PathBuf::from("/nonexistent-bin"),
+            trusted_proxies: Vec::new(),
+            cors_allowed_origins: Vec::new(),
+        };
+        let state = AppState::new(cfg, pool, jwt);
+        let good_secret = "ValidNodeAaBbCcDdEeFfGgHhIiJjKk01";
+        let ext_secret = "ExternalNodeAaBbCcDdEeFfGgHhJj01";
+        let bad_secret = "InvalidRowsSecretAaBbCcDdEeFfGg01";
+        let resp = backup_import(
+            State(state.clone()),
+            None,
+            Json(json!({
+                "confirmSensitive": true,
+                "types": ["nodes"],
+                "nodes": [
+                    {
+                        "id": 31, "name": "valid-one", "secret": good_secret,
+                        "serverIp": "203.0.113.10", "port": "30000-30010",
+                        "extraIPs": "198.51.100.0/24, 2001:db8::2",
+                        "serverIpV4": "203.0.113.10", "serverIpV6": "2001:db8::10",
+                        "tcpListenAddr": "[::]", "udpListenAddr": "0.0.0.0",
+                        "interfaceName": "eth0"
+                    },
+                    {
+                        "id": 40, "name": "ext-one", "secret": ext_secret,
+                        "serverIp": "203.0.113.40", "forwardMode": "external",
+                        "downloadViaPanel": true, "port": "443"
+                    },
+                    { "id": 32, "name": "bad-port", "secret": bad_secret, "serverIp": "203.0.113.32", "port": "abc" },
+                    { "id": 33, "name": "bad-port-range", "secret": bad_secret, "serverIp": "203.0.113.33", "port": "100-50" },
+                    { "id": 34, "name": "bad-tcp", "secret": bad_secret, "serverIp": "203.0.113.34", "tcpListenAddr": "bogus" },
+                    { "id": 35, "name": "bad-udp", "secret": bad_secret, "serverIp": "203.0.113.35", "udpListenAddr": "bogus" },
+                    { "id": 36, "name": "bad-iface", "secret": bad_secret, "serverIp": "203.0.113.36", "interfaceName": "eth0 bad" },
+                    { "id": 37, "name": "bad-v4", "secret": bad_secret, "serverIp": "203.0.113.37", "serverIpV4": "999.1.1.1" },
+                    { "id": 38, "name": "bad-v6", "secret": bad_secret, "serverIp": "203.0.113.38", "serverIpV6": "2001:db8::gg" },
+                    { "id": 39, "name": "bad-extra", "secret": bad_secret, "serverIp": "203.0.113.39", "extraIPs": "not-an-ip" },
+                    { "id": 41, "name": "bad-host", "secret": bad_secret, "serverIp": "http://203.0.113.41" },
+                    { "id": 42, "name": "bad-mode", "secret": bad_secret, "serverIp": "203.0.113.42", "forwardMode": "bogus" }
+                ],
+            })),
+        )
+        .await;
+        assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
+        let data = resp.0.data.unwrap();
+        assert_eq!(data["nodesImported"], 2, "{data}");
+        assert_eq!(data["importErrorCount"], 10, "{data}");
+        assert_eq!(data["importErrors"].as_array().unwrap().len(), 10, "{data}");
+
+        let conn = state.db.get().unwrap();
+        let total: i64 = conn
+            .query_row("SELECT COUNT(*) FROM node", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total, 2);
+        let bad_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM node WHERE id > 32 AND id != 40", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(bad_rows, 0);
+        let (port, v4, v6, extra, iface): (String, String, String, String, String) = conn
+            .query_row(
+                "SELECT port, server_ip_v4, server_ip_v6, extra_ips, interface_name
+                 FROM node WHERE id = 31",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(port, "30000-30010");
+        assert_eq!(v4, "203.0.113.10");
+        assert_eq!(v6, "2001:db8::10");
+        assert_eq!(extra, "198.51.100.0/24, 2001:db8::2");
+        assert_eq!(iface, "eth0");
+        let (mode, dvp): (String, i64) = conn
+            .query_row(
+                "SELECT forward_mode, download_via_panel FROM node WHERE id = 40",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(mode, "external");
+        assert_eq!(dvp, 0, "external node must not keep downloadViaPanel");
     }
 
     #[tokio::test]

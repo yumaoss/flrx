@@ -361,6 +361,116 @@ fn validate_node_forward_fields(
     Ok(())
 }
 
+/// Strict node port-list syntax used at save and backup-import time:
+/// comma-separated single ports or `start-end` ranges, all in 1..=65535.
+pub(crate) fn validate_port_spec(spec: &str) -> Result<(), String> {
+    let raw = spec.trim();
+    if raw.is_empty() {
+        return Err("可用端口不能为空".to_string());
+    }
+    let mut parsed = 0usize;
+    for part in raw.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        parsed += 1;
+        let parse_port = |s: &str| -> Result<u16, String> {
+            let s = s.trim();
+            if s.is_empty() || s.len() > 5 || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("端口必须是数字: {p}"));
+            }
+            let n: u16 = s.parse().map_err(|_| format!("端口范围错误: {p}"))?;
+            if n == 0 {
+                return Err(format!("端口必须在 1-65535 之间: {p}"));
+            }
+            Ok(n)
+        };
+        if let Some((a, b)) = p.split_once('-') {
+            if b.contains('-') {
+                return Err(format!("端口范围格式错误: {p}"));
+            }
+            let start = parse_port(a)?;
+            let end = parse_port(b)?;
+            if start > end {
+                return Err(format!("起始端口不能大于结束端口: {p}"));
+            }
+        } else {
+            parse_port(p)?;
+        }
+    }
+    if parsed == 0 {
+        return Err("可用端口不能为空".to_string());
+    }
+    Ok(())
+}
+
+fn valid_node_host(raw: &str) -> bool {
+    let v = raw.trim();
+    if v.is_empty() || v.len() > 253 || v.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    if v.parse::<std::net::IpAddr>().is_ok() || v.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if v.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return false;
+    }
+    v.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    })
+}
+
+/// Shared node-record validation for create, update and backup import.
+/// Mirrors the UI field constraints so a malformed backup row cannot
+/// bypass the checks a normal save would have applied.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_node_fields(
+    name: &str,
+    server_ip: &str,
+    server_ip_v4: &str,
+    server_ip_v6: &str,
+    extra_ips: &str,
+    port: &str,
+    interface_name: &str,
+    tcp_listen: &str,
+    udp_listen: &str,
+) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("服务器名称不能为空".to_string());
+    }
+    if name.len() > 255 || name.chars().any(|c| c.is_control()) {
+        return Err("服务器名称过长或包含控制字符".to_string());
+    }
+    if !valid_node_host(server_ip) {
+        return Err(format!(
+            "服务器地址不合法: {}（应为 IP 或合法主机名，不含协议/端口/空白）",
+            server_ip.trim()
+        ));
+    }
+    let v4 = server_ip_v4.trim();
+    if !v4.is_empty() && v4.parse::<std::net::Ipv4Addr>().is_err() {
+        return Err(format!("IPv4 地址不合法: {v4}"));
+    }
+    let v6 = server_ip_v6.trim();
+    if !v6.is_empty() && v6.parse::<std::net::Ipv6Addr>().is_err() {
+        return Err(format!("IPv6 地址不合法: {v6}"));
+    }
+    for tok in extra_ips.split([',', ';', '\n', ' ', '\t']) {
+        let tok = tok.trim();
+        if !tok.is_empty() && flyx_common::nft::normalize_allowed_source(tok).is_none() {
+            return Err(format!("额外 IP 不合法: {tok}（应为 IP 或 CIDR，逗号分隔）"));
+        }
+    }
+    validate_port_spec(port)?;
+    validate_node_forward_fields(interface_name, tcp_listen, udp_listen)
+}
+
 pub async fn node_create(State(state): State<AppState>, Json(req): Json<Value>) -> ApiResult {
     let name = str_field(&req, &["name"]);
     let server_ip = str_field(&req, &["serverIp", "ip"]);
@@ -400,8 +510,18 @@ pub async fn node_create(State(state): State<AppState>, Json(req): Json<Value>) 
         let s = str_field(&req, &["udpListenAddr"]);
         if s.is_empty() { "[::]".to_string() } else { s }
     };
-    if let Err(e) = validate_node_forward_fields(
-        &str_field(&req, &["interfaceName"]),
+    let server_ip_v4 = opt_str_field(&req, &["serverIpV4"]).filter(|s| !s.is_empty());
+    let server_ip_v6 = opt_str_field(&req, &["serverIpV6"]).filter(|s| !s.is_empty());
+    let extra_ips = opt_str_field(&req, &["extraIPs"]).filter(|s| !s.is_empty());
+    let interface_name = opt_str_field(&req, &["interfaceName"]).filter(|s| !s.is_empty());
+    if let Err(e) = validate_node_fields(
+        &name,
+        &server_ip,
+        server_ip_v4.as_deref().unwrap_or(""),
+        server_ip_v6.as_deref().unwrap_or(""),
+        extra_ips.as_deref().unwrap_or(""),
+        &port,
+        interface_name.as_deref().unwrap_or(""),
         &tcp_listen,
         &udp_listen,
     ) {
@@ -427,11 +547,11 @@ pub async fn node_create(State(state): State<AppState>, Json(req): Json<Value>) 
             secret,
             key_id,
             server_ip,
-            opt_str_field(&req, &["serverIpV4"]).filter(|s| !s.is_empty()),
-            opt_str_field(&req, &["serverIpV6"]).filter(|s| !s.is_empty()),
-            opt_str_field(&req, &["extraIPs"]).filter(|s| !s.is_empty()),
+            server_ip_v4,
+            server_ip_v6,
+            extra_ips,
             port,
-            opt_str_field(&req, &["interfaceName"]).filter(|s| !s.is_empty()),
+            interface_name,
             now,
             tcp_listen,
             udp_listen,
@@ -590,8 +710,8 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
                 return err_msg("该服务器已被单跳端口转发或隧道中转/出口引用，不能切换为外部入口");
             }
         }
-        // Validate egress/listen before any write; effective values
-        // mirror the update semantics below (empty listen = keep).
+        // Validate effective values before any write (empty listen =
+        // keep); mirrors node_create and backup-import validation.
         let new_interface = opt_str_field(&req, &["interfaceName"])
             .filter(|s| !s.is_empty())
             .unwrap_or_default();
@@ -601,18 +721,13 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
         let new_udp_listen = opt_str_field(&req, &["udpListenAddr"])
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| old_udp_listen.clone());
-        if let Err(e) =
-            validate_node_forward_fields(&new_interface, &new_tcp_listen, &new_udp_listen)
-        {
-            return err_msg(e);
-        }
         let forward_fields_changed = new_interface != old_interface
             || new_tcp_listen != old_tcp_listen
             || new_udp_listen != old_udp_listen;
         let now = Utc::now().timestamp_millis();
         let port = {
             let p = str_field(&req, &["port"]);
-            if p.is_empty() { "1-65535".to_string() } else { p }
+            if p.is_empty() { "1-65535".to_string() } else { p.trim().to_string() }
         };
         let expiry_time = i64_field(&req, &["expiryTime"], 0);
         let expiry_opt = (expiry_time > 0).then_some(expiry_time);
@@ -626,6 +741,19 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
         let new_extra_cmp = opt_str_field(&req, &["extraIPs"])
             .filter(|s| !s.is_empty())
             .unwrap_or_default();
+        if let Err(e) = validate_node_fields(
+            &name,
+            &server_ip,
+            &new_v4_cmp,
+            &new_v6_cmp,
+            &new_extra_cmp,
+            &port,
+            &new_interface,
+            &new_tcp_listen,
+            &new_udp_listen,
+        ) {
+            return err_msg(e);
+        }
         let addr_changed = old_server_ip != server_ip
             || old_v4 != new_v4_cmp
             || old_v6 != new_v6_cmp
@@ -5200,4 +5328,85 @@ mod upgrade_tests {
         assert_eq!(tombstone_count(&state), 0);
     }
 
+}
+
+#[cfg(test)]
+mod node_field_validation_tests {
+    use super::{validate_node_fields, validate_port_spec};
+
+    #[test]
+    fn port_spec_accepts_lists_and_ranges() {
+        for ok in [
+            "1",
+            "65535",
+            "1-65535",
+            "80,443,8000-8080",
+            " 80 , 443 ",
+        ] {
+            assert!(validate_port_spec(ok).is_ok(), "should accept {ok:?}");
+        }
+    }
+
+    #[test]
+    fn port_spec_rejects_malformed_or_out_of_range() {
+        for bad in [
+            "",
+            "   ",
+            ",",
+            "0",
+            "65536",
+            "70000",
+            "abc",
+            "80-",
+            "-80",
+            "80-70",
+            "1-2-3",
+            "80,abc",
+        ] {
+            assert!(validate_port_spec(bad).is_err(), "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn node_fields_reject_invalid_values() {
+        let base = |host: &str,
+                    v4: &str,
+                    v6: &str,
+                    extra: &str,
+                    port: &str,
+                    iface: &str,
+                    tcp: &str,
+                    udp: &str| {
+            validate_node_fields(
+                "node-1", host, v4, v6, extra, port, iface, tcp, udp,
+            )
+        };
+        assert!(base(
+            "203.0.113.10",
+            "203.0.113.10",
+            "2001:db8::1",
+            "198.51.100.0/24, 2001:db8::2",
+            "30000-30010",
+            "eth0",
+            "[::]",
+            "0.0.0.0",
+        )
+        .is_ok());
+        assert!(base("edge.example.com", "", "", "", "80,443", "", "", "[::]").is_ok());
+        // serverIp must be an IP or hostname, not URL/whitespace/malformed IP.
+        for host in ["", "http://1.2.3.4", "1.2.3.4:443", "a b", "999.1.1.1", "bad_host"] {
+            assert!(
+                base(host, "", "", "", "80", "", "[::]", "[::]").is_err(),
+                "should reject serverIp {host:?}"
+            );
+        }
+        assert!(base("203.0.113.10", "999.1.1.1", "", "", "80", "", "[::]", "[::]").is_err());
+        assert!(base("203.0.113.10", "", "2001:db8::gg", "", "80", "", "[::]", "[::]").is_err());
+        assert!(base("203.0.113.10", "", "", "not-an-ip", "80", "", "[::]", "[::]").is_err());
+        assert!(base("203.0.113.10", "", "", "", "not-a-port", "", "[::]", "[::]").is_err());
+        assert!(base("203.0.113.10", "", "", "", "80", "eth0 bad", "[::]", "[::]").is_err());
+        assert!(base("203.0.113.10", "", "", "", "80", "", "bad-listen", "[::]").is_err());
+        assert!(base("203.0.113.10", "", "", "", "80", "", "[::]", "bad-listen").is_err());
+        assert!(base("", "", "", "", "80", "", "[::]", "[::]").is_err());
+    }
 }
