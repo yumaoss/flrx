@@ -1494,9 +1494,12 @@ async fn probe_entry_exit(
 // Node region auto-detection (flag icons on the node list).
 //
 // Privacy: the only data sent out is the node's own public IP, to
-// ipapi.co over HTTPS, to map it to a country
-// code. No credentials, node names, or traffic data leave the panel.
-// Admins can disable this with config `region_detect_enabled=false`.
+// ipapi.co over HTTPS, to map it to a country code. No credentials,
+// node names, or traffic data leave the panel.
+//
+// This third-party lookup is OFF by default (explicit opt-in required):
+// admins must set config `region_detect_enabled=true`. Setting it to
+// false/0/off or leaving it unset disables all outbound geo lookups.
 // ---------------------------------------------------------------------------
 
 /// HTTP lookups per round; the rest wait for the next 60s tick.
@@ -1516,9 +1519,9 @@ struct RegionDetectState {
 }
 
 fn region_detect_enabled(value: Option<&str>) -> bool {
-    !matches!(
+    matches!(
         value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("false" | "0" | "no" | "off")
+        Some("true" | "1" | "yes" | "on")
     )
 }
 
@@ -2137,14 +2140,20 @@ mod tests {
     }
 
     #[test]
-    fn region_detect_enabled_parsing() {
-        assert!(region_detect_enabled(None));
-        assert!(region_detect_enabled(Some("true")));
-        assert!(region_detect_enabled(Some("1")));
+    fn region_detect_enabled_is_explicit_opt_in() {
+        assert!(!region_detect_enabled(None));
+        assert!(!region_detect_enabled(Some("")));
         assert!(!region_detect_enabled(Some("false")));
         assert!(!region_detect_enabled(Some(" FALSE ")));
         assert!(!region_detect_enabled(Some("0")));
+        assert!(!region_detect_enabled(Some("no")));
         assert!(!region_detect_enabled(Some("off")));
+        assert!(!region_detect_enabled(Some("garbage")));
+        assert!(region_detect_enabled(Some("true")));
+        assert!(region_detect_enabled(Some(" TRUE ")));
+        assert!(region_detect_enabled(Some("1")));
+        assert!(region_detect_enabled(Some("yes")));
+        assert!(region_detect_enabled(Some("on")));
     }
 
     #[test]

@@ -739,6 +739,7 @@ export const EN_DICT: Record<string, string> = {
   "隐藏底部 FLYX 版权": "Hide Footer FLYX Brand",
   规则页面精简模式: "Compact Rules View",
   实时隧道质量检测: "Real-time Tunnel Quality Monitor",
+  节点地区自动识别: "Automatic Node Region Detection",
   隧道质量探测间隔: "Tunnel Quality Probe Interval",
   监控数据保留天数: "Monitor Data Retention (days)",
   启用验证码: "Enable Captcha",

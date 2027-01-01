@@ -198,6 +198,13 @@ const CONFIG_ITEMS: ConfigItem[] = [
     type: "switch",
   },
   {
+    key: "region_detect_enabled",
+    label: "节点地区自动识别",
+    description:
+      "默认关闭。开启后会把节点的公网 IP 发送给第三方 ipapi.co 查询国家代码；如不希望通过外部服务查询，请保持关闭并在节点上手动选择地区",
+    type: "switch",
+  },
+  {
     key: TUNNEL_QUALITY_INTERVAL_CONFIG_KEY,
     label: "隧道质量探测间隔",
     placeholder: String(DEFAULT_TUNNEL_QUALITY_INTERVAL_SEC),
@@ -340,6 +347,7 @@ const getInitialConfigs = (): Record<string, string> => {
     "github_oauth_client_id",
     "forward_compact_mode",
     "monitor_tunnel_quality_enabled",
+    "region_detect_enabled",
     TUNNEL_QUALITY_INTERVAL_CONFIG_KEY,
     "monitor_retention_days",
     "ip",
@@ -468,6 +476,7 @@ const SECTION_CONFIG_KEYS: Partial<Record<SectionKey, string[]>> = {
   ],
   network: [
     "monitor_tunnel_quality_enabled",
+    "region_detect_enabled",
     TUNNEL_QUALITY_INTERVAL_CONFIG_KEY,
     "monitor_retention_days",
     "panel_direct_url",
@@ -2303,6 +2312,7 @@ export default function ConfigPage() {
             {renderItem("monitor_tunnel_quality_enabled")}
             {renderItem(TUNNEL_QUALITY_INTERVAL_CONFIG_KEY)}
             {renderItem("monitor_retention_days")}
+            {renderItem("region_detect_enabled")}
           </ConfigCard>
           <ConfigCard title={tr("面板下载通道")}>
             {renderItem("panel_direct_url")}
