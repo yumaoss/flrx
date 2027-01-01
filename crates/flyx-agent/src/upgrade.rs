@@ -1224,10 +1224,37 @@ restore_file() {
   # stays an atomic same-filesystem rename.
   tmp=$(mktemp "$(dirname "$target")/.flyx-agent.rollback.XXXXXX") || return 1
   if cp "$bak" "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$target"; then
+    [ "$mode" = "systemd" ] || return 0
+    restore_update_dest || return 1
     return 0
   fi
   rm -f "$tmp"
   return 1
+}
+# A signed upgrade also refreshes the privileged counterpart from the
+# same verified bytes (root daemon copy or legacy setuid helper). A
+# rollback must revert that copy too: otherwise restarting the unit
+# (PartOf / After=rootd) starts the broken new privileged binary next
+# to the restored old agent. The persist script writes
+# <dest>.bak before replacing the counterpart.
+restore_one() {
+  dest="$1"; owner="$2"; group="$3"; mode="$4"
+  ubak="$dest.bak"
+  [ -f "$ubak" ] && [ ! -L "$ubak" ] || return 0
+  if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+    return 0
+  fi
+  [ ! -L "$dest" ] || return 1
+  tmp=$(mktemp "$(dirname "$dest")/.flyx-rollback.XXXXXX") || return 1
+  if cp "$ubak" "$tmp" && chown "$owner:$group" "$tmp" && chmod "$mode" "$tmp" && mv -f "$tmp" "$dest"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+restore_update_dest() {
+  restore_one /usr/local/lib/flyx/flyx-agent-rootd root root 700 || return 1
+  restore_one /usr/local/lib/flyx/flyx-agent-helper root flyx-agent 4750 || return 1
 }
 case "$mode" in
   systemd)
@@ -1342,7 +1369,11 @@ fn persist_target(exe: &Path, staging: &Path) -> Option<PathBuf> {
 pub(crate) const PERSIST_SCRIPT: &str = r#"
 staged="$1"; target="$2"; expected="$3"; update_kind="${4:-no}"
 helper_tmp=""
-cleanup_helper_tmp() { if [ -n "$helper_tmp" ]; then rm -f "$helper_tmp"; fi; }
+update_bak_tmp=""
+cleanup_helper_tmp() {
+  if [ -n "$helper_tmp" ]; then rm -f "$helper_tmp"; fi
+  if [ -n "$update_bak_tmp" ]; then rm -f "$update_bak_tmp"; fi
+}
 trap cleanup_helper_tmp 0
 if [ "$staged" != "stdin" ]; then
   [ -f "$staged" ] && [ ! -L "$staged" ] || exit 10
@@ -1371,7 +1402,9 @@ installed=$(sha256sum "$tmp" 2>/dev/null | awk '{print $1}')
 [ "$installed" = "$expected" ] || { rm -f "$tmp"; exit 16; }
 # Signed-release self-update also refreshes the privileged counterpart
 # from the same verified bytes: legacy setuid helper (root:flyx-agent
-# 4750) or root daemon copy (root:root 0755).
+# 4750) or root daemon copy (root:root 0700). The previous copy is
+# saved to <dest>.bak so the watchdog can roll it back together with
+# the main binary.
 if [ "$update_kind" != "no" ] && [ -n "$update_kind" ]; then
   case "$update_kind" in
     helper|yes) update_dest=/usr/local/lib/flyx/flyx-agent-helper; update_owner=root:flyx-agent; update_mode=4750 ;;
@@ -1387,6 +1420,13 @@ if [ "$update_kind" != "no" ] && [ -n "$update_kind" ]; then
   chmod "$update_mode" "$helper_tmp" || { rm -f "$tmp"; exit 18; }
   helper_hash=$(sha256sum "$helper_tmp" 2>/dev/null | awk '{print $1}')
   [ "$helper_hash" = "$expected" ] || { rm -f "$tmp"; exit 18; }
+  if [ -f "$update_dest" ]; then
+    update_bak_tmp=$(mktemp "$update_dir/.flyx-update-bak.XXXXXX") || { rm -f "$tmp"; exit 18; }
+    cp "$update_dest" "$update_bak_tmp" && chmod 600 "$update_bak_tmp" \
+      && mv -f "$update_bak_tmp" "$update_dest.bak" \
+      || { rm -f "$update_bak_tmp" "$tmp"; exit 18; }
+    update_bak_tmp=""
+  fi
 fi
 if [ -f "$target" ]; then
   bak_tmp=$(mktemp "$dir/.flyx-agent.bak.XXXXXX") || { rm -f "$tmp"; exit 13; }
@@ -1491,10 +1531,18 @@ fn persist_release_install(
         } else {
             crate::root_helper::ROOT_HELPER_PATH
         };
-    let copy_hash = sha256_file(Path::new(privileged_copy))
-        .with_context(|| format!("读取更新后的特权组件失败: {privileged_copy}"))?;
-    if copy_hash != expected {
-        bail!("特权组件未更新到已验证的新版本: {privileged_copy}");
+    if privileged_copy != crate::root_daemon::ROOT_DAEMON_PATH {
+        // The legacy helper is root:flyx-agent 4750 and readable from
+        // here, so verify its contents locally. The root daemon copy is
+        // root:root 0700 and intentionally unreadable to the agent; the
+        // daemon verified the signed release, re-hashed the copy before
+        // rename, and reported success for the op, which is the
+        // authoritative confirmation for that path.
+        let copy_hash = sha256_file(Path::new(privileged_copy))
+            .with_context(|| format!("读取更新后的特权组件失败: {privileged_copy}"))?;
+        if copy_hash != expected {
+            bail!("特权组件未更新到已验证的新版本: {privileged_copy}");
+        }
     }
     Ok(bak_path(target))
 }
@@ -2432,6 +2480,10 @@ mod tests {
         assert!(PERSIST_SCRIPT.contains("chown \"$update_owner\" \"$helper_tmp\""));
         assert!(PERSIST_SCRIPT.contains("chmod \"$update_mode\" \"$helper_tmp\""));
         assert!(PERSIST_SCRIPT.contains("mv -f \"$helper_tmp\" \"$update_dest\""));
+        // The previous privileged copy is backed up next to it so the
+        // watchdog can revert both halves together.
+        assert!(PERSIST_SCRIPT.contains("mktemp \"$update_dir/.flyx-update-bak.XXXXXX\""));
+        assert!(PERSIST_SCRIPT.contains("mv -f \"$update_bak_tmp\" \"$update_dest.bak\""));
     }
 
     #[test]
@@ -2519,6 +2571,14 @@ mod tests {
             .contains("mktemp \"$(dirname \"$target\")/.flyx-agent.rollback.XXXXXX\""));
         assert!(WATCHDOG_SCRIPT.contains("mv -f \"$tmp\" \"$target\""));
         assert!(WATCHDOG_SCRIPT.contains("rm -f \"$tmp\""));
+        // Systemd-mode rollback restores the privileged counterpart
+        // (root daemon or legacy helper) from its .bak as well.
+        assert!(WATCHDOG_SCRIPT.contains("restore_update_dest"));
+        assert!(WATCHDOG_SCRIPT.contains("/usr/local/lib/flyx/flyx-agent-rootd"));
+        assert!(WATCHDOG_SCRIPT.contains("root root 700"));
+        assert!(WATCHDOG_SCRIPT.contains("/usr/local/lib/flyx/flyx-agent-helper"));
+        assert!(WATCHDOG_SCRIPT.contains("root flyx-agent 4750"));
+        assert!(WATCHDOG_SCRIPT.contains("[ \"$mode\" = \"systemd\" ]"));
     }
 
     #[test]
