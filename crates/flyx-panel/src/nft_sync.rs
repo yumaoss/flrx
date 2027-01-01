@@ -103,8 +103,9 @@ pub(crate) fn sat_add_sql(col: &str, param: &str) -> String {
 
 // Last nft plan generation dispatched per node (M2). Samples whose
 // generation base does not match are stale or fabricated and ignored.
-// In-memory only: after a panel restart the first sample's generation is
-// adopted as the baseline (the agent may still run a pre-restart plan).
+// Backed by node.nft_generation in the database so the binding
+// survives a panel restart: the in-memory map is a cache of the
+// persisted value (read on ingest when absent).
 fn dispatched_generations() -> &'static StdMutex<HashMap<i64, String>> {
     static MAP: OnceLock<StdMutex<HashMap<i64, String>>> = OnceLock::new();
     MAP.get_or_init(|| StdMutex::new(HashMap::new()))
@@ -266,11 +267,16 @@ fn clear_retained_nft_error_state(
             "DELETE FROM nft_rule_binding WHERE node_id = ?1",
             params![node_id],
         )?;
+        tx.execute(
+            "UPDATE node SET nft_error = '', nft_generation = '' WHERE id = ?1",
+            params![node_id],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE node SET nft_error = '' WHERE id = ?1",
+            params![node_id],
+        )?;
     }
-    tx.execute(
-        "UPDATE node SET nft_error = '' WHERE id = ?1",
-        params![node_id],
-    )?;
     tx.commit()?;
     clear_sync_error(node_id);
     clear_build_warnings(node_id);
@@ -288,9 +294,9 @@ fn clear_retained_nft_error_state(
 /// counter samples for a generation it never dispatched, and
 /// start with its resync budget already spent.
 ///
-/// `clear_db_state` additionally clears the stored `nft_error`
-/// and rule bindings in one transaction, for callers where the
-/// node row survives (external switch, import overwrite);
+/// `clear_db_state` additionally clears the stored `nft_error`,
+/// `nft_generation`, and rule bindings in one transaction, for
+/// callers where the node row survives (external switch, import overwrite);
 /// node deletion passes `false` because the row and bindings
 /// are already gone. When the DB clear is requested the
 /// in-memory state is dropped only after it commits — on a DB
@@ -327,7 +333,7 @@ fn forget_node_nft_state_locked(
             params![node_id],
         )?;
         tx.execute(
-            "UPDATE node SET nft_error = '' WHERE id = ?1",
+            "UPDATE node SET nft_error = '', nft_generation = '' WHERE id = ?1",
             params![node_id],
         )?;
         tx.commit()?;
@@ -402,8 +408,12 @@ fn record_dispatched_generation(node_id: i64, generation: &str) {
 }
 
 /// Ok(true) = sample generation matches (or was adopted); Ok(false) =
-/// mismatch, ignore the sample without advancing its baseline.
-fn generation_accepted(node_id: i64, generation: &str) -> bool {
+/// mismatch, ignore the sample without advancing its baseline. The
+/// in-memory map is preferred; when absent (panel restart) the
+/// persisted `node.nft_generation` is enforced. Adoption only
+/// happens when neither exists (e.g. a node whose first sync
+/// predates the persisted column).
+fn generation_accepted(node_id: i64, generation: &str, persisted: &str) -> bool {
     if generation.is_empty() || generation.len() > 64 {
         return false;
     }
@@ -411,8 +421,17 @@ fn generation_accepted(node_id: i64, generation: &str) -> bool {
     let Ok(mut map) = dispatched_generations().lock() else {
         return false;
     };
-    match map.get(&node_id) {
-        Some(expected) => expected == base,
+    let expected = map
+        .get(&node_id)
+        .filter(|value| !value.is_empty())
+        .cloned()
+        .or_else(|| (!persisted.is_empty()).then(|| persisted.to_string()));
+    match expected {
+        Some(expected) if expected == base => {
+            map.insert(node_id, base.to_string());
+            true
+        }
+        Some(_) => false,
         None => {
             map.insert(node_id, base.to_string());
             true
@@ -1145,8 +1164,8 @@ pub async fn sync_node_nft_forwards(state: &AppState, node_id: i64) -> Result<()
                 // additionally arrive via collect's error field.
                 let nft_error = sanitize_kernel_last_error(&build_warnings.join("; "));
                 tx.execute(
-                    "UPDATE node SET nft_error = ?1 WHERE id = ?2",
-                    params![nft_error, node_id],
+                    "UPDATE node SET nft_error = ?1, nft_generation = ?2 WHERE id = ?3",
+                    params![nft_error, generation_base(&plan.generation), node_id],
                 )?;
                 let mut active_ids = HashSet::new();
                 for rule in &plan.rules {
@@ -1461,6 +1480,19 @@ pub fn ingest_nft_counters(
     if resp.samples.is_empty() {
         return;
     }
+    // Persisted binding: survive panel restarts without adopting
+    // the first (possibly stale) sample generation as baseline.
+    let persisted_generation: String = match conn.query_row(
+        "SELECT COALESCE(nft_generation, '') FROM node WHERE id = ?1",
+        params![node_id],
+        |r| r.get(0),
+    ) {
+        Ok(generation) => generation,
+        Err(e) => {
+            warn!(node_id, %e, "dropping nft counter telemetry: failed to read generation binding");
+            return;
+        }
+    };
 
     // M2: validate + dedupe by (forward, protocol, direction), keeping the
     // largest cumulative value. Duplicated samples previously billed
@@ -1479,7 +1511,7 @@ pub fn ingest_nft_counters(
             warn!(node_id, forward_id = sample.forward_id, "dropping malformed nft counter sample");
             continue;
         }
-        if !generation_accepted(node_id, &sample.generation) {
+        if !generation_accepted(node_id, &sample.generation, &persisted_generation) {
             warn!(
                 node_id,
                 forward_id = sample.forward_id,
@@ -1982,13 +2014,21 @@ mod tests {
     #[test]
     fn generation_binding_and_dns_suffix() {
         record_dispatched_generation(990_001, "g123");
-        assert!(generation_accepted(990_001, "g123"));
-        assert!(generation_accepted(990_001, "g123-dns456"));
-        assert!(!generation_accepted(990_001, "g999"));
-        assert!(!generation_accepted(990_001, ""));
-        // Unknown node adopts its first generation (panel restart).
-        assert!(generation_accepted(990_002, "g777"));
-        assert!(!generation_accepted(990_002, "g778"));
+        assert!(generation_accepted(990_001, "g123", ""));
+        assert!(generation_accepted(990_001, "g123-dns456", ""));
+        assert!(!generation_accepted(990_001, "g999", ""));
+        assert!(!generation_accepted(990_001, "", ""));
+        // Unknown node adopts its first generation (no persisted
+        // binding yet).
+        assert!(generation_accepted(990_002, "g777", ""));
+        assert!(!generation_accepted(990_002, "g778", ""));
+        // After a panel restart the in-memory map is empty, but the
+        // persisted generation rejects stale/replayed samples and
+        // accepts the plan the agent is still running.
+        assert!(!generation_accepted(990_003, "g123", "g456"));
+        assert!(!generation_accepted(990_003, "g455-dns1", "g456"));
+        assert!(generation_accepted(990_003, "g456-dns789", "g456"));
+        assert!(!generation_accepted(990_003, "g123", "g456"));
     }
 
     /// Seed a 2-hop tunnel: node 1 (entry) -> node 2 (landing),
@@ -2187,6 +2227,19 @@ mod tests {
             .unwrap()
             .query_row(
                 "SELECT nft_error FROM node WHERE id = ?1",
+                params![node_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    fn nft_generation_of(state: &AppState, node_id: i64) -> String {
+        state
+            .db
+            .get()
+            .unwrap()
+            .query_row(
+                "SELECT nft_generation FROM node WHERE id = ?1",
                 params![node_id],
                 |r| r.get(0),
             )
@@ -2406,6 +2459,15 @@ mod tests {
         let state = sync_test_state(node_id);
         seed_retained_nft_error(&state, node_id);
         seed_binding(&state, node_id);
+        state
+            .db
+            .get()
+            .unwrap()
+            .execute(
+                "UPDATE node SET nft_generation = 'g500' WHERE id = ?1",
+                params![node_id],
+            )
+            .unwrap();
         let _rx = state.ws.insert_test_session(node_id, "secret-nft-sync").await;
 
         let st = state.clone();
@@ -2416,6 +2478,7 @@ mod tests {
         task.await.unwrap().unwrap();
 
         assert_eq!(nft_error_of(&state, node_id), "");
+        assert_eq!(nft_generation_of(&state, node_id), "");
         assert_eq!(merged_nft_error(node_id, ""), "");
         assert_eq!(binding_count(&state, node_id), 0);
     }
@@ -2599,12 +2662,21 @@ mod tests {
     #[test]
     fn forget_node_nft_state_clears_all_retained_tables() {
         // With DB clearing: all four retained tables plus the
-        // stored nft_error and bindings go.
+        // stored nft_error, generation binding, and bindings go.
         let node_id = 990_220;
         let state = sync_test_state(node_id);
         seed_retained_nft_error(&state, node_id);
         seed_retained_node_nft_state_for_test(node_id);
         seed_binding(&state, node_id);
+        state
+            .db
+            .get()
+            .unwrap()
+            .execute(
+                "UPDATE node SET nft_generation = 'g500' WHERE id = ?1",
+                params![node_id],
+            )
+            .unwrap();
         assert_eq!(
             retained_node_nft_state_for_test(node_id),
             (true, true, true, 3)
@@ -2616,6 +2688,7 @@ mod tests {
         );
         assert_eq!(merged_nft_error(node_id, ""), "");
         assert_eq!(nft_error_of(&state, node_id), "");
+        assert_eq!(nft_generation_of(&state, node_id), "");
         assert_eq!(binding_count(&state, node_id), 0);
 
         // Without DB clearing (node deletion: row/bindings
@@ -2625,13 +2698,98 @@ mod tests {
         seed_retained_nft_error(&state, node_id);
         seed_retained_node_nft_state_for_test(node_id);
         seed_binding(&state, node_id);
+        state
+            .db
+            .get()
+            .unwrap()
+            .execute(
+                "UPDATE node SET nft_generation = 'g500' WHERE id = ?1",
+                params![node_id],
+            )
+            .unwrap();
         forget_node_nft_state(&state, node_id, false).unwrap();
         assert_eq!(
             retained_node_nft_state_for_test(node_id),
             (false, false, false, 0)
         );
         assert!(nft_error_of(&state, node_id).contains("retained sync failure"));
+        assert_eq!(nft_generation_of(&state, node_id), "g500");
         assert_eq!(binding_count(&state, node_id), 1);
+    }
+
+    #[tokio::test]
+    async fn successful_sync_persists_generation_for_restart() {
+        let node_id = 990_230;
+        clear_nft_resync_attempts(node_id);
+        clear_sync_error(node_id);
+        clear_build_warnings(node_id);
+        let state = sync_test_state(node_id);
+        let _rx = state.ws.insert_test_session(node_id, "secret-nft-sync").await;
+        let st = state.clone();
+        let task = tokio::spawn(async move { sync_node_nft_forwards(&st, node_id).await });
+        answer_command(&state, node_id, true, "").await;
+        task.await.unwrap().unwrap();
+        let persisted = nft_generation_of(&state, node_id);
+        assert!(persisted.starts_with('g'), "{persisted}");
+        // Simulate a panel restart: drop the in-memory cache. The
+        // persisted generation still rejects stale samples and
+        // accepts the dispatched plan (with its DNS suffix).
+        dispatched_generations().lock().unwrap().remove(&node_id);
+        assert!(!generation_accepted(node_id, "g1", &persisted));
+        assert!(generation_accepted(
+            node_id,
+            &format!("{persisted}-dns123"),
+            &persisted
+        ));
+    }
+
+    #[test]
+    fn ingest_enforces_persisted_generation_after_restart() {
+        let node_id = 990_231;
+        let state = sync_test_state(node_id);
+        state
+            .db
+            .get()
+            .unwrap()
+            .execute(
+                "UPDATE node SET nft_generation = 'g500' WHERE id = ?1",
+                params![node_id],
+            )
+            .unwrap();
+        dispatched_generations().lock().unwrap().remove(&node_id);
+        let report = |generation: &str| NftForwardCollectResponse {
+            available: true,
+            error: String::new(),
+            samples: vec![flyx_common::protocol::NftCounterSample {
+                generation: generation.to_string(),
+                forward_id: 1,
+                direction: COUNTER_DIR_TO_TARGET.to_string(),
+                protocol: "tcp".to_string(),
+                bytes: 100,
+                packets: 1,
+            }],
+        };
+        // Stale/replayed pre-restart sample must not be adopted as
+        // the new baseline.
+        ingest_nft_counters(&state, node_id, "secret-nft-sync", &report("g111"));
+        assert!(
+            dispatched_generations()
+                .lock()
+                .unwrap()
+                .get(&node_id)
+                .is_none()
+        );
+        // The persisted plan's sample is accepted.
+        ingest_nft_counters(&state, node_id, "secret-nft-sync", &report("g500-dns7"));
+        assert_eq!(
+            dispatched_generations()
+                .lock()
+                .unwrap()
+                .get(&node_id)
+                .map(String::as_str),
+            Some("g500")
+        );
+        forget_node_nft_state(&state, node_id, true).unwrap();
     }
 
     #[test]

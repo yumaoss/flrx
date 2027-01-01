@@ -223,6 +223,7 @@ CREATE TABLE IF NOT EXISTS node (
     latency_targets TEXT NOT NULL DEFAULT '',
     notify_events TEXT NOT NULL DEFAULT '',
     nft_error TEXT NOT NULL DEFAULT '',
+    nft_generation TEXT NOT NULL DEFAULT '',
     host_os TEXT NOT NULL DEFAULT '',
     host_kernel TEXT NOT NULL DEFAULT '',
     host_arch TEXT NOT NULL DEFAULT '',
@@ -1416,6 +1417,12 @@ fn ensure_node_columns(conn: &Connection) -> Result<()> {
     if !cols.iter().any(|c| c == "listen_ports") {
         conn.execute(
             "ALTER TABLE node ADD COLUMN listen_ports TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    if !cols.iter().any(|c| c == "nft_generation") {
+        conn.execute(
+            "ALTER TABLE node ADD COLUMN nft_generation TEXT NOT NULL DEFAULT ''",
             [],
         )?;
     }
