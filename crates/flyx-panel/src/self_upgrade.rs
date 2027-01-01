@@ -53,6 +53,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::os::fd::AsRawFd;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -2346,6 +2347,298 @@ fn copy_tree_inner(
     Ok(())
 }
 
+
+/// Parse the gid of `group` from `/etc/group` content.
+fn parse_group_gid(content: &str, group: &str) -> Option<u32> {
+    content.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        let _password = fields.next()?;
+        let gid = fields.next()?.parse::<u32>().ok()?;
+        (name == group).then_some(gid)
+    })
+}
+
+fn flyx_gid() -> Result<u32, String> {
+    let content = std::fs::read_to_string("/etc/group")
+        .map_err(|e| format!("读取 /etc/group 失败: {e}"))?;
+    parse_group_gid(&content, "flyx")
+        .ok_or_else(|| "系统不存在 flyx 组，拒绝升级".to_string())
+}
+
+fn cstring_path(path: &Path, what: &str) -> Result<std::ffi::CString, String> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| format!("{what} 路径包含 NUL 字节"))
+}
+
+/// Directory handle for the root-owned `agent-bin` cache entry inside
+/// the panel-writable data dir. All operations use openat/renameat/
+/// unlinkat against the pinned directory fd (O_NOFOLLOW at every
+/// step), so the panel user cannot swap the path with a symlink to
+/// redirect a root read or write outside the trusted directory.
+struct AgentBinDir {
+    fd: std::os::fd::OwnedFd,
+    gid: u32,
+}
+
+impl AgentBinDir {
+    fn open(data_dir: &Path, create: bool) -> Result<Option<Self>, String> {
+        use std::os::fd::FromRawFd;
+        let data_c = cstring_path(data_dir, "数据目录")?;
+        let data_fd = unsafe {
+            libc::open(
+                data_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if data_fd < 0 {
+            return Err(format!(
+                "打开数据目录 {} 失败: {}",
+                data_dir.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        let name_c = std::ffi::CString::new("agent-bin").unwrap();
+        let mut created = false;
+        let mut fd = unsafe {
+            libc::openat(
+                data_fd,
+                name_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                if !create {
+                    unsafe { libc::close(data_fd) };
+                    return Ok(None);
+                }
+                let rc = unsafe { libc::mkdirat(data_fd, name_c.as_ptr(), 0o750) };
+                if rc != 0 {
+                    let mkerr = std::io::Error::last_os_error();
+                    if mkerr.raw_os_error() != Some(libc::EEXIST) {
+                        unsafe { libc::close(data_fd) };
+                        return Err(format!(
+                            "创建 agent-bin 目录失败: {mkerr}"
+                        ));
+                    }
+                } else {
+                    created = true;
+                }
+                fd = unsafe {
+                    libc::openat(
+                        data_fd,
+                        name_c.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                    )
+                };
+            }
+        }
+        unsafe { libc::close(data_fd) };
+        if fd < 0 {
+            return Err(format!(
+                "打开 agent-bin 目录失败（不允许符号链接）: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+        let gid = flyx_gid()?;
+        if created {
+            if unsafe { libc::fchmod(owned.as_raw_fd(), 0o750) } != 0
+                || unsafe { libc::fchown(owned.as_raw_fd(), 0, gid) } != 0
+            {
+                return Err(format!(
+                    "设置 agent-bin 目录权限失败: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+        let meta = std::fs::File::from(owned.try_clone().map_err(|e| e.to_string())?)
+            .metadata()
+            .map_err(|e| format!("读取 agent-bin 目录属性失败: {e}"))?;
+        use std::os::unix::fs::MetadataExt;
+        if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+            return Err(format!(
+                "agent-bin 目录属性不安全（必须为 root 所有、非组/其他可写的真实目录）: mode={:o} uid={}",
+                meta.mode(),
+                meta.uid()
+            ));
+        }
+        Ok(Some(Self { fd: owned, gid }))
+    }
+
+    fn open_existing(&self, name: &str, max_bytes: u64) -> Result<Option<std::fs::File>, String> {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::fs::MetadataExt;
+        let name_c = std::ffi::CString::new(name).map_err(|_| "文件名包含 NUL".to_string())?;
+        let fd = unsafe {
+            libc::openat(
+                self.fd.as_raw_fd(),
+                name_c.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(None);
+            }
+            return Err(format!("打开 agent-bin/{name} 失败: {err}"));
+        }
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("读取 agent-bin/{name} 属性失败: {e}"))?;
+        if !meta.is_file() || meta.uid() != 0 || meta.len() == 0 || meta.len() > max_bytes {
+            return Err(format!(
+                "agent-bin/{name} 属性不安全（必须为 root 所有的普通文件且大小受限）"
+            ));
+        }
+        Ok(Some(file))
+    }
+
+    fn copy_existing_to(&self, name: &str, dst: &Path, max_bytes: u64) -> Result<bool, String> {
+        let Some(mut src) = self.open_existing(name, max_bytes)? else {
+            return Ok(false);
+        };
+        let mut out = open_new_file(dst, 0o600)
+            .map_err(|e| format!("创建备份文件失败 {}: {e}", dst.display()))?;
+        let mut buf = [0u8; 64 * 1024];
+        let mut total: u64 = 0;
+        loop {
+            let n = src
+                .read(&mut buf)
+                .map_err(|e| format!("读取 agent-bin/{name} 失败: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > max_bytes {
+                return Err(format!("agent-bin/{name} 超过大小上限，拒绝升级"));
+            }
+            out.write_all(&buf[..n])
+                .map_err(|e| format!("写入 agent-bin 备份失败: {e}"))?;
+        }
+        out.sync_all()
+            .map_err(|e| format!("agent-bin 备份落盘失败: {e}"))?;
+        Ok(true)
+    }
+
+    fn install_from_path(
+        &self,
+        src: &Path,
+        name: &str,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        max_bytes: u64,
+    ) -> Result<(), String> {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let mut input = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(src)
+            .map_err(|e| format!("打开安装源 {} 失败: {e}", src.display()))?;
+        let meta = input
+            .metadata()
+            .map_err(|e| format!("读取安装源 {} 属性失败: {e}", src.display()))?;
+        if !meta.is_file()
+            || meta.uid() != 0
+            || meta.len() == 0
+            || meta.len() > max_bytes
+        {
+            return Err(format!(
+                "安装源 {} 属性不安全（必须为 root 所有的普通文件且大小受限）",
+                src.display()
+            ));
+        }
+        let tmp_name = format!(".{name}.new-{}", agent_cache::random_hex(8));
+        let tmp_c = std::ffi::CString::new(tmp_name.as_str())
+            .map_err(|_| "临时文件名包含 NUL".to_string())?;
+        let fd = unsafe {
+            libc::openat(
+                self.fd.as_raw_fd(),
+                tmp_c.as_ptr(),
+                libc::O_WRONLY
+                    | libc::O_CREAT
+                    | libc::O_EXCL
+                    | libc::O_CLOEXEC
+                    | libc::O_NOFOLLOW,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(format!(
+                "创建 agent-bin 临时文件失败: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mut out = unsafe { std::fs::File::from_raw_fd(fd) };
+        let cleanup = |tmp_c: &std::ffi::CString| unsafe {
+            libc::unlinkat(self.fd.as_raw_fd(), tmp_c.as_ptr(), 0);
+        };
+        let result = (|| -> Result<(), String> {
+            let mut buf = [0u8; 64 * 1024];
+            let mut total: u64 = 0;
+            loop {
+                let n = input
+                    .read(&mut buf)
+                    .map_err(|e| format!("读取安装源失败: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                total = total.saturating_add(n as u64);
+                if total > max_bytes {
+                    return Err("安装源超过大小上限".to_string());
+                }
+                out.write_all(&buf[..n])
+                    .map_err(|e| format!("写入 agent-bin 临时文件失败: {e}"))?;
+            }
+            out.sync_all()
+                .map_err(|e| format!("agent-bin 临时文件落盘失败: {e}"))?;
+            if unsafe { libc::fchmod(out.as_raw_fd(), mode as libc::mode_t) } != 0 {
+                return Err(format!("设置 agent-bin 文件权限失败: {}", std::io::Error::last_os_error()));
+            }
+            if unsafe { libc::fchown(out.as_raw_fd(), uid, gid) } != 0 {
+                return Err(format!("设置 agent-bin 文件属主失败: {}", std::io::Error::last_os_error()));
+            }
+            drop(out);
+            let name_c = std::ffi::CString::new(name).map_err(|_| "文件名包含 NUL".to_string())?;
+            if unsafe {
+                libc::renameat(
+                    self.fd.as_raw_fd(),
+                    tmp_c.as_ptr(),
+                    self.fd.as_raw_fd(),
+                    name_c.as_ptr(),
+                )
+            } != 0
+            {
+                return Err(format!("原子安装 agent-bin/{name} 失败: {}", std::io::Error::last_os_error()));
+            }
+            unsafe { libc::fsync(self.fd.as_raw_fd()) };
+            Ok(())
+        })();
+        if result.is_err() {
+            cleanup(&tmp_c);
+        }
+        result
+    }
+
+    fn remove_file(&self, name: &str) -> Result<(), String> {
+        let name_c = std::ffi::CString::new(name).map_err(|_| "文件名包含 NUL".to_string())?;
+        if unsafe { libc::unlinkat(self.fd.as_raw_fd(), name_c.as_ptr(), 0) } != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ENOENT) {
+                return Err(format!("删除 agent-bin/{name} 失败: {err}"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Backups of everything the install may replace, plus the prepared
 /// new frontend trees. Lives under root-owned `/opt/flyx-panel`
 /// (never in the flyx-writable data dir, so the panel user cannot
@@ -2438,48 +2731,16 @@ impl BackupState {
                 )?;
             }
             // agent-bin copy served to nodes for one-click install.
-            let agent_bin_dir = ctx.data_dir.join("agent-bin");
-            if let Ok(meta) = std::fs::symlink_metadata(&agent_bin_dir) {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(format!(
-                        "拒绝操作异常的 agent-bin 路径（不允许符号链接）: {}",
-                        agent_bin_dir.display()
-                    ));
-                }
-            }
-            if let Ok(meta) = std::fs::symlink_metadata(&agent_bin_dir) {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    if meta.uid() != 0 {
-                        return Err(format!(
-                            "agent-bin 目录必须由 root 所有: {}",
-                            agent_bin_dir.display()
-                        ));
-                    }
-                }
-            }
-            let agent_bin_path = agent_bin_dir.join("flyx-agent");
-            if let Ok(meta) = std::fs::symlink_metadata(&agent_bin_path) {
-                if meta.file_type().is_symlink() {
-                    return Err(format!(
-                        "拒绝操作符号链接: {}",
-                        agent_bin_path.display()
-                    ));
-                }
-            }
-            let agent_bin_existed = agent_bin_path.exists();
-            if agent_bin_existed {
-                // Read with O_NOFOLLOW and require root ownership:
-                // the path lives under the panel-written data dir.
-                copy_regular_nofollow_capped(
-                    &agent_bin_path,
+            // Access through pinned directory fds (openat/O_NOFOLLOW)
+            // because the data dir itself is panel-writable.
+            let agent_bin_existed = match AgentBinDir::open(&ctx.data_dir, false)? {
+                Some(dir) => dir.copy_existing_to(
+                    "flyx-agent",
                     &backup_dir.join("agent-bin-flyx-agent"),
                     MAX_PACKAGE_BYTES,
-                    "agent-bin/flyx-agent",
-                    Some(0),
-                )?;
-            }
+                )?,
+                None => false,
+            };
             // Unit files (whitelist only).
             let mut units_existed = HashMap::new();
             std::fs::create_dir(backup_dir.join("units"))
@@ -2592,16 +2853,26 @@ impl BackupState {
             let _ = std::fs::remove_file(PANEL_BIN);
         }
         // Agent binaries.
-        let agent_bin_path = ctx.data_dir.join("agent-bin/flyx-agent");
         if self.agent_bin_existed {
-            note(install_file_atomic(
-                &self.backup_dir.join("agent-bin-flyx-agent"),
-                &agent_bin_path,
-                0o755,
-                Some("root:flyx"),
-            ));
+            note((|| -> Result<(), String> {
+                let dir = AgentBinDir::open(&ctx.data_dir, true)?
+                    .ok_or_else(|| "无法创建 agent-bin 目录".to_string())?;
+                let gid = dir.gid;
+                dir.install_from_path(
+                    &self.backup_dir.join("agent-bin-flyx-agent"),
+                    "flyx-agent",
+                    0o755,
+                    0,
+                    gid,
+                    MAX_PACKAGE_BYTES,
+                )
+            })());
         } else if self.installed_agent_bin {
-            let _ = std::fs::remove_file(&agent_bin_path);
+            match AgentBinDir::open(&ctx.data_dir, false) {
+                Ok(Some(dir)) => note(dir.remove_file("flyx-agent")),
+                Ok(None) => {}
+                Err(e) => note(Err(e)),
+            }
         }
         if self.agent_usr_existed {
             note(restore_bak(AGENT_BIN, 0o755, "root:root"));
@@ -2815,18 +3086,16 @@ fn install_all(
 
     // Agent binaries, when the package carries one.
     if let Some(agent_bin) = &extracted.agent_bin {
-        let agent_bin_dir = ctx.data_dir.join("agent-bin");
-        if !agent_bin_dir.exists() {
-            std::fs::create_dir_all(&agent_bin_dir)
-                .map_err(|e| format!("创建 agent-bin 目录失败: {e}"))?;
-            agent_cache::set_perms(&agent_bin_dir, 0o750);
-            chown_path(&agent_bin_dir, "root:flyx", false)?;
-        }
-        install_file_atomic(
+        let dir = AgentBinDir::open(&ctx.data_dir, true)?
+            .ok_or_else(|| "无法创建 agent-bin 目录".to_string())?;
+        let gid = dir.gid;
+        dir.install_from_path(
             agent_bin,
-            &agent_bin_dir.join("flyx-agent"),
+            "flyx-agent",
             0o755,
-            Some("root:flyx"),
+            0,
+            gid,
+            MAX_PACKAGE_BYTES,
         )?;
         state.installed_agent_bin = true;
         if state.agent_usr_existed {
@@ -3331,6 +3600,14 @@ mod tests {
         assert_eq!(parse_result_json(&result.to_json()).unwrap(), result);
         assert!(parse_result_json(&json!({"status": "applying"})).is_none());
         assert!(parse_result_json(&json!({})).is_none());
+    }
+
+    #[test]
+    fn group_gid_parsing() {
+        let groups = "root:x:0:\nflyx:x:998:\nwheel:x:10:flyx\n";
+        assert_eq!(parse_group_gid(groups, "flyx"), Some(998));
+        assert_eq!(parse_group_gid(groups, "missing"), None);
+        assert_eq!(parse_group_gid("badline", "badline"), None);
     }
 
     #[test]
