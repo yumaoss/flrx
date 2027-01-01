@@ -1320,9 +1320,10 @@ async fn toggle_forward_status(
             return err_msg("转发端口无效");
         }
         let now = Utc::now().timestamp_millis();
+        let pause_reason = if active { "" } else { crate::db::FORWARD_PAUSE_MANUAL };
         if let Err(e) = conn.execute(
-            "UPDATE forward SET status = ?1, updated_time = ?2 WHERE id = ?3",
-            params![if active { 1 } else { 0 }, now, id],
+            "UPDATE forward SET status = ?1, paused_reason = ?2, updated_time = ?3 WHERE id = ?4",
+            params![if active { 1 } else { 0 }, pause_reason, now, id],
         ) {
             return err_code(-2, format!("更新转发状态失败: {e}"));
         }
@@ -1947,10 +1948,11 @@ async fn batch_toggle_forwards(
                     }
                 }
             }
+            let pause_reason = if active { "" } else { crate::db::FORWARD_PAUSE_MANUAL };
             if tx
                 .execute(
-                    "UPDATE forward SET status = ?1, updated_time = ?2 WHERE id = ?3",
-                    params![if active { 1 } else { 0 }, now, id],
+                    "UPDATE forward SET status = ?1, paused_reason = ?2, updated_time = ?3 WHERE id = ?4",
+                    params![if active { 1 } else { 0 }, pause_reason, now, id],
                 )
                 .is_err()
             {

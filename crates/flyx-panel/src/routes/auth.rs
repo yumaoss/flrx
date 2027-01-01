@@ -1356,8 +1356,10 @@ pub async fn user_reset_flow(State(state): State<AppState>, Json(req): Json<Valu
                 Ok(scope) => scope,
                 Err(e) => return err_code(-2, format!("重置流量失败：{e}")),
             };
-        if uid > 0 {
-            let user_ok = conn
+        if uid <= 0 {
+            Vec::new()
+        } else {
+            let user_row: Option<(i32, i32, i64, i64, i64, i64, i64)> = conn
                 .query_row(
                     "SELECT role_id, status, flow, flow_mib, in_flow, out_flow, exp_time FROM \"user\" WHERE id = ?1",
                     params![uid],
@@ -1375,22 +1377,33 @@ pub async fn user_reset_flow(State(state): State<AppState>, Json(req): Json<Valu
                 )
                 .optional()
                 .ok()
-                .flatten()
-                .is_some_and(|(role, status, fg, fm, inf, outf, exp)| {
+                .flatten();
+            let (user_ok, is_admin) = match user_row {
+                Some((role, status, fg, fm, inf, outf, exp)) => {
                     if role == 0 {
-                        return true;
+                        (true, true)
+                    } else {
+                        let lim = compute_flow_limit_bytes(fg, fm);
+                        (
+                            status == 1
+                                && (exp == 0 || exp > now)
+                                && (lim == 0 || inf.saturating_add(outf) < lim),
+                            false,
+                        )
                     }
-                    let lim = crate::routes::helpers::compute_flow_limit_bytes(fg, fm);
-                    status == 1 && (exp == 0 || exp > now) && (lim == 0 || inf.saturating_add(outf) < lim)
-                });
+                }
+                None => (false, false),
+            };
             if !user_ok {
                 Vec::new()
             } else {
-                let mut ports = Vec::new();
+                let mut ports: Vec<(i64, u16)> = Vec::new();
+                let mut quota_paused: HashMap<i64, Vec<(i64, u16)>> = HashMap::new();
                 if let Ok(mut s) = conn.prepare(
                     "SELECT f.id, fp.node_id, fp.port,
                             COALESCE(ut.status, 1), COALESCE(ut.flow, 0), COALESCE(ut.flow_mib, 0),
-                            COALESCE(ut.in_flow, 0), COALESCE(ut.out_flow, 0), COALESCE(ut.exp_time, 0)
+                            COALESCE(ut.in_flow, 0), COALESCE(ut.out_flow, 0), COALESCE(ut.exp_time, 0),
+                            (ut.id IS NOT NULL), f.status, COALESCE(f.paused_reason, '')
                      FROM forward f
                      JOIN forward_port fp ON fp.forward_id = f.id
                      JOIN tunnel t ON t.id = f.tunnel_id
@@ -1408,36 +1421,64 @@ pub async fn user_reset_flow(State(state): State<AppState>, Json(req): Json<Valu
                             r.get::<_, i64>(6)?,
                             r.get::<_, i64>(7)?,
                             r.get::<_, i64>(8)?,
+                            r.get::<_, i32>(9)?,
+                            r.get::<_, i32>(10)?,
+                            r.get::<_, String>(11)?,
                         ))
                     }) {
-                        let mut fids_to_restore = std::collections::HashSet::new();
-                        for (fid, n, p, ut_st, ut_fg, ut_fm, ut_in, ut_out, ut_exp) in rows.flatten() {
-                            let ut_lim = crate::routes::helpers::compute_flow_limit_bytes(ut_fg, ut_fm);
-                            let ut_ok = ut_st == 1
+                        for (
+                            fid,
+                            n,
+                            p,
+                            ut_st,
+                            ut_fg,
+                            ut_fm,
+                            ut_in,
+                            ut_out,
+                            ut_exp,
+                            ut_exists,
+                            f_status,
+                            f_reason,
+                        ) in rows.flatten()
+                        {
+                            let ut_lim = compute_flow_limit_bytes(ut_fg, ut_fm);
+                            // A missing user_tunnel row is a revoked grant,
+                            // not "no restriction" (matches enforce/plan).
+                            let ut_ok = (ut_exists != 0 || is_admin)
+                                && ut_st == 1
                                 && (ut_exp == 0 || ut_exp > now)
                                 && (ut_lim == 0 || ut_in.saturating_add(ut_out) < ut_lim);
-                            if ut_ok && p > 0 && p <= 65535 {
-                                fids_to_restore.insert(fid);
-                                ports.push((n, p as u16));
+                            if !ut_ok || p <= 0 || p > 65535 {
+                                continue;
                             }
-                        }
-                        for fid in fids_to_restore {
-                            // The flow reset already committed;
-                            // a failed status restore must at
-                            // least be visible, not swallowed.
-                            if let Err(e) = conn.execute(
-                                "UPDATE forward SET status = 1, updated_time = ?1 WHERE id = ?2 AND status = 0",
-                                params![now, fid],
-                            ) {
-                                warn!(forward_id = fid, error = %e, "flow reset: forward status restore failed");
+                            let port = (n, p as u16);
+                            if f_status == 1 {
+                                // Active forward: keep the reset's existing
+                                // behavior of clearing any stale quota block.
+                                ports.push(port);
+                            } else if f_reason == crate::db::FORWARD_PAUSE_QUOTA {
+                                // Only quota-suspended forwards are restored;
+                                // manual pauses (and legacy empty reasons)
+                                // stay paused and blocked.
+                                quota_paused.entry(fid).or_default().push(port);
                             }
                         }
                     }
                 }
+                for (fid, f_ports) in quota_paused {
+                    // The flow reset already committed; a failed status
+                    // restore must at least be visible, not swallowed.
+                    match conn.execute(
+                        "UPDATE forward SET status = 1, paused_reason = '', updated_time = ?1 WHERE id = ?2 AND status = 0 AND paused_reason = ?3",
+                        params![now, fid, crate::db::FORWARD_PAUSE_QUOTA],
+                    ) {
+                        Ok(1) => ports.extend(f_ports),
+                        Ok(_) => {}
+                        Err(e) => warn!(forward_id = fid, error = %e, "flow reset: forward status restore failed"),
+                    }
+                }
                 ports
             }
-        } else {
-            Vec::new()
         }
     };
     let mut nodes_to_sync = std::collections::HashSet::new();

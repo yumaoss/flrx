@@ -16,6 +16,12 @@ enum AdminSeed {
     MemoryTest,
 }
 
+/// Pause reason stored on `forward.paused_reason` when `status = 0`.
+/// Only `quota` pauses are auto-restored by an admin flow reset; manual
+/// pauses (and legacy empty values) must stay paused and blocked.
+pub const FORWARD_PAUSE_MANUAL: &str = "manual";
+pub const FORWARD_PAUSE_QUOTA: &str = "quota";
+
 pub type DbPool = Pool<SqliteConnectionManager>;
 pub type DbConn = r2d2::PooledConnection<SqliteConnectionManager>;
 
@@ -294,6 +300,7 @@ CREATE TABLE IF NOT EXISTS forward (
     created_time INTEGER NOT NULL,
     updated_time INTEGER NOT NULL,
     status INTEGER NOT NULL DEFAULT 1,
+    paused_reason TEXT NOT NULL DEFAULT '',
     inx INTEGER NOT NULL DEFAULT 0,
     speed_id INTEGER,
     max_conn INTEGER NOT NULL DEFAULT 0,
@@ -1069,6 +1076,7 @@ CREATE INDEX IF NOT EXISTS idx_user_passkey_uid ON user_passkey(user_id);
         "#,
     )?;
     ensure_forward_port_columns(conn)?;
+    ensure_forward_columns(conn)?;
     ensure_tunnel_columns(conn)?;
     ensure_relay_columns(conn)?;
     ensure_node_metric_columns(conn)?;
@@ -1464,6 +1472,21 @@ fn ensure_forward_port_columns(conn: &Connection) -> Result<()> {
         "CREATE INDEX IF NOT EXISTS idx_forward_port_fwd_hop ON forward_port(forward_id, hop_index)",
         [],
     )?;
+    Ok(())
+}
+
+fn ensure_forward_columns(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(forward)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .flatten()
+        .collect();
+    if !cols.is_empty() && !cols.iter().any(|c| c == "paused_reason") {
+        conn.execute(
+            "ALTER TABLE forward ADD COLUMN paused_reason TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -2081,6 +2104,28 @@ mod tests {
             })
             .unwrap();
         assert_eq!(via, 0);
+    }
+
+    #[test]
+    fn forward_paused_reason_column_migrates_old_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE forward (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                status INTEGER NOT NULL DEFAULT 1
+            );
+            INSERT INTO forward (user_id, status) VALUES (1, 0);",
+        )
+        .unwrap();
+        ensure_forward_columns(&conn).unwrap();
+        ensure_forward_columns(&conn).unwrap();
+        let reason: String = conn
+            .query_row("SELECT paused_reason FROM forward WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        // Existing paused rows migrate as unknown/manual-safe (''), so an
+        // admin flow reset cannot silently resume a pre-upgrade manual pause.
+        assert_eq!(reason, "");
     }
 
     #[test]

@@ -1833,8 +1833,12 @@ fn pause_forward_if_still_blocked(
     }
     let updated = tx
         .execute(
-            "UPDATE forward SET status = 0, updated_time = ?1 WHERE id = ?2 AND status = 1",
-            params![now, forward_id],
+            "UPDATE forward SET status = 0, paused_reason = ?1, updated_time = ?2 WHERE id = ?3 AND status = 1",
+            params![
+                crate::db::FORWARD_PAUSE_QUOTA,
+                now,
+                forward_id
+            ],
         )
         .map_err(|e| e.to_string())?;
     if updated == 0 {
@@ -1878,8 +1882,8 @@ fn restore_stale_pause(state: &AppState, forward_id: i64, paused_at: i64) {
     };
     let now = Utc::now().timestamp_millis();
     let _ = conn.execute(
-        "UPDATE forward SET status = 1, updated_time = ?1 WHERE id = ?2 AND status = 0 AND updated_time = ?3",
-        params![now, forward_id, paused_at],
+        "UPDATE forward SET status = 1, paused_reason = '', updated_time = ?1 WHERE id = ?2 AND status = 0 AND paused_reason = ?3 AND updated_time = ?4",
+        params![now, forward_id, crate::db::FORWARD_PAUSE_QUOTA, paused_at],
     );
 }
 
@@ -3053,10 +3057,15 @@ mod tests {
         )
         .unwrap();
         assert!(pause_forward_if_still_blocked(&mut conn, 7, 50, t + 2).unwrap());
-        let status: i32 = conn
-            .query_row("SELECT status FROM forward WHERE id = 50", [], |r| r.get(0))
+        let (status, reason): (i32, String) = conn
+            .query_row(
+                "SELECT status, paused_reason FROM forward WHERE id = 50",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .unwrap();
         assert_eq!(status, 0);
+        assert_eq!(reason, crate::db::FORWARD_PAUSE_QUOTA);
         assert!(paused_forward_still_blocked(&mut conn, 7, 50, t + 3));
         conn.execute(
             "UPDATE \"user\" SET in_flow = 0, out_flow = 0 WHERE id = 7",

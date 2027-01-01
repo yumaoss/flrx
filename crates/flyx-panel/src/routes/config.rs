@@ -2110,7 +2110,7 @@ async fn backup_export_inner(
     }
 
     if has("forwards") {
-        payload.insert("forwards".into(), dump_table(&conn, &mut export_error, "SELECT id, user_id, user_name, name, tunnel_id, remote_addr, in_flow, out_flow, status, inx, created_time, COALESCE(strategy, 'fifo') FROM forward", |r| {
+        payload.insert("forwards".into(), dump_table(&conn, &mut export_error, "SELECT id, user_id, user_name, name, tunnel_id, remote_addr, in_flow, out_flow, status, inx, created_time, COALESCE(strategy, 'fifo'), COALESCE(paused_reason, '') FROM forward", |r| {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "userId": r.get::<_, i64>(1)?,
@@ -2124,6 +2124,7 @@ async fn backup_export_inner(
                 "inx": r.get::<_, i64>(9)?,
                 "createdTime": r.get::<_, i64>(10)?,
                 "strategy": r.get::<_, String>(11)?,
+                "pausedReason": r.get::<_, String>(12)?,
             }))
         }));
     }
@@ -3928,6 +3929,15 @@ pub async fn backup_import(
                     let in_flow = f.get("inFlow").and_then(|v| v.as_i64()).unwrap_or(0);
                     let out_flow = f.get("outFlow").and_then(|v| v.as_i64()).unwrap_or(0);
                     let status = f.get("status").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+                    let paused_reason = if status == 1 {
+                        ""
+                    } else {
+                        match f.get("pausedReason").and_then(|v| v.as_str()) {
+                            Some("quota") => crate::db::FORWARD_PAUSE_QUOTA,
+                            Some("manual") => crate::db::FORWARD_PAUSE_MANUAL,
+                            _ => "",
+                        }
+                    };
                     let inx = f.get("inx").and_then(|v| v.as_i64()).unwrap_or(0);
                     let created_time = f.get("createdTime").and_then(|v| v.as_i64()).filter(|&v| v > 0).unwrap_or(now);
                     let strategy = flyx_common::protocol::normalized_strategy(
@@ -3936,8 +3946,8 @@ pub async fn backup_import(
 
                     let res = if id > 0 {
                         tx.execute(
-                            "INSERT INTO forward (id, user_id, user_name, name, tunnel_id, remote_addr, strategy, in_flow, out_flow, created_time, updated_time, status, inx)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                            "INSERT INTO forward (id, user_id, user_name, name, tunnel_id, remote_addr, strategy, in_flow, out_flow, created_time, updated_time, status, inx, paused_reason)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                              ON CONFLICT(id) DO UPDATE SET
                                 user_id = excluded.user_id,
                                 user_name = excluded.user_name,
@@ -3949,14 +3959,15 @@ pub async fn backup_import(
                                 out_flow = excluded.out_flow,
                                 updated_time = excluded.updated_time,
                                 status = excluded.status,
-                                inx = excluded.inx",
-                            params![id, user_id, user_name, name, tunnel_id, remote_addr, strategy, in_flow, out_flow, created_time, now, status, inx],
+                                inx = excluded.inx,
+                                paused_reason = excluded.paused_reason",
+                            params![id, user_id, user_name, name, tunnel_id, remote_addr, strategy, in_flow, out_flow, created_time, now, status, inx, paused_reason],
                         )
                     } else {
                         tx.execute(
-                            "INSERT INTO forward (user_id, user_name, name, tunnel_id, remote_addr, strategy, in_flow, out_flow, created_time, updated_time, status, inx)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                            params![user_id, user_name, name, tunnel_id, remote_addr, strategy, in_flow, out_flow, created_time, now, status, inx],
+                            "INSERT INTO forward (user_id, user_name, name, tunnel_id, remote_addr, strategy, in_flow, out_flow, created_time, updated_time, status, inx, paused_reason)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                            params![user_id, user_name, name, tunnel_id, remote_addr, strategy, in_flow, out_flow, created_time, now, status, inx, paused_reason],
                         )
                     };
                     match res {

@@ -3166,17 +3166,35 @@ async fn batch4_consistency_and_hardening() {
         .await["code"],
         0
     );
+    assert_eq!(
+        api_post(
+            &client,
+            &host,
+            "/api/v1/forward/create",
+            Some(&admin_tok),
+            json!({"name": "b4-f3-manual", "tunnelId": tid1, "remoteAddr": "1.1.1.1:8443"}),
+        )
+        .await["code"],
+        0
+    );
     let fwds = api_post(&client, &host, "/api/v1/forward/list", Some(&admin_tok), json!({})).await;
     let f1_id = fwds["data"].as_array().unwrap().iter().find(|f| f["name"] == "b4-f1").unwrap()["id"].as_i64().unwrap();
     let f2_id = fwds["data"].as_array().unwrap().iter().find(|f| f["name"] == "b4-f2").unwrap()["id"].as_i64().unwrap();
+    let f3_id = fwds["data"].as_array().unwrap().iter().find(|f| f["name"] == "b4-f3-manual").unwrap()["id"].as_i64().unwrap();
 
-    // Assign both forwards to bob and mark both paused + user_tunnel quota exceeded
+    // Assign both quota-paused forwards to bob, and manually pause a
+    // third forward on the reset tunnel via the real API path.
     let ut1_id: i64;
     {
         let conn = pool.get().unwrap();
         conn.execute(
-            "UPDATE forward SET user_id = ?1, user_name = 'b4_bob', status = 0 WHERE id IN (?2, ?3)",
+            "UPDATE forward SET user_id = ?1, user_name = 'b4_bob', status = 0, paused_reason = 'quota' WHERE id IN (?2, ?3)",
             rusqlite::params![bob_id, f1_id, f2_id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE forward SET user_id = ?1, user_name = 'b4_bob' WHERE id = ?2",
+            rusqlite::params![bob_id, f3_id],
         )
         .unwrap();
         conn.execute(
@@ -3191,6 +3209,29 @@ async fn batch4_consistency_and_hardening() {
                 |r| r.get(0),
             )
             .unwrap();
+    }
+
+    assert_eq!(
+        api_post(
+            &client,
+            &host,
+            "/api/v1/forward/pause",
+            Some(&bob_tok),
+            json!({"id": f3_id}),
+        )
+        .await["code"],
+        0
+    );
+    {
+        let conn = pool.get().unwrap();
+        let reason: String = conn
+            .query_row(
+                "SELECT paused_reason FROM forward WHERE id = ?1",
+                rusqlite::params![f3_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(reason, "manual");
     }
 
     // 3. user_reset_flow(type=2) must ONLY reset tid1 & restore f1_id, leaving tid2 & f2_id untouched
@@ -3221,8 +3262,69 @@ async fn batch4_consistency_and_hardening() {
             .unwrap();
         assert_eq!(ut1_in, 0);
         assert_eq!(ut2_in, 2_000_000_000);
-        assert_eq!(f1_status, 1, "forward on reset tunnel must be restored");
+        let f1_reason: String = conn
+            .query_row("SELECT paused_reason FROM forward WHERE id = ?1", rusqlite::params![f1_id], |r| r.get(0))
+            .unwrap();
+        let f3_status: i32 = conn
+            .query_row("SELECT status FROM forward WHERE id = ?1", rusqlite::params![f3_id], |r| r.get(0))
+            .unwrap();
+        let f3_reason: String = conn
+            .query_row("SELECT paused_reason FROM forward WHERE id = ?1", rusqlite::params![f3_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(f1_status, 1, "quota-paused forward on reset tunnel must be restored");
+        assert_eq!(f1_reason, "", "restored forward clears its pause reason");
         assert_eq!(f2_status, 0, "forward on other tunnel must stay paused");
+        assert_eq!(f3_status, 0, "manually paused forward must stay paused after reset");
+        assert_eq!(f3_reason, "manual");
+
+        // Missing user_tunnel grant is a revoked authorization, not
+        // "no restriction": reset must not restore a quota-paused forward
+        // on a tunnel the user no longer has a grant row for.
+        conn.execute(
+            "INSERT INTO \"user\" (user, pwd, role_id, created_time, status, flow)
+             VALUES ('b4_carol', 'x', 1, 0, 1, 0)",
+            [],
+        )
+        .unwrap();
+        let carol_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO forward (user_id, user_name, name, tunnel_id, remote_addr, created_time, updated_time, status, paused_reason)
+             VALUES (?1, 'b4_carol', 'b4-f4-revoked', ?2, '1.1.1.1:9443', 0, 0, 0, 'quota')",
+            rusqlite::params![carol_id, tid1],
+        )
+        .unwrap();
+        let f4_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO forward_port (forward_id, node_id, port, hop_index, target_addr)
+             VALUES (?1, ?2, 29999, 0, '1.1.1.1:443')",
+            rusqlite::params![f4_id, nid_vis],
+        )
+        .unwrap();
+        drop(conn);
+        assert_eq!(
+            api_post(
+                &client,
+                &host,
+                "/api/v1/user/reset",
+                Some(&admin_tok),
+                json!({"id": carol_id, "type": 1}),
+            )
+            .await["code"],
+            0
+        );
+        let conn = pool.get().unwrap();
+        let (f4_status, f4_reason): (i32, String) = conn
+            .query_row(
+                "SELECT status, paused_reason FROM forward WHERE id = ?1",
+                rusqlite::params![f4_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(f4_status, 0, "reset must not restore forward with revoked tunnel grant");
+        assert_eq!(f4_reason, "quota");
+        conn.execute("DELETE FROM forward_port WHERE forward_id = ?1", rusqlite::params![f4_id]).unwrap();
+        conn.execute("DELETE FROM forward WHERE id = ?1", rusqlite::params![f4_id]).unwrap();
+        conn.execute("DELETE FROM \"user\" WHERE id = ?1", rusqlite::params![carol_id]).unwrap();
     }
 
     // 4. forward_diagnose: non-admin paused forward rejection, quota rejection, and rate limit
