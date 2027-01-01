@@ -732,7 +732,7 @@ pub(crate) fn validate_nft_request(args: &[String], stdin: Option<&str>) -> Resu
 }
 
 pub(crate) fn validate_conntrack_args(args: &[String]) -> Result<()> {
-    if args.len() < 5 || args.len() > 9 {
+    if args.len() < 5 || args.len() > 13 {
         bail!("conntrack 参数数量非法");
     }
     if args[0] != "-D" || args[1] != "-f" || args[3] != "-p" {
@@ -747,9 +747,18 @@ pub(crate) fn validate_conntrack_args(args: &[String]) -> Result<()> {
     let mut i = 5usize;
     let mut saw_port = false;
     let mut saw_source = false;
+    let mut saw_dest = false;
     let mut saw_mark = false;
     while i < args.len() {
         match args[i].as_str() {
+            "-d" | "--orig-dst" if !saw_dest && i + 1 < args.len() => {
+                let dst = &args[i + 1];
+                if dst.is_empty() || dst.len() > 64 || dst.parse::<IpAddr>().is_err() {
+                    bail!("conntrack 目标地址非法");
+                }
+                saw_dest = true;
+                i += 2;
+            }
             "--orig-port-dst" if !saw_port && i + 1 < args.len() => {
                 let p = &args[i + 1];
                 if p.is_empty() || p.len() > 5 || !p.bytes().all(|b| b.is_ascii_digit()) {
@@ -2070,6 +2079,7 @@ delete table inet flyx_check_guard
             s(&["-D", "-f", "ipv6", "-p", "udp", "-s", "2001:db8::/32"]),
             s(&["-D", "-f", "ipv4", "-p", "tcp", "-s", "192.0.2.1/32"]),
             s(&["-D", "-f", "ipv4", "-p", "tcp", "-m", "0x464c5958", "--orig-port-dst", "80"]),
+            s(&["-D", "-f", "ipv4", "-p", "tcp", "-d", "192.0.2.10", "--orig-port-dst", "443", "-s", "203.0.113.0/24", "-m", "0x464c5958"]),
         ] {
             assert!(validate_conntrack_args(&args).is_ok(), "{args:?}");
         }
@@ -2077,6 +2087,9 @@ delete table inet flyx_check_guard
             s(&["-D", "-f", "ipv4", "-p", "tcp", "-m", "0x1"]),
             s(&["-D", "-f", "ipv4", "-p", "tcp", "--orig-port-dst", "99999"]),
             s(&["-D", "-f", "ipv4", "-p", "tcp", "-s", "not-an-ip"]),
+            s(&["-D", "-f", "ipv4", "-p", "tcp", "-d", "not-an-ip"]),
+            s(&["-D", "-f", "ipv4", "-p", "tcp", "-d", "192.0.2.0/24"]),
+            s(&["-D", "-f", "ipv4", "-p", "tcp", "-d", "192.0.2.10", "-d", "192.0.2.11"]),
             s(&["-F", "-f", "ipv4", "-p", "tcp"]),
             s(&["-D", "-f", "inet", "-p", "tcp"]),
             s(&["-D", "-f", "ipv4", "-p", "tcp", "--unknown", "x"]),

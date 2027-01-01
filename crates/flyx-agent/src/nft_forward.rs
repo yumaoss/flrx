@@ -218,12 +218,6 @@ fn normalize_declared_host(host: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Routine 10s counter-poll ticks only advance `last_raw`; persisting on
-/// every tick causes 360 atomic-write fsyncs/hour per node. Throttle pure
-/// `last_raw` advances to 60s while still persisting immediately on startup,
-/// apply/clear/settle, counter rollback, or prune.
-const COUNTER_PERSIST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
-
 #[derive(Default)]
 struct ForwardState {
     desired_plan: Option<NftForwardPlan>,
@@ -247,7 +241,6 @@ struct ForwardState {
     last_heal_attempt: Option<std::time::Instant>,
     nft_checked: bool,
     nft_available: bool,
-    last_counter_persist: Option<std::time::Instant>,
 }
 
 fn load_persisted_state(path: &Path) -> PersistedState {
@@ -323,7 +316,6 @@ impl NftForwardManager {
             .map_err(|e| anyhow!("序列化 nft 转发状态失败: {e}"))?;
         write_file_atomic(&self.state_path, json.as_bytes())
             .map_err(|e| anyhow!("持久化 nft 转发状态失败: {e}"))?;
-        guard.last_counter_persist = Some(std::time::Instant::now());
         Ok(())
     }
 
@@ -948,24 +940,20 @@ impl NftForwardManager {
         } else {
             guard.counter_generation.clone()
         };
-        let (samples, counters_changed, must_persist_now) =
+        let (samples, counters_changed, _must_persist_now) =
             merge_counter_samples(&mut guard.counters, &raw_samples, &generation);
-        // Persist last_raw too, not only settled offsets: after a
-        // reboot the table is gone, and the persisted last_raw is what
-        // keeps reported totals monotonic vs the panel baseline
-        // (otherwise the panel sees a rollback and re-bills). Routine
-        // monotonic advances are throttled to COUNTER_PERSIST_INTERVAL
-        // to cut disk fsync churn by 6x while still persisting immediately
-        // on startup, rollbacks/settles, and prunes.
+        // Persist last_raw together with the reported samples before the
+        // response is sent: after a reboot the table is gone, and a
+        // persisted last_raw older than the panel baseline (from an
+        // unpersisted intermediate report) would make the panel see a
+        // rollback and re-bill the total. Idle nodes have
+        // counters_changed=false and write nothing; active nodes incur
+        // one small atomic write per 10s telemetry tick.
         let mut error = merge_error(
             &merge_error(&guard.last_error, &guard.forward_drop_warning),
             &guard.ip_forward_warning,
         );
-        let due_for_persist = must_persist_now
-            || guard
-                .last_counter_persist
-                .is_none_or(|t| t.elapsed() >= COUNTER_PERSIST_INTERVAL);
-        if counters_changed && due_for_persist {
+        if counters_changed {
             if let Err(err) = self.persist_locked(&mut guard) {
                 warn!(%err, "failed to persist settled nft counter offsets");
                 error = err.to_string();
@@ -975,6 +963,39 @@ impl NftForwardManager {
             available: true,
             error,
             samples,
+        }
+    }
+
+    /// Best-effort shutdown capture: persist the current raw counters as
+    /// `last_raw` (without waiting for a panel collect) so a clean
+    /// machine reboot or service stop does not lose the traffic tail
+    /// since the last 10s telemetry tick. On startup the persisted
+    /// `last_raw` is folded into settled offsets and reported once the
+    /// panel reconnects.
+    pub async fn persist_counters_for_shutdown(&self) {
+        let raw_samples = match self.raw_counter_samples().await {
+            Ok(samples) => samples,
+            Err(err) => {
+                warn!(%err, "shutdown counter capture failed; unreported tail may be lost");
+                return;
+            }
+        };
+        let mut guard = self.mu.lock().await;
+        let generation = if guard.counter_generation.is_empty() {
+            guard
+                .desired_plan
+                .as_ref()
+                .map(|p| p.generation.clone())
+                .unwrap_or_default()
+        } else {
+            guard.counter_generation.clone()
+        };
+        let (_samples, counters_changed, _must_persist_now) =
+            merge_counter_samples(&mut guard.counters, &raw_samples, &generation);
+        if counters_changed {
+            if let Err(err) = self.persist_locked(&mut guard) {
+                warn!(%err, "failed to persist nft counters on shutdown");
+            }
         }
     }
 
@@ -2622,6 +2643,71 @@ mod tests {
         let resp = mgr.collect_counters().await;
         assert_eq!(resp.samples.len(), 1);
         assert_eq!(resp.samples[0].bytes, 612);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn collect_persists_reported_counter_baseline_for_reboot() {
+        let dir = std::env::temp_dir().join(format!("flyx-nft-persist-collect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let mock = Arc::new(MockExecutor::new());
+        let mgr = NftForwardManager::with_executor(&dir, mock.clone());
+        mgr.apply_plan(test_plan("g1", vec![test_rule(1, 10001, false)]))
+            .await
+            .unwrap();
+        *mock.counter_bytes.lock().unwrap() = 2048;
+        let resp = mgr.collect_counters().await;
+        assert_eq!(resp.samples[0].bytes, 2048);
+        let raw = std::fs::read_to_string(dir.join("nft-forwards.json")).unwrap();
+        let persisted: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let entry = persisted["counters"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap();
+        assert_eq!(entry["last_raw_bytes"].as_u64(), Some(2048));
+        // A second collect with the same raw value must not rewrite.
+        let mtime_before = std::fs::metadata(dir.join("nft-forwards.json"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let resp = mgr.collect_counters().await;
+        assert_eq!(resp.samples[0].bytes, 2048);
+        let mtime_after = std::fs::metadata(dir.join("nft-forwards.json"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(mtime_before, mtime_after);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_capture_persists_traffic_since_last_collect() {
+        let dir = std::env::temp_dir().join(format!("flyx-nft-shutdown-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let mock = Arc::new(MockExecutor::new());
+        let mgr = NftForwardManager::with_executor(&dir, mock.clone());
+        mgr.apply_plan(test_plan("g1", vec![test_rule(1, 10001, false)]))
+            .await
+            .unwrap();
+        *mock.counter_bytes.lock().unwrap() = 1024;
+        let resp = mgr.collect_counters().await;
+        assert_eq!(resp.samples[0].bytes, 1024);
+        // Traffic accrues after the last collect; shutdown persists it.
+        *mock.counter_bytes.lock().unwrap() = 4096;
+        mgr.persist_counters_for_shutdown().await;
+        let raw = std::fs::read_to_string(dir.join("nft-forwards.json")).unwrap();
+        let persisted: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let entry = persisted["counters"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap();
+        assert_eq!(entry["last_raw_bytes"].as_u64(), Some(4096));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

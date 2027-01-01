@@ -149,6 +149,9 @@ async fn agent_main() -> anyhow::Result<()> {
     let _ = shutdown_tx.send(true);
     if !unexpected_exit {
         let _ = agent_handle.await;
+        // Best-effort final counter snapshot before shutdown/reboot so
+        // the tail since the last 10s telemetry tick is not lost.
+        nft.persist_counters_for_shutdown().await;
     }
     kernel.stop_all().await;
     if unexpected_exit {

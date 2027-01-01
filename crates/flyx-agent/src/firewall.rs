@@ -1808,7 +1808,8 @@ impl FirewallManager {
         new_plan: &FirewallPlan,
         report_tightening: bool,
     ) -> Option<String> {
-        let (calls, partial) = conntrack_delete_calls(old_plan, new_plan);
+        let local_ips = local_ip_addresses();
+        let (calls, partial) = conntrack_delete_calls(old_plan, new_plan, &local_ips);
         let tightening = if report_tightening {
             tightening_warnings(old_plan, new_plan)
         } else {
@@ -1824,6 +1825,9 @@ impl FirewallManager {
         let mut problems: Vec<String> = Vec::new();
         if partial {
             problems.push("drop 规则范围过大，仅清理了部分端口".to_string());
+        }
+        if local_ips.is_empty() {
+            problems.push("无法枚举本机地址，按端口清理可能误删出站/转发连接".to_string());
         }
         // Bounded total time: cleanup runs under the apply lock, so a
         // hanging conntrack must not stall confirm/rollback handling.
@@ -2315,6 +2319,42 @@ pub fn nft_permission_denied(msg: &str) -> bool {
         || low.contains("you must be root")
 }
 
+/// Local interface addresses, used to scope conntrack cleanup to flows
+/// whose original destination is this host. Without the destination
+/// filter `--orig-port-dst 443` also deletes unrelated outbound/forwarded
+/// connections to remote port 443.
+fn local_ip_addresses() -> Vec<std::net::IpAddr> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let mut out: Vec<IpAddr> = Vec::new();
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) != 0 {
+            return out;
+        }
+        let mut cur = ifap;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            if !ifa.ifa_addr.is_null() {
+                let family = (*ifa.ifa_addr).sa_family as i32;
+                if family == libc::AF_INET {
+                    let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                    out.push(IpAddr::V4(Ipv4Addr::from(u32::from_be(
+                        sin.sin_addr.s_addr,
+                    ))));
+                } else if family == libc::AF_INET6 {
+                    let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
+                    out.push(IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr)));
+                }
+            }
+            cur = ifa.ifa_next;
+        }
+        libc::freeifaddrs(ifap);
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// One drop-rule matcher for conntrack cleanup. `port_from == 0` means
 /// all ports (protocol `any`); `source` empty means any source.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -2587,6 +2627,7 @@ const MAX_CONNTRACK_DELETE_CALLS: usize = 256;
 fn conntrack_delete_calls(
     old_plan: Option<&FirewallPlan>,
     new_plan: &FirewallPlan,
+    local_ips: &[std::net::IpAddr],
 ) -> (Vec<Vec<String>>, bool) {
     let old = drop_matchers(old_plan);
     let new = drop_matchers(Some(new_plan));
@@ -2617,27 +2658,49 @@ fn conntrack_delete_calls(
             (m.port_from..=m.port_to).map(Some).collect()
         };
         for family in families {
+            let family_ips: Vec<std::net::IpAddr> = local_ips
+                .iter()
+                .copied()
+                .filter(|ip| match family {
+                    &"ipv4" => ip.is_ipv4(),
+                    _ => ip.is_ipv6(),
+                })
+                .collect();
+            // If enumeration failed entirely keep the legacy broad
+            // cleanup (caller adds a warning); when local addresses are
+            // known, skip families with none (no local destination).
+            let dests: Vec<Option<std::net::IpAddr>> = if local_ips.is_empty() {
+                vec![None]
+            } else {
+                family_ips.into_iter().map(Some).collect()
+            };
             for port in &ports {
-                if calls.len() >= MAX_CONNTRACK_DELETE_CALLS {
-                    truncated = true;
-                    return (calls, truncated);
+                for dest in &dests {
+                    if calls.len() >= MAX_CONNTRACK_DELETE_CALLS {
+                        truncated = true;
+                        return (calls, truncated);
+                    }
+                    let mut args = vec![
+                        "-D".to_string(),
+                        "-f".to_string(),
+                        (*family).to_string(),
+                        "-p".to_string(),
+                        m.proto.clone(),
+                    ];
+                    if let Some(dest) = dest {
+                        args.push("-d".to_string());
+                        args.push(dest.to_string());
+                    }
+                    if let Some(port) = port {
+                        args.push("--orig-port-dst".to_string());
+                        args.push(port.to_string());
+                    }
+                    if !m.source.is_empty() {
+                        args.push("-s".to_string());
+                        args.push(m.source.clone());
+                    }
+                    calls.push(args);
                 }
-                let mut args = vec![
-                    "-D".to_string(),
-                    "-f".to_string(),
-                    (*family).to_string(),
-                    "-p".to_string(),
-                    m.proto.clone(),
-                ];
-                if let Some(port) = port {
-                    args.push("--orig-port-dst".to_string());
-                    args.push(port.to_string());
-                }
-                if !m.source.is_empty() {
-                    args.push("-s".to_string());
-                    args.push(m.source.clone());
-                }
-                calls.push(args);
             }
         }
     }
@@ -5193,14 +5256,17 @@ Match User backup
             sources: vec!["203.0.113.0/24".into()],
             ..Default::default()
         });
-        let (calls, truncated) = conntrack_delete_calls(Some(&old), &new);
+        let local_ips = ["192.0.2.10".parse().unwrap()];
+        let (calls, truncated) = conntrack_delete_calls(Some(&old), &new, &local_ips);
         assert!(!truncated);
         assert_eq!(calls.len(), 1);
         assert!(calls[0].contains(&"8443".to_string()));
         assert!(calls[0].contains(&"203.0.113.0/24".to_string()));
+        let d_pos = calls[0].iter().position(|a| a == "-d").expect("destination filter");
+        assert_eq!(calls[0][d_pos + 1], "192.0.2.10");
         // Same plan again: nothing new to clean.
         old = new.clone();
-        let (calls, _) = conntrack_delete_calls(Some(&old), &new);
+        let (calls, _) = conntrack_delete_calls(Some(&old), &new, &local_ips);
         assert!(calls.is_empty());
         // Unresolved source-node drop renders nothing and cleans nothing.
         let mut unresolved = enabled_plan(52021, false);
@@ -5213,7 +5279,7 @@ Match User backup
             source_node_ids: vec![99],
             ..Default::default()
         });
-        let (calls, _) = conntrack_delete_calls(None, &unresolved);
+        let (calls, _) = conntrack_delete_calls(None, &unresolved, &local_ips);
         assert!(calls.is_empty());
         assert!(nft_permission_denied("Error: Operation not permitted"));
         assert!(!nft_permission_denied("No such file or directory"));
@@ -5322,7 +5388,8 @@ Match User backup
         }];
         let mut new = enabled_plan(52021, false);
         // Managed 443 removed + policy accept->drop.
-        let (calls, _) = conntrack_delete_calls(Some(&old), &new);
+        let local_ips = ["192.0.2.10".parse().unwrap()];
+        let (calls, _) = conntrack_delete_calls(Some(&old), &new, &local_ips);
         assert!(
             calls.iter().any(|c| c.contains(&"443".to_string())),
             "{calls:?}"
