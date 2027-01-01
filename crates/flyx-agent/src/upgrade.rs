@@ -1279,8 +1279,9 @@ restore_file() {
     [ -f "$bak.sha256" ] && [ ! -L "$bak.sha256" ] || return 1
     [ "$(stat -c %u "$bak.sha256" 2>/dev/null)" = "0" ] || return 1
   fi
-  # Verify the hash sidecar recorded at backup time when present;
-  # a corrupted/tampered .bak must not be restored and executed.
+  # Verify the hash sidecar recorded at backup time; a corrupted or
+  # tampered .bak must not be restored and executed.
+  expected=""
   if [ -f "$bak.sha256" ]; then
     [ ! -L "$bak.sha256" ] || return 1
     expected=$(awk 'NR==1 {print $1}' "$bak.sha256")
@@ -1295,7 +1296,8 @@ restore_file() {
   tmp=$(mktemp "$(dirname "$target")/.flyx-agent.rollback.XXXXXX") || return 1
   if cp "$bak" "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$target"; then
     [ "$mode" = "systemd" ] || return 0
-    restore_update_dest || return 1
+    [ -n "$expected" ] || return 1
+    restore_update_dest "$expected" || return 1
     return 0
   fi
   rm -f "$tmp"
@@ -1307,14 +1309,19 @@ restore_file() {
 # privileged binary next to the restored old agent. The persist script
 # writes <dest>.bak before replacing the counterpart.
 restore_one() {
-  dest="$1"; owner="$2"; group="$3"; mode="$4"
+  dest="$1"; owner="$2"; group="$3"; mode="$4"; expected="$5"
   ubak="$dest.bak"
-  [ -f "$ubak" ] && [ ! -L "$ubak" ] || return 0
-  [ "$(stat -c %u "$ubak" 2>/dev/null)" = "0" ] || return 1
   if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
     return 0
   fi
-  [ ! -L "$dest" ] || return 1
+  # Restoring a privileged pair must be complete: refuse a missing,
+  # non-root-owned, or mismatched root daemon backup instead of
+  # leaving the new root daemon next to the restored old agent.
+  [ -f "$ubak" ] && [ ! -L "$ubak" ] || return 1
+  [ "$(stat -c %u "$ubak" 2>/dev/null)" = "0" ] || return 1
+  [ -f "$dest" ] && [ ! -L "$dest" ] || return 1
+  ubak_hash=$(sha256sum "$ubak" 2>/dev/null | awk '{print $1}')
+  [ -n "$expected" ] && [ "$ubak_hash" = "$expected" ] || return 1
   tmp=$(mktemp "$(dirname "$dest")/.flyx-rollback.XXXXXX") || return 1
   if cp "$ubak" "$tmp" && chown "$owner:$group" "$tmp" && chmod "$mode" "$tmp" && mv -f "$tmp" "$dest"; then
     return 0
@@ -1323,7 +1330,8 @@ restore_one() {
   return 1
 }
 restore_update_dest() {
-  restore_one /usr/local/lib/flyx/flyx-agent-rootd root root 700 || return 1
+  expected="$1"
+  restore_one /usr/local/lib/flyx/flyx-agent-rootd root root 700 "$expected" || return 1
 }
 case "$mode" in
   systemd)
@@ -2728,9 +2736,11 @@ mod tests {
         assert!(WATCHDOG_SCRIPT.contains("rm -f \"$tmp\""));
         // Systemd-mode rollback restores the root daemon copy from its
         // .bak as well.
-        assert!(WATCHDOG_SCRIPT.contains("restore_update_dest"));
+        assert!(WATCHDOG_SCRIPT.contains("restore_update_dest \"$expected\""));
         assert!(WATCHDOG_SCRIPT.contains("stat -c %u \"$bak\""));
         assert!(WATCHDOG_SCRIPT.contains("stat -c %u \"$ubak\""));
+        assert!(WATCHDOG_SCRIPT.contains("ubak_hash=$(sha256sum \"$ubak\""));
+        assert!(WATCHDOG_SCRIPT.contains("[ \"$ubak_hash\" = \"$expected\" ]"));
         assert!(WATCHDOG_SCRIPT.contains("/usr/local/lib/flyx/flyx-agent-rootd"));
         assert!(WATCHDOG_SCRIPT.contains("root root 700"));
         assert!(!WATCHDOG_SCRIPT.contains("flyx-agent-helper"));
