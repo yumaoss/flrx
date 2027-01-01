@@ -11,6 +11,7 @@ use crate::routes::helpers::{
     ok_empty, str_field, traffic_range_since_sec, ApiResult,
 };
 use crate::state::AppState;
+use crate::subscription_crypto::CredentialKind;
 use axum::{
     extract::{ConnectInfo, Extension, State},
     http::{header, HeaderMap, HeaderValue},
@@ -1557,7 +1558,8 @@ fn load_user_subscription_item(conn: &rusqlite::Connection, sub_id: i64, user_id
 }
 
 fn user_sub_row_to_json(conn: &rusqlite::Connection, r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
-    let token: String = r.get(2)?;
+    let raw_token: String = r.get(2)?;
+    let token = crate::subscription_crypto::decrypt_for_display(CredentialKind::Token, &raw_token);
     let expire_time: i64 = r.get(3)?;
     let enabled = r.get::<_, i32>(4)? == 1;
     let upload_bytes: i64 = r.get(5)?;
@@ -1652,6 +1654,7 @@ pub async fn user_subscription_reset(
     let now = Utc::now().timestamp_millis();
     if let Err(e) = crate::routes::subscription::reset_subscription_credentials(
         &mut conn,
+        state.master_key.as_ref(),
         id,
         Some(auth.user_id),
         &new_token,

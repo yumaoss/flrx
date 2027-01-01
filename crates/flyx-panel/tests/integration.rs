@@ -3996,3 +3996,198 @@ async fn status_theme_csp_builtin_unsandboxed_third_party_sandboxed() {
     let _ = shutdown_tx.send(true);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn subscription_credentials_encrypted_at_rest_and_backup_roundtrip() {
+    let (host_a, client_a, sd_a, pool_a) = spawn_test_server_with_pool().await;
+    let tok_a = login_token(&client_a, &host_a, "admin_user", "admin_user").await;
+
+    let created = api_post(
+        &client_a,
+        &host_a,
+        "/api/v1/subscription/save",
+        Some(&tok_a),
+        json!({"name": "enc-sub", "sourceAll": false, "enabled": true}),
+    )
+    .await;
+    assert_eq!(created["code"], 0, "{created}");
+    let sub_id = created["data"]["id"].as_i64().unwrap();
+    let plain_token = created["data"]["token"].as_str().unwrap().to_string();
+    let plain_uuid = created["data"]["uuid"].as_str().unwrap().to_string();
+    let plain_password = created["data"]["password"].as_str().unwrap().to_string();
+    assert!(!plain_token.is_empty() && !plain_uuid.is_empty() && !plain_password.is_empty());
+
+    let read_stored = |pool: &flyx_panel::db::DbPool| -> (String, String, String) {
+        pool.get()
+            .unwrap()
+            .query_row(
+                "SELECT token, uuid, password FROM subscription WHERE id = ?1",
+                rusqlite::params![sub_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+    };
+    let (stored_token, stored_uuid, stored_password) = read_stored(&pool_a);
+    for (stored, plain) in [
+        (&stored_token, &plain_token),
+        (&stored_uuid, &plain_uuid),
+        (&stored_password, &plain_password),
+    ] {
+        assert!(stored.starts_with("enc2:"), "credential not encrypted: {stored}");
+        assert!(!stored.contains(plain.as_str()), "plaintext leaked in storage: {stored}");
+    }
+    assert_ne!(stored_token, plain_token);
+    assert_ne!(stored_uuid, plain_uuid);
+    assert_ne!(stored_password, plain_password);
+
+    // List/API responses decrypt back to the original plaintext.
+    let listed = api_post(
+        &client_a,
+        &host_a,
+        "/api/v1/subscription/list",
+        Some(&tok_a),
+        json!({}),
+    )
+    .await;
+    let item = listed["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["id"].as_i64() == Some(sub_id))
+        .unwrap()
+        .clone();
+    assert_eq!(item["token"], plain_token);
+    assert_eq!(item["uuid"], plain_uuid);
+    assert_eq!(item["password"], plain_password);
+    assert_eq!(item["path"], format!("/api/v1/open_api/sub/{plain_token}"));
+
+    // The public subscription endpoint still resolves the plaintext token
+    // through the deterministic encrypted lookup.
+    let open = client_a
+        .get(format!("http://{host_a}/api/v1/open_api/sub/{plain_token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(open.status(), reqwest::StatusCode::OK);
+
+    // Plaintext export still masks subscription credentials (decrypted
+    // before masking, never leaking ciphertext or plaintext).
+    let plain_export: Value = client_a
+        .post(format!("http://{host_a}/api/v1/backup/export"))
+        .header("Authorization", &tok_a)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let masked_sub = plain_export["subscriptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"].as_i64() == Some(sub_id))
+        .unwrap();
+    assert_eq!(masked_sub["token"], "********");
+    assert_eq!(masked_sub["uuid"], "********");
+    assert_eq!(masked_sub["password"], "********");
+    assert!(!plain_export.to_string().contains(&plain_token));
+    assert!(!plain_export.to_string().contains("enc2:"));
+
+    // Encrypted backup decrypts to plaintext for portability; importing it
+    // onto another panel re-encrypts under that panel's master key.
+    let envelope: Value = client_a
+        .post(format!("http://{host_a}/api/v1/backup/export"))
+        .header("Authorization", &tok_a)
+        .json(&json!({"password": "backup-pass-123"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(envelope["format"], "flyx-backup-encrypted");
+    let env: flyx_common::crypto::BackupEnvelope = serde_json::from_value(envelope.clone()).unwrap();
+    let plain = flyx_common::crypto::decrypt_backup(&env, "backup-pass-123").unwrap();
+    let plain_json: Value = serde_json::from_slice(&plain).unwrap();
+    let exported_sub = plain_json["subscriptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"].as_i64() == Some(sub_id))
+        .unwrap();
+    assert_eq!(exported_sub["token"], plain_token);
+    assert_eq!(exported_sub["uuid"], plain_uuid);
+    assert_eq!(exported_sub["password"], plain_password);
+
+    let (host_b, client_b, sd_b, pool_b) = spawn_test_server_with_pool().await;
+    let tok_b = login_token(&client_b, &host_b, "admin_user", "admin_user").await;
+    let mut import_body = envelope.clone();
+    import_body["password"] = json!("backup-pass-123");
+    import_body["confirmSensitive"] = json!(true);
+    let imported = api_post(
+        &client_b,
+        &host_b,
+        "/api/v1/backup/import",
+        Some(&tok_b),
+        import_body,
+    )
+    .await;
+    assert_eq!(imported["code"], 0, "{imported}");
+    let (b_token, b_uuid, b_password) = read_stored(&pool_b);
+    assert!(b_token.starts_with("enc2:") && b_uuid.starts_with("enc2:") && b_password.starts_with("enc2:"));
+    let list_b = api_post(
+        &client_b,
+        &host_b,
+        "/api/v1/subscription/list",
+        Some(&tok_b),
+        json!({}),
+    )
+    .await;
+    let item_b = list_b["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["id"].as_i64() == Some(sub_id))
+        .unwrap();
+    assert_eq!(item_b["token"], plain_token);
+    assert_eq!(item_b["uuid"], plain_uuid);
+    assert_eq!(item_b["password"], plain_password);
+
+    // Reset rotates and stores new ciphertext; old token stops resolving.
+    let reset = api_post(
+        &client_a,
+        &host_a,
+        "/api/v1/subscription/reset",
+        Some(&tok_a),
+        json!({"id": sub_id}),
+    )
+    .await;
+    assert_eq!(reset["code"], 0, "{reset}");
+    let new_token = reset["data"]["token"].as_str().unwrap().to_string();
+    assert_ne!(new_token, plain_token);
+    let (rotated_stored, _, _) = read_stored(&pool_a);
+    assert!(rotated_stored.starts_with("enc2:"));
+    assert_ne!(rotated_stored, stored_token);
+    assert_eq!(
+        client_a
+            .get(format!("http://{host_a}/api/v1/open_api/sub/{plain_token}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        client_a
+            .get(format!("http://{host_a}/api/v1/open_api/sub/{new_token}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+
+    let _ = sd_a.send(true);
+    let _ = sd_b.send(true);
+}

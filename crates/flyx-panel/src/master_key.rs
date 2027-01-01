@@ -1,7 +1,8 @@
 //! Master key for at-rest credential encryption (Gist token/password,
-//! Cloudflare failover token, GitHub OAuth client secret, and the
-//! vite_config secrets in ENCRYPTED_CONFIG_KEYS: Turnstile secret,
-//! Telegram bot token, webhook URL, global subscription token).
+//! Cloudflare failover token, GitHub OAuth client secret, subscription
+//! token/uuid/password, and the vite_config secrets in
+//! ENCRYPTED_CONFIG_KEYS: Turnstile secret, Telegram bot token,
+//! webhook URL, global subscription token).
 //!
 //! Previously each of those derived its AES-256-GCM key from the JWT
 //! secret with a single SHA-256, and the JWT secret itself may live in
@@ -126,8 +127,15 @@ impl MasterKey {
         }
         let parent = db_path.parent().filter(|p| !p.as_os_str().is_empty());
         if db_path.as_os_str() == ":memory:" || parent.is_none() {
-            let mut key = [0u8; 32];
-            rand::thread_rng().fill_bytes(&mut key);
+            // One process-wide ephemeral key so every in-memory AppState
+            // handle (tests, temporary runs) agrees with the process
+            // master installed by AppState::new; still never persisted.
+            static MEMORY_KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+            let key = *MEMORY_KEY.get_or_init(|| {
+                let mut key = [0u8; 32];
+                rand::thread_rng().fill_bytes(&mut key);
+                key
+            });
             warn!("in-memory DB: using ephemeral master key (credentials will not survive restart)");
             return Ok(Self::from_bytes(key, "ephemeral"));
         }
@@ -207,6 +215,37 @@ impl MasterKey {
         let crypto = AesCrypto::from_key(self.derive(purpose));
         crypto
             .encrypt_with_aad(plain.as_bytes(), aad)
+            .map(|cipher| format!("{CURRENT_PREFIX}{cipher}"))
+            .map_err(|_| "凭据加密失败".to_string())
+    }
+
+    /// Deterministic AEAD encryption for high-entropy values that are
+    /// looked up by equality (the random subscription token). The
+    /// GCM nonce is HMAC-SHA256 over AAD concatenated with the
+    /// plaintext under a domain-separated nonce key, so the same
+    /// token encrypts to the same ciphertext (preserving the UNIQUE
+    /// index and `WHERE token = ?` lookup) while different tokens
+    /// use independent nonces. Do not use for low-entropy secrets
+    /// where equality leakage would help offline guessing.
+    pub fn encrypt_deterministic(
+        &self,
+        purpose: &str,
+        aad: &[u8],
+        plain: &str,
+    ) -> Result<String, String> {
+        if plain.is_empty() {
+            return Err("空凭据无需加密".to_string());
+        }
+        let mut mac_input = Vec::with_capacity(aad.len() + 1 + plain.len());
+        mac_input.extend_from_slice(aad);
+        mac_input.push(0);
+        mac_input.extend_from_slice(plain.as_bytes());
+        let nonce_mac = hmac_sha256(&self.derive(&format!("{purpose}:nonce")), &mac_input);
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&nonce_mac[..12]);
+        let crypto = AesCrypto::from_key(self.derive(purpose));
+        crypto
+            .encrypt_with_aad_and_nonce(plain.as_bytes(), aad, nonce)
             .map(|cipher| format!("{CURRENT_PREFIX}{cipher}"))
             .map_err(|_| "凭据加密失败".to_string())
     }
@@ -349,8 +388,9 @@ pub fn get_secret_config(
 /// untouched and logged — the admin re-enters them in the UI, where
 /// the decrypt error says exactly that.
 ///
-/// Coverage: Gist token/password, Cloudflare failover tokens and the
-/// GitHub OAuth client secret — legacy `enc:`/`enc:v1:` ciphertexts
+/// Coverage: Gist token/password, Cloudflare failover tokens, the
+/// GitHub OAuth client secret and subscription token/uuid/password —
+/// legacy `enc:`/`enc:v1:` ciphertexts
 /// and legacy plaintext rows alike. After this migration the read
 /// paths refuse plaintext (gist_backup and alt_auth already do;
 /// failover::decrypt_token still accepts it and is the remaining
@@ -640,6 +680,12 @@ fn migrate_stored_secrets_conn(master: &MasterKey, jwt: &str, conn: &rusqlite::C
         };
         migrate_config_secret_rows(master, jwt, conn, key, aliases, "config-secret", None);
     }
+
+    // Subscription token/uuid/password: encrypt legacy plaintext rows
+    // (tokens deterministically so the UNIQUE index and lookup keep
+    // working). Idempotent; rows already under the current key are
+    // left untouched.
+    crate::subscription_crypto::migrate_plaintext_rows(conn, master, jwt);
 }
 
 #[cfg(test)]
@@ -675,6 +721,31 @@ mod tests {
         );
         assert!(m.decrypt("jwt", "cf-failover", b"aad", &enc).is_err());
         assert!(m.decrypt("jwt", "gist-backup", b"other", &enc).is_err());
+    }
+
+    #[test]
+    fn deterministic_encryption_is_stable_and_aad_bound() {
+        let m = master(7);
+        let a = m.encrypt_deterministic("subscription-token", b"subscription:token", "tok-abc").unwrap();
+        let b = m.encrypt_deterministic("subscription-token", b"subscription:token", "tok-abc").unwrap();
+        let c = m.encrypt_deterministic("subscription-token", b"subscription:token", "tok-abd").unwrap();
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert!(a.starts_with("enc2:"));
+        assert!(!a.contains("tok-abc"));
+        assert_eq!(
+            m.decrypt("any-jwt", "subscription-token", b"subscription:token", &a)
+                .unwrap()
+                .as_deref(),
+            Some("tok-abc")
+        );
+        assert!(m
+            .decrypt("any-jwt", "subscription-token", b"subscription:uuid", &a)
+            .is_err());
+        assert!(master(8)
+            .decrypt("any-jwt", "subscription-token", b"subscription:token", &a)
+            .is_err());
+        assert!(m.encrypt_deterministic("subscription-token", b"x", "").is_err());
     }
 
     #[test]
@@ -884,6 +955,57 @@ mod tests {
             .query_row("SELECT value FROM vite_config WHERE name = 'github_oauth_secret'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(github, github2);
+    }
+
+    #[test]
+    fn migration_encrypts_subscription_credentials() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE gist_backup_config (id INTEGER PRIMARY KEY, token_enc TEXT, password_enc TEXT);
+             CREATE TABLE tunnel_entry_failover (tunnel_id INTEGER PRIMARY KEY, api_token TEXT);
+             CREATE TABLE vite_config (name TEXT PRIMARY KEY, value TEXT, time INTEGER);
+             CREATE TABLE subscription (
+                id INTEGER PRIMARY KEY, token TEXT NOT NULL UNIQUE,
+                uuid TEXT NOT NULL, password TEXT NOT NULL);
+             INSERT INTO subscription VALUES (1, 'sub-token-plain', 'sub-uuid-plain', 'sub-password-plain');",
+        )
+        .unwrap();
+        let m = master(21);
+        migrate_stored_secrets_conn(&m, "jwt", &conn);
+        let (token, uuid, password): (String, String, String) = conn
+            .query_row(
+                "SELECT token, uuid, password FROM subscription WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        for raw in [&token, &uuid, &password] {
+            assert!(raw.starts_with("enc2:"), "{raw}");
+        }
+        assert_eq!(
+            m.decrypt("jwt", "subscription-token", b"subscription:token", &token)
+                .unwrap()
+                .as_deref(),
+            Some("sub-token-plain")
+        );
+        assert_eq!(
+            m.decrypt("jwt", "subscription-uuid", b"subscription:uuid", &uuid)
+                .unwrap()
+                .as_deref(),
+            Some("sub-uuid-plain")
+        );
+        assert_eq!(
+            m.decrypt("jwt", "subscription-password", b"subscription:password", &password)
+                .unwrap()
+                .as_deref(),
+            Some("sub-password-plain")
+        );
+        // Idempotent second run.
+        migrate_stored_secrets_conn(&m, "jwt", &conn);
+        let token2: String = conn
+            .query_row("SELECT token FROM subscription WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(token2, token);
     }
 
     #[test]

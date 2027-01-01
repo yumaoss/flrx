@@ -2336,13 +2336,31 @@ async fn backup_export_inner(
 
     if has("subscriptions") {
         payload.insert("subscriptions".into(), dump_table(&conn, &mut export_error, "SELECT id, name, kind, token, uuid, password, source_all, inbound_ids, source_ids, group_ids, options, expire_time, enabled, applied_active, upload_bytes, download_bytes, traffic_limit, reset_day, traffic_reset_time, traffic_since, max_online_ips, ip_action, ip_suspend_minutes, ip_suspended_until, max_pull_ips, remark, pinned, group_name, tags, user_id, inx, created_time, updated_time FROM subscription", |r| {
+            use crate::subscription_crypto::{decrypt_credential, CredentialKind};
+            let decrypt = |kind, raw: String| -> rusqlite::Result<String> {
+                decrypt_credential(
+                    Some(state.master_key.as_ref()),
+                    &state.jwt_secret,
+                    kind,
+                    &raw,
+                )
+                .map_err(|e| {
+                    rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        e,
+                    )))
+                })
+            };
+            let token = decrypt(CredentialKind::Token, r.get::<_, String>(3)?)?;
+            let uuid = decrypt(CredentialKind::Uuid, r.get::<_, String>(4)?)?;
+            let password = decrypt(CredentialKind::Password, r.get::<_, String>(5)?)?;
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "name": r.get::<_, String>(1)?,
                 "kind": r.get::<_, String>(2)?,
-                "token": r.get::<_, String>(3)?,
-                "uuid": r.get::<_, String>(4)?,
-                "password": r.get::<_, String>(5)?,
+                "token": token,
+                "uuid": uuid,
+                "password": password,
                 "sourceAll": r.get::<_, i32>(6)?,
                 "inboundIds": r.get::<_, String>(7)?,
                 "sourceIds": r.get::<_, String>(8)?,
@@ -4845,9 +4863,27 @@ pub async fn backup_import(
                     }
                     // Token/uuid/password are live credentials: same
                     // confirmSensitive stance as user password hashes.
+                    // Stored credentials are always master-key encrypted;
+                    // preserving an existing row normalizes legacy
+                    // plaintext/ciphertext to current ciphertext.
+                    use crate::subscription_crypto::{encrypt_credential, ensure_encrypted, CredentialKind};
                     let (effective_token, effective_uuid, effective_password): (String, String, String) =
                         if confirm_sensitive {
-                            (token.to_string(), uuid.to_string(), password.to_string())
+                            match (
+                                encrypt_credential(state.master_key.as_ref(), CredentialKind::Token, token),
+                                encrypt_credential(state.master_key.as_ref(), CredentialKind::Uuid, uuid),
+                                encrypt_credential(state.master_key.as_ref(), CredentialKind::Password, password),
+                            ) {
+                                (Ok(t), Ok(u), Ok(p)) => (t, u, p),
+                                _ => {
+                                    skipped_sensitive.push(skipped_entry(
+                                        "subscription_credentials",
+                                        name,
+                                        "订阅凭据加密失败，未导入该订阅",
+                                    ));
+                                    continue;
+                                }
+                            }
                         } else {
                             let existing: Option<(String, String, String)> = if id > 0 {
                                 tx.query_row(
@@ -4860,13 +4896,45 @@ pub async fn backup_import(
                                 None
                             };
                             match existing {
-                                Some(old) => {
-                                    skipped_sensitive.push(skipped_entry(
-                                        "subscription_credentials",
-                                        name,
-                                        "未确认：保留现有订阅 token/uuid/password",
-                                    ));
-                                    old
+                                Some((old_token, old_uuid, old_password)) => {
+                                    let normalized = (
+                                        ensure_encrypted(
+                                            state.master_key.as_ref(),
+                                            &state.jwt_secret,
+                                            CredentialKind::Token,
+                                            &old_token,
+                                        ),
+                                        ensure_encrypted(
+                                            state.master_key.as_ref(),
+                                            &state.jwt_secret,
+                                            CredentialKind::Uuid,
+                                            &old_uuid,
+                                        ),
+                                        ensure_encrypted(
+                                            state.master_key.as_ref(),
+                                            &state.jwt_secret,
+                                            CredentialKind::Password,
+                                            &old_password,
+                                        ),
+                                    );
+                                    match normalized {
+                                        (Ok(t), Ok(u), Ok(p)) => {
+                                            skipped_sensitive.push(skipped_entry(
+                                                "subscription_credentials",
+                                                name,
+                                                "未确认：保留现有订阅 token/uuid/password",
+                                            ));
+                                            (t, u, p)
+                                        }
+                                        _ => {
+                                            skipped_sensitive.push(skipped_entry(
+                                                "subscription_credentials",
+                                                name,
+                                                "现有订阅凭据无法解密，未覆盖该订阅",
+                                            ));
+                                            continue;
+                                        }
+                                    }
                                 }
                                 None => {
                                     skipped_sensitive.push(skipped_entry(

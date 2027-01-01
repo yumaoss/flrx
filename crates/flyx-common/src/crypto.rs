@@ -144,12 +144,27 @@ impl AesCrypto {
     }
 
     pub fn encrypt_with_aad(&self, plain: &[u8], aad: &[u8]) -> Result<String> {
+        let mut nonce_bytes = [0u8; 12];
+        rand::thread_rng().fill_bytes(&mut nonce_bytes);
+        self.encrypt_with_aad_and_nonce(plain, aad, nonce_bytes)
+    }
+
+    /// Encrypt with a caller-supplied nonce. Only for deterministic
+    /// at-rest fields that must be looked up by equality (e.g. a
+    /// random subscription token): the caller must derive the nonce
+    /// with a PRF over the plaintext so equal plaintext maps to the
+    /// same nonce and distinct plaintexts never reuse (key, nonce).
+    /// Never use this with a fixed/reused nonce for general data.
+    pub fn encrypt_with_aad_and_nonce(
+        &self,
+        plain: &[u8],
+        aad: &[u8],
+        nonce_bytes: [u8; 12],
+    ) -> Result<String> {
         if plain.is_empty() {
             bail!("empty plaintext");
         }
         let cipher = Aes256Gcm::new_from_slice(&self.key).map_err(|e| anyhow!("cipher init: {e}"))?;
-        let mut nonce_bytes = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut nonce_bytes);
         let nonce = Nonce::from_slice(&nonce_bytes);
         let ciphertext = cipher
             .encrypt(nonce, Payload { msg: plain, aad })

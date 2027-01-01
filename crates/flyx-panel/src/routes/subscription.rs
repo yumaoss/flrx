@@ -137,6 +137,7 @@ use crate::routes::helpers::{
 };
 use crate::middleware::AuthUser;
 use crate::state::AppState;
+use crate::subscription_crypto::{self, CredentialKind};
 use axum::{
     extract::{ConnectInfo, Extension, Path, Query, State},
     http::{header, HeaderMap, StatusCode},
@@ -1228,9 +1229,29 @@ pub async fn subscription_save(State(state): State<AppState>, Json(req): Json<Va
         }
         id
     } else {
-        let token = Uuid::new_v4().simple().to_string();
-        let uuid = Uuid::new_v4().to_string();
-        let password = Uuid::new_v4().simple().to_string();
+        let plain_token = Uuid::new_v4().simple().to_string();
+        let plain_uuid = Uuid::new_v4().to_string();
+        let plain_password = Uuid::new_v4().simple().to_string();
+        let (token, uuid, password) = match (
+            subscription_crypto::encrypt_credential(
+                state.master_key.as_ref(),
+                CredentialKind::Token,
+                &plain_token,
+            ),
+            subscription_crypto::encrypt_credential(
+                state.master_key.as_ref(),
+                CredentialKind::Uuid,
+                &plain_uuid,
+            ),
+            subscription_crypto::encrypt_credential(
+                state.master_key.as_ref(),
+                CredentialKind::Password,
+                &plain_password,
+            ),
+        ) {
+            (Ok(t), Ok(u), Ok(p)) => (t, u, p),
+            _ => return err_code(-2, "订阅凭据加密失败"),
+        };
         let insert_result = conn.execute(
             "INSERT INTO subscription (name, kind, token, uuid, password, source_all, inbound_ids, source_ids, group_ids, options, expire_time, enabled, traffic_limit, reset_day, traffic_since, max_online_ips, ip_action, ip_suspend_minutes, max_pull_ips, remark, pinned, group_name, tags, user_id, created_time, updated_time)
              VALUES (?1, 'share', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?14, ?14)",
@@ -1489,19 +1510,28 @@ pub async fn subscription_batch(State(state): State<AppState>, Json(req): Json<V
 /// a Connection), so its partial writes roll back too.
 pub(crate) fn reset_subscription_credentials(
     conn: &mut rusqlite::Connection,
+    master: &crate::master_key::MasterKey,
     id: i64,
     owner: Option<i64>,
     new_token: &str,
     now: i64,
     not_found_msg: &str,
 ) -> Result<(), String> {
-    reset_subscription_credentials_with(conn, id, owner, new_token, now, not_found_msg, |tx| {
-        rotate_single_credential_inbounds_result(tx, id).map_err(|e| e.to_string())
-    })
+    reset_subscription_credentials_with(
+        conn,
+        Some(master),
+        id,
+        owner,
+        new_token,
+        now,
+        not_found_msg,
+        |tx| rotate_single_credential_inbounds_result(tx, id).map_err(|e| e.to_string()),
+    )
 }
 
 fn reset_subscription_credentials_with(
     conn: &mut rusqlite::Connection,
+    master: Option<&crate::master_key::MasterKey>,
     id: i64,
     owner: Option<i64>,
     new_token: &str,
@@ -1537,27 +1567,31 @@ fn reset_subscription_credentials_with(
     })?;
     // Rotating uuid/password alongside the token is what revokes
     // previously distributed client configurations.
+    let plain_uuid = Uuid::new_v4().to_string();
+    let plain_password = Uuid::new_v4().simple().to_string();
+    let (stored_token, stored_uuid, stored_password) = match master {
+        Some(master) => (
+            subscription_crypto::encrypt_credential(master, CredentialKind::Token, new_token)
+                .map_err(|e| format!("订阅凭据加密失败: {e}"))?,
+            subscription_crypto::encrypt_credential(master, CredentialKind::Uuid, &plain_uuid)
+                .map_err(|e| format!("订阅凭据加密失败: {e}"))?,
+            subscription_crypto::encrypt_credential(
+                master,
+                CredentialKind::Password,
+                &plain_password,
+            )
+            .map_err(|e| format!("订阅凭据加密失败: {e}"))?,
+        ),
+        None => (new_token.to_string(), plain_uuid, plain_password),
+    };
     let updated = match owner {
         Some(uid) => tx.execute(
             "UPDATE subscription SET token = ?1, uuid = ?2, password = ?3, updated_time = ?4 WHERE id = ?5 AND user_id = ?6",
-            params![
-                new_token,
-                Uuid::new_v4().to_string(),
-                Uuid::new_v4().simple().to_string(),
-                now,
-                id,
-                uid
-            ],
+            params![stored_token, stored_uuid, stored_password, now, id, uid],
         ),
         None => tx.execute(
             "UPDATE subscription SET token = ?1, uuid = ?2, password = ?3, updated_time = ?4 WHERE id = ?5",
-            params![
-                new_token,
-                Uuid::new_v4().to_string(),
-                Uuid::new_v4().simple().to_string(),
-                now,
-                id
-            ],
+            params![stored_token, stored_uuid, stored_password, now, id],
         ),
     }
     .map_err(|e| format!("数据库错误: {e}"))?;
@@ -1581,6 +1615,7 @@ pub async fn subscription_reset(
     // (shared rotation + row) committed.
     if let Err(e) = reset_subscription_credentials(
         &mut conn,
+        state.master_key.as_ref(),
         id,
         None,
         &new_token,
@@ -1919,12 +1954,20 @@ pub async fn open_subscription(
         let Ok(conn) = state.db.get() else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response();
         };
+        let lookup_token = match subscription_crypto::encrypt_credential(
+            state.master_key.as_ref(),
+            CredentialKind::Token,
+            clean_token,
+        ) {
+            Ok(v) => v,
+            Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response(),
+        };
         let row: Option<OpenSubRow> = conn
             .query_row(
                 "SELECT s.id, s.uuid, s.password, s.source_all, s.inbound_ids, s.source_ids, s.group_ids, s.options, s.expire_time, s.enabled, s.upload_bytes, s.download_bytes, s.traffic_limit, s.max_pull_ips, s.ip_suspended_until, s.name,
                         s.user_id, COALESCE(u.status, 0), COALESCE(u.exp_time, 0), (u.id IS NOT NULL)
-                 FROM subscription s LEFT JOIN \"user\" u ON u.id = s.user_id WHERE s.token = ?1",
-                params![clean_token],
+                 FROM subscription s LEFT JOIN \"user\" u ON u.id = s.user_id WHERE s.token = ?1 OR s.token = ?2",
+                params![lookup_token, clean_token],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?, r.get(16)?, r.get(17)?, r.get(18)?, r.get(19)?)),
             )
             .optional()
@@ -1949,7 +1992,7 @@ pub async fn open_subscription(
         (row, is_global)
     };
 
-    let Some((sub_id, sub_uuid, sub_password, src_all, ib_ids, src_ids, grp_ids, opts, exp_time, enabled, up, down, limit, max_pull_ips, ip_suspended_until, sub_name, owner_id, owner_status, owner_exp, owner_exists)) = row else {
+    let Some((sub_id, stored_uuid, stored_password, src_all, ib_ids, src_ids, grp_ids, opts, exp_time, enabled, up, down, limit, max_pull_ips, ip_suspended_until, sub_name, owner_id, owner_status, owner_exp, owner_exists)) = row else {
         if is_global_token {
             if !state
                 .check_rate_limit_ns("sub_tok", "global", 120, 60)
@@ -2004,6 +2047,29 @@ pub async fn open_subscription(
             return (StatusCode::OK, resp_headers, body).into_response();
         }
         return (StatusCode::NOT_FOUND, "subscription not found").into_response();
+    };
+
+    let sub_uuid = match subscription_crypto::decrypt_credential(
+        Some(state.master_key.as_ref()),
+        &state.jwt_secret,
+        CredentialKind::Uuid,
+        &stored_uuid,
+    ) {
+        Ok(v) => v,
+        Err(_) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "subscription credential error").into_response();
+        }
+    };
+    let sub_password = match subscription_crypto::decrypt_credential(
+        Some(state.master_key.as_ref()),
+        &state.jwt_secret,
+        CredentialKind::Password,
+        &stored_password,
+    ) {
+        Ok(v) => v,
+        Err(_) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "subscription credential error").into_response();
+        }
     };
 
     if !state
@@ -4314,7 +4380,13 @@ fn load_subscription_item_cached(
             params![sub_id],
             |r| {
                 let id: i64 = r.get(0)?;
-                let token: String = r.get(3)?;
+                let raw_token: String = r.get(3)?;
+                let raw_uuid: String = r.get(4)?;
+                let raw_password: String = r.get(5)?;
+                let token = subscription_crypto::decrypt_for_display(CredentialKind::Token, &raw_token);
+                let uuid = subscription_crypto::decrypt_for_display(CredentialKind::Uuid, &raw_uuid);
+                let password =
+                    subscription_crypto::decrypt_for_display(CredentialKind::Password, &raw_password);
                 let source_all = r.get::<_, i32>(6)? != 0;
                 let ib_csv: String = r.get(7)?;
                 let src_csv: String = r.get(8)?;
@@ -4366,8 +4438,8 @@ fn load_subscription_item_cached(
                     "kind": r.get::<_, String>(2)?,
                     "token": token,
                     "path": format!("/api/v1/open_api/sub/{token}"),
-                    "uuid": r.get::<_, String>(4)?,
-                    "password": r.get::<_, String>(5)?,
+                    "uuid": uuid,
+                    "password": password,
                     "sourceAll": source_all,
                     "inboundIds": parse_id_list(&ib_csv),
                     "sourceIds": parse_id_list(&src_csv),
@@ -5088,6 +5160,7 @@ mod tests {
         // Rotation writes, then fails: both writes roll back.
         let err = reset_subscription_credentials_with(
             &mut conn,
+            None,
             1,
             Some(7),
             "new-token",
@@ -5105,6 +5178,7 @@ mod tests {
         // Foreign owner: rotation must not even run.
         let err = reset_subscription_credentials_with(
             &mut conn,
+            None,
             1,
             Some(8),
             "new-token",
@@ -5118,6 +5192,7 @@ mod tests {
         // Missing row (admin path): same, no rotation.
         assert!(reset_subscription_credentials_with(
             &mut conn,
+            None,
             99,
             None,
             "new-token",
@@ -5129,6 +5204,7 @@ mod tests {
         // Success: rotation and row commit together.
         reset_subscription_credentials_with(
             &mut conn,
+            None,
             1,
             Some(7),
             "new-token",

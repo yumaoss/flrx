@@ -20,6 +20,7 @@ pub mod probe_point;
 pub mod routes;
 pub mod self_upgrade;
 pub mod state;
+pub mod subscription_crypto;
 pub mod totp;
 pub mod ws_hub;
 

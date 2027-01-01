@@ -4850,6 +4850,26 @@ fn clients_by_inbound(conn: &Connection) -> HashMap<i64, Vec<ClientCred>> {
          expire_time, enabled, upload, download, limit, ip_suspended_until,
          user_id, owner_status, owner_exp, owner_exists) in subs
     {
+        let uuid = match crate::subscription_crypto::decrypt_with_process(
+            crate::subscription_crypto::CredentialKind::Uuid,
+            &uuid,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(subscription_id = id, "subscription uuid undecryptable: {e}");
+                continue;
+            }
+        };
+        let password = match crate::subscription_crypto::decrypt_with_process(
+            crate::subscription_crypto::CredentialKind::Password,
+            &password,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(subscription_id = id, "subscription password undecryptable: {e}");
+                continue;
+            }
+        };
         if uuid.trim().is_empty() || password.trim().is_empty() {
             continue;
         }
@@ -14109,6 +14129,26 @@ fn precheck_kernel_metered(
             .map_err(|e| format!("数据库错误：预检读取订阅失败: {e}"))?
     };
     for (uuid, password, gids, all, ibs, srcs, opts, exp, en, up, down, limit, susp, uid, ust, uexp, uexists) in subs {
+        let uuid = match crate::subscription_crypto::decrypt_with_process(
+            crate::subscription_crypto::CredentialKind::Uuid,
+            &uuid,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!("subscription uuid undecryptable during precheck: {e}");
+                continue;
+            }
+        };
+        let password = match crate::subscription_crypto::decrypt_with_process(
+            crate::subscription_crypto::CredentialKind::Password,
+            &password,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!("subscription password undecryptable during precheck: {e}");
+                continue;
+            }
+        };
         // clients_by_inbound skips empty-credential subscriptions
         // (they render no client, so nothing meters): counting
         // them here cried wolf over an exhausted stats range
