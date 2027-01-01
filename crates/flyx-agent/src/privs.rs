@@ -1,9 +1,8 @@
 //! Child-process privilege hardening shared by kernel, helper and
 //! smoke-test execution paths.
 //!
-//! The shipped systemd unit grants the agent only network-related
-//! ambient capabilities (CAP_NET_ADMIN/CAP_NET_RAW/
-//! CAP_NET_BIND_SERVICE). Ambient capabilities survive execve, so any
+//! The shipped systemd unit grants the agent only
+//! CAP_NET_BIND_SERVICE. Ambient capabilities survive execve, so any
 //! binary the agent executes directly would inherit them; every child
 //! must therefore have its ambient/permitted/effective/inheritable
 //! sets converged in pre_exec, before exec, to the minimum its work
@@ -82,6 +81,12 @@ pub fn permitted_caps() -> u64 {
 
 pub fn effective_caps() -> u64 {
     cap_field("CapEff:")
+}
+
+/// True when the process currently holds every capability in `mask`
+/// in its permitted set (`MASK_NONE` is trivially held).
+pub fn has_cap_mask(mask: u64) -> bool {
+    permitted_caps() & mask == mask
 }
 
 fn cap_field(prefix: &str) -> u64 {

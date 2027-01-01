@@ -762,13 +762,13 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
     if [ -n "$MAIN_PID" ] && [ "$MAIN_PID" != 0 ] && [ -r "/proc/$MAIN_PID/status" ]; then
       RUN_UID="$(awk '/^Uid:/ {print $2}' "/proc/$MAIN_PID/status")"
       # Ambient/permitted/effective caps must be exactly
-      # NET_BIND_SERVICE NET_ADMIN NET_RAW, NNP=1, and the root daemon
-      # must be active with its 0660 socket + 0700 binary.
+      # NET_BIND_SERVICE, NNP=1, and the root daemon must be active
+      # with its 0660 socket + 0700 binary.
       CAP_AMB="$(awk '/^CapAmb:/ {print $2}' "/proc/$MAIN_PID/status")"
       CAP_PRM="$(awk '/^CapPrm:/ {print $2}' "/proc/$MAIN_PID/status")"
       CAP_EFF="$(awk '/^CapEff:/ {print $2}' "/proc/$MAIN_PID/status")"
       NNP="$(awk '/^NoNewPrivs:/ {print $2}' "/proc/$MAIN_PID/status")"
-      REQUIRED_CAPS=$(( (1<<10) | (1<<12) | (1<<13) ))
+      REQUIRED_CAPS=$(( 1<<10 ))
       ROOTD_OK=0
       if systemctl is-active --quiet flyx-agent-rootd \
         && [ -f "$ROOTD_PATH" ] && [ ! -L "$ROOTD_PATH" ] \
@@ -788,7 +788,7 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
 done
 if [ "$VERIFY_OK" != 1 ]; then
   echo "flyx-agent 未以 flyx-agent 用户正常启动，请查看: journalctl -u flyx-agent -n 50" >&2
-  echo "检查: 进程应以 flyx-agent 运行、仅有 NET_BIND_SERVICE NET_ADMIN NET_RAW capabilities 且 NoNewPrivs=1；" >&2
+  echo "检查: 进程应以 flyx-agent 运行、仅有 NET_BIND_SERVICE capability 且 NoNewPrivs=1；" >&2
   echo "      flyx-agent-rootd.service 必须 active，$ROOTD_PATH 为 root:root 0700，/run/flyx-agent-rootd/helper.sock 为 root:flyx-agent 0660。" >&2
   echo "常见原因: flyx-agent/flyx-kernel 用户不存在、/etc/flyx-agent 或 /var/lib/flyx-agent 权限未迁移、" >&2
   echo "或旧内核的 SystemCallFilter 兼容问题（可临时注释 unit 中的 SystemCallFilter 行验证）。" >&2

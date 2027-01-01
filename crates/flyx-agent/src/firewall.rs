@@ -1833,6 +1833,45 @@ impl FirewallManager {
                 problems.push("conntrack 清理超时，仅清理了部分连接".to_string());
                 break;
             }
+            if !crate::root_daemon::has_local_net_cap(crate::privs::MASK_NET_ADMIN) {
+                if !crate::root_daemon::socket_available() {
+                    problems.push(
+                        "root daemon 不可用且 agent 无 CAP_NET_ADMIN，无法清理存量连接"
+                            .to_string(),
+                    );
+                    break;
+                }
+                match crate::root_daemon::conntrack_via_daemon(args.clone(), 2000).await {
+                    Ok(out) if out.success() => {}
+                    Ok(out) => {
+                        let stderr = out.stderr;
+                        // conntrack exits non-zero when nothing matched.
+                        if !stderr.contains("0 flow entries") && problems.is_empty() {
+                            problems.push(format!(
+                                "conntrack 清理失败: {}",
+                                stderr.trim().chars().take(160).collect::<String>()
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if msg.contains("未在可信目录") || msg.contains("系统工具 conntrack") {
+                            problems.push(
+                                "未找到 conntrack 工具，无法清理存量连接".to_string(),
+                            );
+                            break;
+                        }
+                        if msg.contains("超时") {
+                            if problems.is_empty() {
+                                problems.push("conntrack 清理超时".to_string());
+                            }
+                        } else if problems.is_empty() {
+                            problems.push(format!("conntrack 清理失败: {msg}"));
+                        }
+                    }
+                }
+                continue;
+            }
             let mut cmd = match crate::privs::helper_tokio(
                 "conntrack",
                 crate::privs::MASK_NET_ADMIN,

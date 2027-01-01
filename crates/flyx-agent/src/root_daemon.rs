@@ -22,6 +22,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
+use std::net::IpAddr;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdUnixStream;
@@ -38,8 +39,16 @@ pub const ROOT_DAEMON_FLAG: &str = "--flyx-root-daemon";
 pub const ROOT_DAEMON_DIR: &str = "/run/flyx-agent-rootd";
 pub const ROOT_DAEMON_SOCKET: &str = "/run/flyx-agent-rootd/helper.sock";
 
-const MAX_MSG_BYTES: usize = 2 * 1024 * 1024;
+const MAX_MSG_BYTES: usize = 32 * 1024 * 1024;
+const MAX_NFT_SCRIPT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SMOKE_BYTES: u64 = 512 * 1024 * 1024;
+const OWNED_NFT_TABLES: [&str; 5] = [
+    "flyx",
+    "flyx_quota",
+    "flyx_fw",
+    "flyx_kernel",
+    "flyx_check_guard",
+];
 
 pub fn is_daemon_invocation() -> bool {
     std::env::args_os()
@@ -107,6 +116,27 @@ enum DaemonRequest {
     Smoke {
         path: String,
     },
+    Nft {
+        args: Vec<String>,
+        stdin: Option<String>,
+    },
+    Conntrack {
+        args: Vec<String>,
+        timeout_ms: u64,
+    },
+    Probe {
+        kind: String,
+        ip: String,
+        timeout_ms: u64,
+        max_hops: u32,
+    },
+    SysctlWrite {
+        path: String,
+        value: String,
+    },
+    SysctlProbe {
+        path: String,
+    },
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -115,6 +145,12 @@ struct DaemonResponse {
     error: Option<String>,
     pid: Option<u32>,
     output: Option<String>,
+    #[serde(default)]
+    stdout: Option<String>,
+    #[serde(default)]
+    stderr: Option<String>,
+    #[serde(default)]
+    exit_code: Option<i32>,
 }
 
 impl DaemonResponse {
@@ -335,6 +371,548 @@ fn request_response(
     Ok((resp, fds))
 }
 
+
+// ---------------------------------------------------------------------------
+// Network administration RPCs
+//
+// The agent service no longer carries CAP_NET_ADMIN / CAP_NET_RAW. nft,
+// conntrack, /proc/sys/net writes and ping/traceroute probes are executed
+// by the root daemon instead. Every argument packet is validated here
+// before a trusted binary is spawned or a sysctl file is touched.
+// ---------------------------------------------------------------------------
+
+/// Result of a daemon-executed trusted command (nft/conntrack/probe).
+pub(crate) struct RemoteCmdOutput {
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl RemoteCmdOutput {
+    pub(crate) fn success(&self) -> bool {
+        self.exit_code == Some(0)
+    }
+}
+
+/// True when the agent itself still holds `mask` (legacy unit/root agent):
+/// keep working locally for backward compatibility. The shipped unit only
+/// carries CAP_NET_BIND_SERVICE, so every network admin op goes via daemon.
+pub(crate) fn has_local_net_cap(mask: u64) -> bool {
+    crate::privs::has_cap_mask(mask)
+}
+
+fn valid_nft_ident(s: &str, max_len: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max_len
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_owned_nft_table_name(name: &str) -> bool {
+    OWNED_NFT_TABLES.contains(&name)
+}
+
+fn valid_nft_family(s: &str) -> bool {
+    matches!(s, "inet" | "ip" | "ip6" | "arp" | "bridge" | "netdev")
+}
+
+fn valid_quota_element(raw: &str) -> bool {
+    let t = raw.trim();
+    let Some(inner) = t.strip_prefix('{').and_then(|x| x.strip_suffix('}')) else {
+        return false;
+    };
+    let inner = inner.trim();
+    if inner.is_empty() {
+        return false;
+    }
+    let mut count = 0usize;
+    for part in inner.split(',') {
+        let p = part.trim();
+        if p.is_empty() || p.parse::<u16>().is_err() {
+            return false;
+        }
+        count += 1;
+        if count > 64 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validate the top-level statement of an nft script (outside table braces).
+fn validate_nft_top_level(stmt: &str, header: bool) -> Result<()> {
+    let tokens: Vec<&str> = stmt.split_whitespace().collect();
+    if tokens.is_empty() {
+        return Ok(());
+    }
+    match tokens.as_slice() {
+        ["table", "inet", name] if is_owned_nft_table_name(name) => {
+            let _ = header;
+            Ok(())
+        }
+        ["delete", "table", "inet", name] if !header && is_owned_nft_table_name(name) => Ok(()),
+        ["add", "table", "inet", name] if !header && is_owned_nft_table_name(name) => Ok(()),
+        ["flush", "table", "inet", name] if !header && is_owned_nft_table_name(name) => Ok(()),
+        _ => bail!("nft 脚本包含不允许的顶层语句: {stmt}"),
+    }
+}
+
+/// Validate an nft script before the daemon feeds it to `nft -f -`.
+///
+/// Only FLYX-owned tables may be declared or mutated. The parser tracks
+/// braces/quotes/comments so a script cannot close a FLYX table block and
+/// issue commands against host tables (`ip filter`, `inet firewalld`, ...)
+/// or global directives (`flush ruleset`, `include`, ...).
+pub(crate) fn validate_nft_script(script: &str) -> Result<()> {
+    if script.trim().is_empty() {
+        bail!("nft 脚本为空");
+    }
+    if script.len() > MAX_NFT_SCRIPT_BYTES {
+        bail!("nft 脚本过大");
+    }
+    let mut depth = 0usize;
+    let mut stmt = String::new();
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    let mut comment = false;
+    let mut word = String::new();
+    let mut prev_word = String::new();
+    let flush_stmt = |stmt: &mut String| -> Result<()> {
+        if !stmt.trim().is_empty() {
+            validate_nft_top_level(stmt, false)?;
+            stmt.clear();
+        }
+        Ok(())
+    };
+    let check_word = |word: &mut String,
+                          prev_word: &mut String|
+     -> Result<()> {
+        if word.is_empty() {
+            return Ok(());
+        }
+        let lower = word.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "include" | "import" | "define" | "undefine" | "redefine"
+        ) {
+            bail!("nft 脚本包含不允许的指令: {lower}");
+        }
+        if lower == "ruleset"
+            && matches!(prev_word.as_str(), "flush" | "destroy" | "add" | "delete")
+        {
+            bail!("nft 脚本包含不允许的全局 ruleset 操作");
+        }
+        *prev_word = lower;
+        word.clear();
+        Ok(())
+    };
+    for c in script.chars() {
+        if comment {
+            if c == '\n' {
+                comment = false;
+                check_word(&mut word, &mut prev_word)?;
+                if depth == 0 {
+                    flush_stmt(&mut stmt)?;
+                }
+            }
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match c {
+            '#' => {
+                check_word(&mut word, &mut prev_word)?;
+                comment = true;
+            }
+            '"' | '\'' => {
+                check_word(&mut word, &mut prev_word)?;
+                if depth == 0 {
+                    stmt.push(c);
+                }
+                in_quote = Some(c);
+            }
+            '{' => {
+                check_word(&mut word, &mut prev_word)?;
+                if depth == 0 {
+                    validate_nft_top_level(&stmt, true)?;
+                    stmt.clear();
+                }
+                depth += 1;
+            }
+            '}' => {
+                check_word(&mut word, &mut prev_word)?;
+                if depth == 0 {
+                    bail!("nft 脚本花括号不匹配");
+                }
+                depth -= 1;
+                if depth == 0 {
+                    stmt.clear();
+                }
+            }
+            '\n' | ';' if depth == 0 => {
+                check_word(&mut word, &mut prev_word)?;
+                flush_stmt(&mut stmt)?;
+            }
+            c if c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.' => {
+                word.push(c);
+                if depth == 0 {
+                    stmt.push(c);
+                }
+            }
+            _ => {
+                check_word(&mut word, &mut prev_word)?;
+                if depth == 0 {
+                    stmt.push(c);
+                }
+            }
+        }
+    }
+    check_word(&mut word, &mut prev_word)?;
+    if in_quote.is_some() {
+        bail!("nft 脚本引号不匹配");
+    }
+    if depth != 0 {
+        bail!("nft 脚本花括号不匹配");
+    }
+    flush_stmt(&mut stmt)?;
+    Ok(())
+}
+
+pub(crate) fn validate_nft_request(args: &[String], stdin: Option<&str>) -> Result<()> {
+    if args.len() > 16 {
+        bail!("nft 参数过多");
+    }
+    if args.iter().any(|a| a.len() > 256 || a.chars().any(|c| c.is_control())) {
+        bail!("nft 参数非法");
+    }
+    let mut need_stdin = false;
+    let ok = match args {
+        [flag] if flag == "-v" => true,
+        [a, b] if a == "list" && (b == "tables" || b == "chains") => true,
+        [a, b, fam, tbl] if a == "list" && b == "table" => {
+            valid_nft_family(fam) && valid_nft_ident(tbl, 64)
+        }
+        [a, b, c, fam, tbl] if a == "-j" && b == "list" && c == "table" => {
+            fam == "inet" && valid_nft_ident(tbl, 64)
+        }
+        [a, b, c, fam, tbl] if a == "list" && b == "counters" && c == "table" => {
+            fam == "inet" && valid_nft_ident(tbl, 64)
+        }
+        [a, b, c, tbl] if a == "delete" && b == "table" && c == "inet" => {
+            is_owned_nft_table_name(tbl)
+        }
+        [a, b, c, tbl, set, elem] if a == "add" && b == "element" && c == "inet" => {
+            tbl == "flyx_quota" && set == "blocked_ports" && valid_quota_element(elem)
+        }
+        [a, b, c, tbl, set, elem] if a == "get" && b == "element" && c == "inet" => {
+            tbl == "flyx_quota" && set == "blocked_ports" && valid_quota_element(elem)
+        }
+        [a, b, c, tbl, set, elem] if a == "delete" && b == "element" && c == "inet" => {
+            tbl == "flyx_quota" && set == "blocked_ports" && valid_quota_element(elem)
+        }
+        [a, b] if a == "-f" && b == "-" => {
+            need_stdin = true;
+            true
+        }
+        _ => false,
+    };
+    if !ok {
+        bail!("nft 参数不在允许范围内");
+    }
+    if need_stdin {
+        let script = stdin.ok_or_else(|| anyhow!("nft -f - 需要 stdin 脚本"))?;
+        validate_nft_script(script)?;
+    } else if stdin.is_some() {
+        bail!("该 nft 请求不接受 stdin");
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_conntrack_args(args: &[String]) -> Result<()> {
+    if args.len() < 5 || args.len() > 9 {
+        bail!("conntrack 参数数量非法");
+    }
+    if args[0] != "-D" || args[1] != "-f" || args[3] != "-p" {
+        bail!("conntrack 参数不在允许范围内");
+    }
+    if !matches!(args[2].as_str(), "ipv4" | "ipv6") {
+        bail!("conntrack 地址族非法");
+    }
+    if !valid_nft_ident(&args[4].to_ascii_lowercase(), 16) {
+        bail!("conntrack 协议非法");
+    }
+    let mut i = 5usize;
+    let mut saw_port = false;
+    let mut saw_source = false;
+    let mut saw_mark = false;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--orig-port-dst" if !saw_port && i + 1 < args.len() => {
+                let p = &args[i + 1];
+                if p.is_empty() || p.len() > 5 || !p.bytes().all(|b| b.is_ascii_digit()) {
+                    bail!("conntrack 端口非法");
+                }
+                if p.parse::<u16>().is_err() {
+                    bail!("conntrack 端口非法");
+                }
+                saw_port = true;
+                i += 2;
+            }
+            "-s" if !saw_source && i + 1 < args.len() => {
+                let src = &args[i + 1];
+                if src.is_empty()
+                    || src.len() > 64
+                    || !src
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.' | b'/'))
+                {
+                    bail!("conntrack 源地址非法");
+                }
+                if src.parse::<IpAddr>().is_err()
+                    && !src
+                        .split_once('/')
+                        .is_some_and(|(ip, p)| {
+                            ip.parse::<IpAddr>().is_ok()
+                                && p.parse::<u8>().is_ok_and(|n| n <= 128)
+                        })
+                {
+                    bail!("conntrack 源地址非法");
+                }
+                saw_source = true;
+                i += 2;
+            }
+            "-m" if !saw_mark && i + 1 < args.len() => {
+                if !args[i + 1].eq_ignore_ascii_case(flyx_common::nft::FLYX_DNAT_MARK) {
+                    bail!("conntrack mark 参数不在允许范围内");
+                }
+                saw_mark = true;
+                i += 2;
+            }
+            _ => bail!("conntrack 参数不在允许范围内"),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_probe_request(
+    kind: &str,
+    ip: &str,
+    timeout_ms: u64,
+    max_hops: u32,
+) -> Result<()> {
+    let parsed: IpAddr = ip
+        .parse()
+        .map_err(|_| anyhow!("探测目标必须是 IP 字面量"))?;
+    if !flyx_common::netsec::target_ip_allowed(parsed, true, true) {
+        bail!("探测目标地址不允许");
+    }
+    match kind {
+        "ping" => {
+            if !(200..=60_000).contains(&timeout_ms) {
+                bail!("ping 超时参数非法");
+            }
+        }
+        "traceroute" => {
+            if max_hops == 0 || max_hops > 64 {
+                bail!("traceroute 跳数非法");
+            }
+        }
+        _ => bail!("未知探测类型"),
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_sysctl_path(path: &str) -> Result<()> {
+    if !crate::tune::sysctl_path_allowed_for_daemon(path) {
+        bail!("sysctl 路径不在允许范围内: {path}");
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_sysctl_value(value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.len() > 128
+        || value.chars().any(|c| c.is_control())
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-' | '+' | ',' | ':' | '='))
+    {
+        bail!("sysctl 值非法");
+    }
+    Ok(())
+}
+
+fn response_to_cmd(resp: DaemonResponse) -> Result<RemoteCmdOutput> {
+    if !resp.ok {
+        bail!("{}", resp.error.unwrap_or_else(|| "daemon 命令执行失败".into()));
+    }
+    Ok(RemoteCmdOutput {
+        exit_code: resp.exit_code,
+        stdout: resp.stdout.unwrap_or_default(),
+        stderr: resp.stderr.unwrap_or_default(),
+    })
+}
+
+fn request_cmd_blocking(
+    req: &DaemonRequest,
+    timeout: Duration,
+) -> Result<RemoteCmdOutput> {
+    let (resp, _) = request_response(req, timeout)?;
+    response_to_cmd(resp)
+}
+
+/// Execute `nft` via the root daemon (async clients).
+pub(crate) async fn nft_exec_via_daemon(
+    args: Vec<String>,
+    stdin: Option<String>,
+) -> Result<RemoteCmdOutput> {
+    tokio::task::spawn_blocking(move || {
+        request_cmd_blocking(
+            &DaemonRequest::Nft { args, stdin },
+            Duration::from_secs(25),
+        )
+    })
+    .await
+    .map_err(|e| anyhow!("nft daemon 任务异常: {e}"))?
+}
+
+pub(crate) async fn conntrack_via_daemon(
+    args: Vec<String>,
+    timeout_ms: u64,
+) -> Result<RemoteCmdOutput> {
+    tokio::task::spawn_blocking(move || {
+        request_cmd_blocking(
+            &DaemonRequest::Conntrack { args, timeout_ms },
+            Duration::from_millis(timeout_ms.saturating_add(3000).min(15_000)),
+        )
+    })
+    .await
+    .map_err(|e| anyhow!("conntrack daemon 任务异常: {e}"))?
+}
+
+pub(crate) async fn probe_ping_via_daemon(
+    ip: IpAddr,
+    timeout_ms: u64,
+) -> Result<RemoteCmdOutput> {
+    tokio::task::spawn_blocking(move || {
+        request_cmd_blocking(
+            &DaemonRequest::Probe {
+                kind: "ping".into(),
+                ip: ip.to_string(),
+                timeout_ms,
+                max_hops: 0,
+            },
+            Duration::from_millis(timeout_ms.saturating_add(4500).min(70_000)),
+        )
+    })
+    .await
+    .map_err(|e| anyhow!("ping daemon 任务异常: {e}"))?
+}
+
+pub(crate) async fn probe_traceroute_via_daemon(
+    ip: IpAddr,
+    max_hops: usize,
+) -> Result<RemoteCmdOutput> {
+    let hops = max_hops.clamp(1, 35) as u32;
+    tokio::task::spawn_blocking(move || {
+        request_cmd_blocking(
+            &DaemonRequest::Probe {
+                kind: "traceroute".into(),
+                ip: ip.to_string(),
+                timeout_ms: 0,
+                max_hops: hops,
+            },
+            Duration::from_secs(25),
+        )
+    })
+    .await
+    .map_err(|e| anyhow!("traceroute daemon 任务异常: {e}"))?
+}
+
+pub(crate) fn sysctl_write_sync(path: &str, value: &str) -> Result<()> {
+    let (resp, _) = request_response(
+        &DaemonRequest::SysctlWrite {
+            path: path.to_string(),
+            value: value.to_string(),
+        },
+        Duration::from_secs(5),
+    )?;
+    if !resp.ok {
+        bail!("{}", resp.error.unwrap_or_else(|| "sysctl 写入失败".into()));
+    }
+    Ok(())
+}
+
+pub(crate) fn sysctl_probe_sync(path: &str) -> Result<(), String> {
+    let (resp, _) = request_response(
+        &DaemonRequest::SysctlProbe {
+            path: path.to_string(),
+        },
+        Duration::from_secs(5),
+    )
+    .map_err(|e| e.to_string())?;
+    if resp.ok {
+        Ok(())
+    } else {
+        Err(resp
+            .error
+            .unwrap_or_else(|| "sysctl 不可写".to_string()))
+    }
+}
+
+/// Write a /proc/sys file from the agent. With the shipped unit the
+/// agent has no CAP_NET_ADMIN, so /proc/sys writes go through the root
+/// daemon; legacy units/root agents keep writing locally. Non-/proc/sys
+/// paths (unit tests use temp files) are plain fs writes.
+pub(crate) fn write_proc_sys(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    let Some(path_str) = path.to_str() else {
+        return std::fs::write(path, content);
+    };
+    if !path_str.starts_with("/proc/sys/") {
+        return std::fs::write(path, content);
+    }
+    if has_local_net_cap(crate::privs::MASK_NET_ADMIN) {
+        return std::fs::write(path, content);
+    }
+    if !socket_available() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "root daemon 不可用（{ROOT_DAEMON_SOCKET}），agent 无 CAP_NET_ADMIN，无法写入 {path_str}；请检查 flyx-agent-rootd.service"
+            ),
+        ));
+    }
+    let value = std::str::from_utf8(content)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "sysctl 值不是 UTF-8"))?
+        .trim_end_matches('\n');
+    sysctl_write_sync(path_str, value).map_err(|e| std::io::Error::other(e.to_string()))
+}
+
+/// Writability probe for /proc/sys keys (tune status/apply precheck).
+pub(crate) fn probe_proc_sys_writable(path_str: &str) -> Result<(), String> {
+    if has_local_net_cap(crate::privs::MASK_NET_ADMIN) {
+        return std::fs::OpenOptions::new()
+            .write(true)
+            .open(path_str)
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+    }
+    if !socket_available() {
+        return Err(format!(
+            "root daemon 不可用（{ROOT_DAEMON_SOCKET}），agent 无 CAP_NET_ADMIN"
+        ));
+    }
+    sysctl_probe_sync(path_str)
+}
+
 /// Client: run a fixed root op through the root daemon.
 pub(crate) fn run_root_op(
     op: RootOp,
@@ -537,6 +1115,83 @@ fn peer_cred(stream: &UnixStream) -> std::io::Result<(u32, u32)> {
     Ok((cred.uid, cred.gid))
 }
 
+enum CmdFailure {
+    Timeout,
+    Error(anyhow::Error),
+}
+
+async fn run_privileged_command(
+    name: &str,
+    mask: u64,
+    args: &[String],
+    stdin: Option<&str>,
+    timeout: Duration,
+) -> std::result::Result<(Option<i32>, String, String), CmdFailure> {
+    let mut cmd = crate::privs::helper_tokio(name, mask).map_err(CmdFailure::Error)?;
+    cmd.args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if stdin.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = cmd.spawn().map_err(|e| {
+        CmdFailure::Error(anyhow!("启动 {name} 失败: {e}"))
+    })?;
+    let stdin_task = match (child.stdin.take(), stdin) {
+        (Some(mut pipe), Some(input)) => {
+            let input = input.to_string();
+            Some(tokio::spawn(async move {
+                if let Err(e) = pipe.write_all(input.as_bytes()).await {
+                    if e.kind() != std::io::ErrorKind::BrokenPipe {
+                        return Err(e);
+                    }
+                }
+                if let Err(e) = pipe.shutdown().await {
+                    if e.kind() != std::io::ErrorKind::BrokenPipe {
+                        return Err(e);
+                    }
+                }
+                Ok::<(), std::io::Error>(())
+            }))
+        }
+        _ => None,
+    };
+    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(e)) => {
+            return Err(CmdFailure::Error(anyhow!("等待 {name} 失败: {e}")));
+        }
+        Err(_) => return Err(CmdFailure::Timeout),
+    };
+    if let Some(task) = stdin_task {
+        let _ = task.await;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    Ok((output.status.code(), stdout, stderr))
+}
+
+fn cmd_response(
+    result: std::result::Result<(Option<i32>, String, String), CmdFailure>,
+    timeout_msg: &str,
+) -> DaemonResponse {
+    match result {
+        Ok((code, stdout, stderr)) => DaemonResponse {
+            ok: true,
+            exit_code: code,
+            output: Some(stdout.clone()),
+            stdout: Some(stdout),
+            stderr: Some(stderr),
+            ..Default::default()
+        },
+        Err(CmdFailure::Timeout) => DaemonResponse::err(timeout_msg.to_string()),
+        Err(CmdFailure::Error(e)) => DaemonResponse::err(format!("{e:#}")),
+    }
+}
+
 async fn handle_connection(mut stream: UnixStream) -> Result<()> {
     let (uid, gid) = peer_cred(&stream)?;
     if !allowed_uid(uid) {
@@ -622,6 +1277,129 @@ async fn handle_connection(mut stream: UnixStream) -> Result<()> {
                 capture_stderr,
             )
             .await?;
+        }
+        DaemonRequest::Nft { args, stdin } => {
+            let resp = match validate_nft_request(&args, stdin.as_deref()) {
+                Err(e) => DaemonResponse::err(format!("{e:#}")),
+                Ok(()) => {
+                    let out = run_privileged_command(
+                        "nft",
+                        crate::privs::MASK_NET_ADMIN,
+                        &args,
+                        stdin.as_deref(),
+                        Duration::from_secs(15),
+                    )
+                    .await;
+                    cmd_response(out, "nft 命令执行超时")
+                }
+            };
+            write_json_async(&mut stream, &resp).await?;
+        }
+        DaemonRequest::Conntrack { args, timeout_ms } => {
+            let resp = match validate_conntrack_args(&args) {
+                Err(e) => DaemonResponse::err(format!("{e:#}")),
+                Ok(()) => {
+                    let timeout_ms = timeout_ms.clamp(200, 10_000);
+                    let out = run_privileged_command(
+                        "conntrack",
+                        crate::privs::MASK_NET_ADMIN,
+                        &args,
+                        None,
+                        Duration::from_millis(timeout_ms),
+                    )
+                    .await;
+                    cmd_response(out, "conntrack 超时")
+                }
+            };
+            write_json_async(&mut stream, &resp).await?;
+        }
+        DaemonRequest::Probe {
+            kind,
+            ip,
+            timeout_ms,
+            max_hops,
+        } => {
+            let resp = match validate_probe_request(&kind, &ip, timeout_ms, max_hops) {
+                Err(e) => DaemonResponse::err(format!("{e:#}")),
+                Ok(()) => {
+                    let ip: IpAddr = match ip.parse() {
+                        Ok(ip) => ip,
+                        Err(_) => {
+                            let resp = DaemonResponse::err("探测目标非法");
+                            write_json_async(&mut stream, &resp).await?;
+                            return Ok(());
+                        }
+                    };
+                    match kind.as_str() {
+                        "ping" => {
+                            let wait_secs = ((timeout_ms + 999) / 1000).clamp(1, 60);
+                            let args = crate::probe::ping_args(ip, wait_secs);
+                            let out = run_privileged_command(
+                                "ping",
+                                crate::privs::MASK_NET_RAW,
+                                &args,
+                                None,
+                                Duration::from_millis(timeout_ms.clamp(200, 60_000) + 1000),
+                            )
+                            .await;
+                            cmd_response(out, "ping 超时")
+                        }
+                        _ => {
+                            let max_hops = if max_hops == 0 { 24 } else { max_hops.min(35) };
+                            let is_traceroute =
+                                crate::privs::trusted_program("traceroute").is_some();
+                            let tool = if is_traceroute { "traceroute" } else { "tracepath" };
+                            let args = crate::probe::traceroute_args(ip, max_hops as usize, is_traceroute);
+                            let out = run_privileged_command(
+                                tool,
+                                crate::privs::MASK_NET_RAW,
+                                &args,
+                                None,
+                                Duration::from_secs(20),
+                            )
+                            .await;
+                            cmd_response(out, "traceroute 超时")
+                        }
+                    }
+                }
+            };
+            write_json_async(&mut stream, &resp).await?;
+        }
+        DaemonRequest::SysctlWrite { path, value } => {
+            let resp = match validate_sysctl_path(&path)
+                .and_then(|()| validate_sysctl_value(&value))
+            {
+                Err(e) => DaemonResponse::err(format!("{e:#}")),
+                Ok(()) => {
+                    let data = format!("{value}\n");
+                    match tokio::task::spawn_blocking(move || std::fs::write(&path, data)).await {
+                        Ok(Ok(())) => DaemonResponse::ok(),
+                        Ok(Err(e)) => DaemonResponse::err(format!("写入 sysctl 失败: {e}")),
+                        Err(e) => DaemonResponse::err(format!("sysctl 写入任务异常: {e}")),
+                    }
+                }
+            };
+            write_json_async(&mut stream, &resp).await?;
+        }
+        DaemonRequest::SysctlProbe { path } => {
+            let resp = match validate_sysctl_path(&path) {
+                Err(e) => DaemonResponse::err(format!("{e:#}")),
+                Ok(()) => {
+                    let res = tokio::task::spawn_blocking(move || {
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(&path)
+                            .map(|_| ())
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(())) => DaemonResponse::ok(),
+                        Ok(Err(e)) => DaemonResponse::err(e.to_string()),
+                        Err(e) => DaemonResponse::err(format!("sysctl 探测任务异常: {e}")),
+                    }
+                }
+            };
+            write_json_async(&mut stream, &resp).await?;
         }
     }
     Ok(())
@@ -875,4 +1653,170 @@ fn smoke_run_blocking(path: &str, caller: Caller) -> Result<(bool, String)> {
     }
     let text: String = text.chars().take(4096).collect();
     Ok((status.success(), text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn nft_request_allowlist() {
+        for args in [
+            s(&["-v"]),
+            s(&["list", "tables"]),
+            s(&["list", "chains"]),
+            s(&["list", "table", "ip", "filter"]),
+            s(&["list", "table", "inet", "flyx_fw"]),
+            s(&["-j", "list", "table", "inet", "flyx"]),
+            s(&["list", "counters", "table", "inet", "flyx_kernel"]),
+            s(&["delete", "table", "inet", "flyx"]),
+            s(&["delete", "table", "inet", "flyx_kernel"]),
+            s(&["add", "element", "inet", "flyx_quota", "blocked_ports", "{ 443 }"]),
+            s(&["get", "element", "inet", "flyx_quota", "blocked_ports", "{ 443 }"]),
+            s(&["delete", "element", "inet", "flyx_quota", "blocked_ports", "{ 443 }"]),
+        ] {
+            assert!(validate_nft_request(&args, None).is_ok(), "{args:?}");
+        }
+        for args in [
+            s(&["flush", "ruleset"]),
+            s(&["delete", "table", "inet", "filter"]),
+            s(&["delete", "table", "ip", "filter"]),
+            s(&["list", "table", "inet", "../x"]),
+            s(&["list", "ruleset"]),
+            s(&["add", "element", "inet", "flyx", "blocked_ports", "{ 1 }"]),
+            s(&["add", "element", "inet", "flyx_quota", "blocked_ports", "{ 1 }; flush ruleset"]),
+            s(&["-f", "-"]),
+        ] {
+            assert!(validate_nft_request(&args, None).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn nft_script_allows_only_owned_tables() {
+        let firewall = "\
+table inet flyx_fw {}
+delete table inet flyx_fw
+table inet flyx_fw {
+  chain input {
+    type filter hook input priority filter + 5; policy drop;
+    iifname \"lo\" accept
+    tcp dport 22 comment \"a { b } # not a comment\"
+  }
+}
+";
+        assert!(validate_nft_script(firewall).is_ok());
+
+        let forward = "\
+table inet flyx_quota {}
+delete table inet flyx_quota
+table inet flyx_quota {
+    set blocked_ports { type inet_service; elements = { 80, 443 }; }
+    chain incoming {
+        type filter hook prerouting priority -110; policy accept;
+        fib daddr type local meta l4proto { tcp, udp } th dport @blocked_ports drop
+    }
+}
+add table inet flyx
+flush table inet flyx
+table inet flyx {
+  chain prerouting {
+    type nat hook prerouting priority dstnat; policy accept;
+  }
+}
+";
+        assert!(validate_nft_script(forward).is_ok());
+
+        let kernel = "\
+table inet flyx_kernel {}
+delete table inet flyx_kernel
+table inet flyx_kernel {
+    counter in_1_tcp {}
+    chain input {
+        type filter hook input priority -150; policy accept;
+    }
+}
+table inet flyx_check_guard {}
+delete table inet flyx_check_guard
+";
+        assert!(validate_nft_script(kernel).is_ok());
+
+        for bad in [
+            "flush ruleset\n",
+            "table inet flyx_fw {\n chain input { include \"/etc/nftables.conf\" }\n}\n",
+            "table inet flyx_fw {\n flush ruleset\n}\n",
+            "table ip filter {}\n",
+            "table inet filter {}\n",
+            "delete table inet filter\n",
+            "table inet flyx_fw {}\ndelete table inet flyx_fw\nadd table ip filter\n",
+            "table inet flyx_fw {} }\ntable ip filter {}\n",
+            "table inet flyx_fw {\n chain input { policy drop; }\n",
+            "table inet flyx_fw {\n chain input { comment \"unterminated }\n}\n",
+            "include \"/etc/nftables.conf\"\n",
+            "add rule ip filter INPUT drop\n",
+            "",
+        ] {
+            assert!(validate_nft_script(bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn conntrack_request_validation() {
+        for args in [
+            s(&["-D", "-f", "ipv4", "-p", "tcp", "--orig-port-dst", "443"]),
+            s(&["-D", "-f", "ipv6", "-p", "udp", "-s", "2001:db8::/32"]),
+            s(&["-D", "-f", "ipv4", "-p", "tcp", "-s", "192.0.2.1/32"]),
+            s(&["-D", "-f", "ipv4", "-p", "tcp", "-m", "0x464c5958", "--orig-port-dst", "80"]),
+        ] {
+            assert!(validate_conntrack_args(&args).is_ok(), "{args:?}");
+        }
+        for args in [
+            s(&["-D", "-f", "ipv4", "-p", "tcp", "-m", "0x1"]),
+            s(&["-D", "-f", "ipv4", "-p", "tcp", "--orig-port-dst", "99999"]),
+            s(&["-D", "-f", "ipv4", "-p", "tcp", "-s", "not-an-ip"]),
+            s(&["-F", "-f", "ipv4", "-p", "tcp"]),
+            s(&["-D", "-f", "inet", "-p", "tcp"]),
+            s(&["-D", "-f", "ipv4", "-p", "tcp", "--unknown", "x"]),
+        ] {
+            assert!(validate_conntrack_args(&args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn sysctl_and_probe_validation() {
+        for path in [
+            "/proc/sys/net/ipv4/ip_forward",
+            "/proc/sys/net/core/somaxconn",
+            "/proc/sys/net/ipv6/conf/all/forwarding",
+            "/proc/sys/net/ipv6/conf/all/accept_ra",
+            "/proc/sys/net/ipv6/conf/eth0.100/accept_ra",
+        ] {
+            assert!(validate_sysctl_path(path).is_ok(), "{path}");
+            assert!(validate_sysctl_value("1").is_ok());
+        }
+        assert!(validate_sysctl_value("4096 87380 6291456").is_ok());
+        assert!(validate_sysctl_value("bbr").is_ok());
+        for path in [
+            "/proc/sys/kernel/core_pattern",
+            "/proc/sys/net/ipv4/conf/all/route_localnet",
+            "/proc/sys/net/ipv6/conf/../accept_ra",
+            "/etc/shadow",
+        ] {
+            assert!(validate_sysctl_path(path).is_err(), "{path}");
+        }
+        for v in ["", "1\nkernel.core_pattern=|/tmp/x", "a;b", "x y" .repeat(100).as_str()] {
+            assert!(validate_sysctl_value(v).is_err(), "{v:?}");
+        }
+        assert!(validate_probe_request("ping", "198.51.100.1", 1000, 0).is_ok());
+        assert!(validate_probe_request("traceroute", "2001:db8::1", 0, 24).is_ok());
+        assert!(validate_probe_request("ping", "example.com", 1000, 0).is_err());
+        assert!(validate_probe_request("ping", "127.0.0.1", 1000, 0).is_err());
+        assert!(validate_probe_request("ping", "169.254.169.254", 1000, 0).is_err());
+        assert!(validate_probe_request("ping", "198.51.100.1", 10, 0).is_err());
+        assert!(validate_probe_request("traceroute", "198.51.100.1", 0, 0).is_err());
+        assert!(validate_probe_request("other", "198.51.100.1", 1000, 24).is_err());
+    }
 }

@@ -1961,7 +1961,7 @@ const FW_EARLY_UNIT: &str = include_str!("../../../../scripts/flyx-fw-early.serv
 /// Build the panel one-click agent install script.
 ///
 /// Fresh installs get the canonical non-root unit (User=flyx-agent,
-/// network-only AmbientCapabilities, NoNewPrivileges=yes, sysctl tune
+/// CAP_NET_BIND_SERVICE only, NoNewPrivileges=yes, sysctl tune
 /// file, full sandbox), the root-owned root daemon unit/binary
 /// installed from the verified agent binary, and removal of any legacy
 /// setuid helper. Re-running it on a legacy root-form
@@ -2621,13 +2621,13 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
     if [ -n "$MAIN_PID" ] && [ "$MAIN_PID" != 0 ] && [ -r "/proc/$MAIN_PID/status" ]; then
       RUN_UID="$(awk '/^Uid:/ {{print $2}}' "/proc/$MAIN_PID/status")"
       # Ambient/permitted/effective caps must be exactly
-      # NET_BIND_SERVICE NET_ADMIN NET_RAW, NNP=1, and the root daemon
-      # must be active with its 0660 socket + 0700 binary.
+      # NET_BIND_SERVICE, NNP=1, and the root daemon must be active
+      # with its 0660 socket + 0700 binary.
       CAP_AMB="$(awk '/^CapAmb:/ {{print $2}}' "/proc/$MAIN_PID/status")"
       CAP_PRM="$(awk '/^CapPrm:/ {{print $2}}' "/proc/$MAIN_PID/status")"
       CAP_EFF="$(awk '/^CapEff:/ {{print $2}}' "/proc/$MAIN_PID/status")"
       NNP="$(awk '/^NoNewPrivs:/ {{print $2}}' "/proc/$MAIN_PID/status")"
-      REQUIRED_CAPS=$(( (1<<10) | (1<<12) | (1<<13) ))
+      REQUIRED_CAPS=$(( 1<<10 ))
       ROOTD_OK=0
       if systemctl is-active --quiet flyx-agent-rootd \
         && [ -f "$ROOTD_PATH" ] && [ ! -L "$ROOTD_PATH" ] \
@@ -2647,7 +2647,7 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
 done
 if [ "$VERIFY_OK" != 1 ]; then
   echo "flyx-agent 未以 flyx-agent 用户正常启动，请查看: journalctl -u flyx-agent -n 50" >&2
-  echo "检查: 进程应以 flyx-agent 运行、仅有 NET_BIND_SERVICE NET_ADMIN NET_RAW capabilities 且 NoNewPrivs=1；" >&2
+  echo "检查: 进程应以 flyx-agent 运行、仅有 NET_BIND_SERVICE capability 且 NoNewPrivs=1；" >&2
   echo "      flyx-agent-rootd.service 必须 active，$ROOTD_PATH 为 root:root 0700，/run/flyx-agent-rootd/helper.sock 为 root:flyx-agent 0660。" >&2
   exit 1
 fi
@@ -4481,8 +4481,10 @@ mod upgrade_tests {
             "User=flyx-agent",
             "Group=flyx-agent",
             "SupplementaryGroups=flyx-kernel",
-            "AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE",
-            "CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE",
+            "AmbientCapabilities=CAP_NET_BIND_SERVICE",
+            "CapabilityBoundingSet=CAP_NET_BIND_SERVICE",
+            "ReadWritePaths=/etc/flyx-agent /var/lib/flyx-agent -/etc/sysctl.d/99-zz-flyx-tune.conf -/etc/sysctl.d/99-flyx-tune.conf -/run/mita",
+            "ReadOnlyPaths=/proc/sys/kernel /proc/sys/fs /proc/sys/vm /proc/sys/net",
             "NoNewPrivileges=yes",
             "Wants=network-pre.target flyx-agent-rootd.service",
             "After=network-pre.target flyx-agent-rootd.service",
@@ -4497,7 +4499,7 @@ mod upgrade_tests {
             // Tune file renamed to 99-zz- (sorts after
             // 99-sysctl.conf); legacy path stays listed, both
             // `-`-prefixed so a missing file cannot fail startup.
-            "ReadWritePaths=/etc/flyx-agent /var/lib/flyx-agent -/etc/sysctl.d/99-zz-flyx-tune.conf -/etc/sysctl.d/99-flyx-tune.conf /proc/sys/net -/run/mita",
+
         ] {
             assert!(script.contains(needle), "missing {needle}");
         }

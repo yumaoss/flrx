@@ -40,6 +40,37 @@ impl NftCommandExecutor for SystemNftExecutor {
         args: &'a [&'a str],
     ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
         Box::pin(async move {
+            if !crate::root_daemon::has_local_net_cap(crate::privs::MASK_NET_ADMIN)
+                && crate::root_daemon::socket_available()
+            {
+                let out = crate::root_daemon::nft_exec_via_daemon(
+                    args.iter().map(|a| a.to_string()).collect(),
+                    stdin.map(|s| s.to_string()),
+                )
+                .await
+                .map_err(|e| {
+                    let msg = e.to_string();
+                    if msg.contains("超时") {
+                        anyhow!("nft 命令执行超时")
+                    } else {
+                        anyhow!("无法执行 nft 命令（请确认已安装 nftables）: {e}")
+                    }
+                })?;
+                if out.success() {
+                    return Ok(out.stdout);
+                }
+                let stderr = out.stderr.trim().to_string();
+                if stderr.is_empty() {
+                    bail!("nft exited with status {:?}", out.exit_code);
+                }
+                bail!("nft: {stderr}");
+            }
+            if !crate::root_daemon::has_local_net_cap(crate::privs::MASK_NET_ADMIN) {
+                bail!(
+                    "root daemon 不可用（{}），agent 无 CAP_NET_ADMIN，无法执行 nft 命令；请检查 flyx-agent-rootd.service 或重跑安装脚本",
+                    crate::root_daemon::ROOT_DAEMON_SOCKET
+                );
+            }
             let mut cmd = crate::privs::helper_tokio("nft", crate::privs::MASK_NET_ADMIN)
                 .map_err(|e| anyhow!("无法执行 nft 命令（请确认已安装 nftables）: {e}"))?;
             cmd.args(args)
@@ -1429,6 +1460,45 @@ async fn cleanup_conntrack(old_rules: &[NftForwardRule], new_rules: &[NftForward
     for (proto, port) in targets {
         let port_s = port.to_string();
         for family in ["ipv4", "ipv6"] {
+            let args: Vec<String> = vec![
+                "-D".into(),
+                "-f".into(),
+                family.into(),
+                "-p".into(),
+                proto.clone(),
+                "-m".into(),
+                flyx_common::nft::FLYX_DNAT_MARK.into(),
+                "--orig-port-dst".into(),
+                port_s.clone(),
+            ];
+            if !crate::root_daemon::has_local_net_cap(crate::privs::MASK_NET_ADMIN) {
+                if !crate::root_daemon::socket_available() {
+                    warn!("root daemon unavailable and agent has no CAP_NET_ADMIN; established flows for removed/changed forwards may persist until timeout");
+                    return;
+                }
+                match crate::root_daemon::conntrack_via_daemon(args, 5000).await {
+                    Ok(out) if out.success() => {}
+                    Ok(out) => {
+                        let stderr = out.stderr.trim();
+                        if !stderr.contains("0 flow entries") {
+                            warn!(family, proto, port, %stderr, "conntrack cleanup failed");
+                        }
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if msg.contains("conntrack 未在可信目录") || msg.contains("系统工具 conntrack") {
+                            warn!("conntrack tool not found in trusted dirs; established flows for removed/changed forwards may persist until timeout");
+                            return;
+                        }
+                        if msg.contains("超时") {
+                            warn!(family, proto, port, "conntrack cleanup timed out");
+                        } else {
+                            warn!(family, proto, port, %msg, "conntrack cleanup failed");
+                        }
+                    }
+                }
+                continue;
+            }
             let mut conntrack_cmd =
                 match crate::privs::helper_tokio("conntrack", crate::privs::MASK_NET_ADMIN) {
                     Ok(c) => c,
@@ -1440,17 +1510,7 @@ async fn cleanup_conntrack(old_rules: &[NftForwardRule], new_rules: &[NftForward
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 conntrack_cmd
-                    .args([
-                        "-D",
-                        "-f",
-                        family,
-                        "-p",
-                        &proto,
-                        "-m",
-                        flyx_common::nft::FLYX_DNAT_MARK,
-                        "--orig-port-dst",
-                        &port_s,
-                    ])
+                    .args(&args)
                     .stdout(Stdio::null())
                     .stderr(Stdio::piped())
                     .kill_on_drop(true)
@@ -2065,7 +2125,7 @@ fn ensure_sysctl(path: &Path, want: &str, label: &str) -> Option<String> {
     if current == want {
         return None;
     }
-    match std::fs::write(path, format!("{want}\n")) {
+    match crate::root_daemon::write_proc_sys(path, format!("{want}\n").as_bytes()) {
         Ok(()) => {
             let after = std::fs::read_to_string(path)
                 .map(|v| v.trim().to_string())
@@ -2106,7 +2166,7 @@ fn ensure_ip_forwarding(enable_v6: bool) -> Vec<String> {
                 let ra_path = entry.path().join("accept_ra");
                 if let Ok(cur) = std::fs::read_to_string(&ra_path) {
                     if cur.trim() == "1"
-                        && std::fs::write(&ra_path, b"2\n").is_err()
+                        && crate::root_daemon::write_proc_sys(&ra_path, b"2\n").is_err()
                     {
                         ra_failures += 1;
                     }

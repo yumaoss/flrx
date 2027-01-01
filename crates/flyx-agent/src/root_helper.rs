@@ -1,8 +1,8 @@
 //! Privileged root operation boundary for the unprivileged agent.
 //!
 //! The shipped agent unit runs `flyx-agent` as the unprivileged
-//! `flyx-agent` user with only CAP_NET_ADMIN/CAP_NET_RAW/
-//! CAP_NET_BIND_SERVICE, `NoNewPrivileges=yes`, and no identity /
+//! `flyx-agent` user with only CAP_NET_BIND_SERVICE,
+//! `NoNewPrivileges=yes`, and no identity /
 //! ownership / DAC / kill capabilities. Privileged operations go
 //! through the separate sandboxed root daemon (`root_daemon.rs`).
 //!

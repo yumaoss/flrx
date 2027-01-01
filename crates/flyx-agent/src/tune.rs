@@ -157,6 +157,30 @@ fn proc_sys_path(key: &str) -> String {
     format!("/proc/sys/{}", key.replace('.', "/"))
 }
 
+/// Paths the root daemon may write on behalf of the agent: only the
+/// managed tune keys plus per-interface IPv6 accept_ra (set alongside
+/// forwarding by tune/forward logic; interface names may contain dots
+/// so these are matched by path, not dotted sysctl key).
+pub(crate) fn sysctl_path_allowed_for_daemon(path: &str) -> bool {
+    for key in MANAGED_TUNE_KEYS {
+        if path == format!("/proc/sys/{}", key.replace('.', "/")) {
+            return true;
+        }
+    }
+    if let Some(rest) = path.strip_prefix("/proc/sys/net/ipv6/conf/") {
+        if let Some(iface) = rest.strip_suffix("/accept_ra") {
+            return !iface.is_empty()
+                && iface.len() <= 64
+                && iface != "."
+                && iface != ".."
+                && iface
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+        }
+    }
+    false
+}
+
 fn read_proc_sys(key: &str) -> Option<String> {
     let v = fs::read_to_string(proc_sys_path(key)).ok()?;
     let trimmed = v.trim();
@@ -179,11 +203,14 @@ fn key_writable(key: &str) -> Result<(), String> {
     if !Path::new(&path).exists() {
         return Err("内核无此键".to_string());
     }
-    fs::OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    crate::root_daemon::probe_proc_sys_writable(&path)
+}
+
+fn write_sysctl_key(key: &str, value: &str) -> std::io::Result<()> {
+    crate::root_daemon::write_proc_sys(
+        Path::new(&proc_sys_path(key)),
+        format!("{value}\n").as_bytes(),
+    )
 }
 
 fn docker_present() -> bool {
@@ -1757,7 +1784,7 @@ fn build_tune_status(
     ));
     if !net_writable {
         warnings.push(
-            "当前环境 /proc/sys/net 不可写（容器只读挂载或缺少 CAP_NET_ADMIN），调优参数无法应用；请在宿主机上运行 agent 或授予网络管理能力"
+            "当前环境 /proc/sys/net 不可写（容器只读挂载、root daemon 不可用或缺少 CAP_NET_ADMIN），调优参数无法应用；请在宿主机上运行 agent 并确保 root daemon 正常"
                 .to_string(),
         );
     }
@@ -2106,7 +2133,7 @@ fn rollback_writes(written: &[(String, Option<String>)]) -> Vec<String> {
     for (key, previous) in written.iter().rev() {
         match previous {
             Some(value) => {
-                if let Err(e) = fs::write(proc_sys_path(key), format!("{value}\n")) {
+                if let Err(e) = write_sysctl_key(key, value) {
                     failures.push(format!("{key} 回滚失败: {e}"));
                 }
             }
@@ -2398,7 +2425,7 @@ pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, Stri
                     if matches!(name.to_str(), Some("all" | "default" | "lo")) {
                         continue;
                     }
-                    if let Err(e) = fs::write(entry.path().join("accept_ra"), b"2\n") {
+                    if let Err(e) = crate::root_daemon::write_proc_sys(&entry.path().join("accept_ra"), b"2\n") {
                         notes.push(format!(
                             "接口 {} accept_ra=2 写入失败: {e}",
                             name.to_string_lossy()
@@ -2407,7 +2434,7 @@ pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, Stri
                 }
             }
         }
-        match fs::write(proc_sys_path(key), format!("{value}\n")) {
+        match write_sysctl_key(key, value) {
             Ok(()) => {
                 written.push((key.clone(), runtime.get(key).cloned()));
                 applied_params.insert(key.clone(), value.clone());
@@ -2434,7 +2461,7 @@ pub async fn apply_tune(req: TuneApplyRequest) -> Result<serde_json::Value, Stri
     }
     if fatal.is_none() {
         for (key, value) in &cutover_writes {
-            match fs::write(proc_sys_path(key), format!("{value}\n")) {
+            match write_sysctl_key(key, value) {
                 Ok(()) => written.push((key.clone(), runtime.get(key).cloned())),
                 Err(e) => {
                     fatal = Some(format!("切档恢复 {key}: {e}"));
@@ -2683,7 +2710,7 @@ pub async fn restore_tune() -> Result<serde_json::Value, String> {
             docker_guard.push(format!("{key} 保持 1（检测到 Docker）"));
             continue;
         }
-        match fs::write(proc_sys_path(key), format!("{value}\n")) {
+        match write_sysctl_key(key, value) {
             Ok(()) => {
                 restored += 1;
                 match source {
@@ -2964,7 +2991,7 @@ fn ensure_per_interface_accept_ra() {
         if numeric_value_eq(&current, 2) {
             continue;
         }
-        if let Err(e) = fs::write(&path, b"2\n") {
+        if let Err(e) = crate::root_daemon::write_proc_sys(&path, b"2\n") {
             warn!(
                 interface = %name.to_string_lossy(),
                 error = %e,
@@ -3205,7 +3232,7 @@ pub fn reapply_persisted_tune_on_startup() {
             ensure_per_interface_accept_ra();
             per_interface_done = true;
         }
-        match fs::write(proc_sys_path(key), format!("{value}\n")) {
+        match write_sysctl_key(key, value) {
             Ok(()) => written += 1,
             Err(e) => {
                 failures += 1;

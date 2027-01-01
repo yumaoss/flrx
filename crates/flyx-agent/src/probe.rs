@@ -247,7 +247,54 @@ pub async fn traceroute(req: TracerouteRequest) -> serde_json::Value {
         }
     };
 
+    if !crate::privs::has_cap_mask(crate::privs::MASK_NET_RAW)
+        && crate::root_daemon::socket_available()
+    {
+        let out = match timeout(
+            Duration::from_secs(22),
+            crate::root_daemon::probe_traceroute_via_daemon(target_ip, max_hops),
+        )
+        .await
+        {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => {
+                let msg = e.to_string();
+                let err = if msg.contains("超时") {
+                    "traceroute 超时".to_string()
+                } else {
+                    msg
+                };
+                return json!({ "success": false, "ip": ip, "hops": [], "route": "", "error": err });
+            }
+            Err(_) => {
+                return json!({ "success": false, "ip": ip, "hops": [], "route": "", "error": "traceroute 超时" });
+            }
+        };
+        return traceroute_result_json(
+            ip,
+            &out.stdout,
+            &out.stderr,
+            out.success(),
+            match out.exit_code {
+                Some(c) => format!("traceroute exited with code {c}"),
+                None => "traceroute exited with signal".to_string(),
+            },
+        );
+    }
+
     let tool = if has_traceroute_bin() { "traceroute" } else { "tracepath" };
+    if tool == "traceroute" && !crate::privs::has_cap_mask(crate::privs::MASK_NET_RAW) {
+        return json!({
+            "success": false,
+            "ip": ip,
+            "hops": [],
+            "route": "",
+            "error": format!(
+                "root daemon 不可用（{}），agent 无 CAP_NET_RAW，无法执行 traceroute；请检查 flyx-agent-rootd.service",
+                crate::root_daemon::ROOT_DAEMON_SOCKET
+            )
+        });
+    }
     // traceroute receives ICMP replies on a raw socket (NET_RAW);
     // tracepath is unprivileged (UDP + IP_RECVERR) and gets nothing.
     let mask = if tool == "traceroute" {
@@ -268,35 +315,51 @@ pub async fn traceroute(req: TracerouteRequest) -> serde_json::Value {
 
     match timeout(Duration::from_secs(20), cmd.output()).await {
         Ok(Ok(out)) => {
-            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let hops: Vec<serde_json::Value> = stdout
-                .lines()
-                .filter_map(|line| {
-                    let t = line.trim();
-                    let first = t.split_whitespace().next()?;
-                    let hop_num = first.trim_end_matches(':').parse::<i32>().ok()?;
-                    let hop_ip = t
-                        .split_whitespace()
-                        .skip(1)
-                        .find(|tok| tok.parse::<IpAddr>().is_ok())
-                        .unwrap_or("*")
-                        .to_string();
-                    Some(json!({ "hop": hop_num, "ip": hop_ip, "raw": t }))
-                })
-                .collect();
-            let ok = out.status.success() || !hops.is_empty();
-            json!({
-                "success": ok,
-                "ip": ip,
-                "hops": hops,
-                "raw": stdout,
-                "error": if ok { String::new() } else if !stderr.is_empty() { stderr } else { format!("traceroute exited with {}", out.status) }
-            })
+            traceroute_result_json(
+                ip,
+                &stdout,
+                &stderr,
+                out.status.success(),
+                format!("traceroute exited with {}", out.status),
+            )
         }
         Ok(Err(e)) => json!({ "success": false, "ip": ip, "hops": [], "error": e.to_string() }),
         Err(_) => json!({ "success": false, "ip": ip, "hops": [], "error": "traceroute 超时" }),
     }
+}
+
+fn traceroute_result_json(
+    ip: &str,
+    stdout: &str,
+    stderr: &str,
+    exit_ok: bool,
+    exit_desc: String,
+) -> serde_json::Value {
+    let hops: Vec<serde_json::Value> = stdout
+        .lines()
+        .filter_map(|line| {
+            let t = line.trim();
+            let first = t.split_whitespace().next()?;
+            let hop_num = first.trim_end_matches(':').parse::<i32>().ok()?;
+            let hop_ip = t
+                .split_whitespace()
+                .skip(1)
+                .find(|tok| tok.parse::<IpAddr>().is_ok())
+                .unwrap_or("*")
+                .to_string();
+            Some(json!({ "hop": hop_num, "ip": hop_ip, "raw": t }))
+        })
+        .collect();
+    let ok = exit_ok || !hops.is_empty();
+    json!({
+        "success": ok,
+        "ip": ip,
+        "hops": hops,
+        "raw": stdout,
+        "error": if ok { String::new() } else if !stderr.is_empty() { stderr.trim().to_string() } else { exit_desc }
+    })
 }
 
 pub async fn service_monitor_check(req: ServiceCheckRequest) -> serde_json::Value {
@@ -329,29 +392,61 @@ pub async fn service_monitor_check(req: ServiceCheckRequest) -> serde_json::Valu
                 match resolve_validated(target, 0, req.allow_private, None).await {
                     Err(reason) => (false, reason),
                     Ok(addr) => {
-                        let mut cmd = match crate::privs::helper_tokio(
-                            "ping",
-                            crate::privs::MASK_NET_RAW,
-                        ) {
-                            Ok(c) => c,
-                            Err(e) => {
+                        if !crate::privs::has_cap_mask(crate::privs::MASK_NET_RAW) {
+                            if !crate::root_daemon::socket_available() {
                                 return json!({
                                     "serviceId": req.service_id,
                                     "success": false,
                                     "latencyMs": 0,
-                                    "errorMessage": e.to_string()
+                                    "errorMessage": format!(
+                                        "root daemon 不可用（{}），agent 无 CAP_NET_RAW，无法执行 ICMP 探测",
+                                        crate::root_daemon::ROOT_DAEMON_SOCKET
+                                    )
                                 });
                             }
-                        };
-                        let wait_secs = ((timeout_ms + 999) / 1000).clamp(1, 60);
-                        cmd.args(ping_args(addr.ip(), wait_secs)).kill_on_drop(true);
-                        let out =
-                            timeout(Duration::from_millis(timeout_ms + 1000), cmd.output()).await;
-                        match out {
-                            Ok(Ok(o)) if o.status.success() => (true, String::new()),
-                            Ok(Ok(_)) => (false, "ICMP 无响应".to_string()),
-                            Ok(Err(e)) => (false, e.to_string()),
-                            Err(_) => (false, "ICMP 超时".to_string()),
+                            let res = timeout(
+                                Duration::from_millis(timeout_ms.saturating_add(4000)),
+                                crate::root_daemon::probe_ping_via_daemon(addr.ip(), timeout_ms),
+                            )
+                            .await;
+                            match res {
+                                Ok(Ok(o)) if o.success() => (true, String::new()),
+                                Ok(Ok(_)) => (false, "ICMP 无响应".to_string()),
+                                Ok(Err(e)) => {
+                                    let msg = e.to_string();
+                                    if msg.contains("超时") {
+                                        (false, "ICMP 超时".to_string())
+                                    } else {
+                                        (false, msg)
+                                    }
+                                }
+                                Err(_) => (false, "ICMP 超时".to_string()),
+                            }
+                        } else {
+                            let mut cmd = match crate::privs::helper_tokio(
+                                "ping",
+                                crate::privs::MASK_NET_RAW,
+                            ) {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    return json!({
+                                        "serviceId": req.service_id,
+                                        "success": false,
+                                        "latencyMs": 0,
+                                        "errorMessage": e.to_string()
+                                    });
+                                }
+                            };
+                            let wait_secs = ((timeout_ms + 999) / 1000).clamp(1, 60);
+                            cmd.args(ping_args(addr.ip(), wait_secs)).kill_on_drop(true);
+                            let out =
+                                timeout(Duration::from_millis(timeout_ms + 1000), cmd.output()).await;
+                            match out {
+                                Ok(Ok(o)) if o.status.success() => (true, String::new()),
+                                Ok(Ok(_)) => (false, "ICMP 无响应".to_string()),
+                                Ok(Err(e)) => (false, e.to_string()),
+                                Err(_) => (false, "ICMP 超时".to_string()),
+                            }
                         }
                     }
                 }
@@ -475,7 +570,7 @@ async fn resolve_validated(
 
 /// External-tool arguments: always a validated IP literal plus an
 /// explicit address-family flag, never a hostname (M22).
-fn ping_args(ip: IpAddr, timeout_secs: u64) -> Vec<String> {
+pub(crate) fn ping_args(ip: IpAddr, timeout_secs: u64) -> Vec<String> {
     vec![
         if ip.is_ipv6() { "-6" } else { "-4" }.to_string(),
         "-c".into(),
@@ -487,7 +582,7 @@ fn ping_args(ip: IpAddr, timeout_secs: u64) -> Vec<String> {
     ]
 }
 
-fn traceroute_args(ip: IpAddr, max_hops: usize, is_traceroute: bool) -> Vec<String> {
+pub(crate) fn traceroute_args(ip: IpAddr, max_hops: usize, is_traceroute: bool) -> Vec<String> {
     let mut args = vec![
         if ip.is_ipv6() { "-6" } else { "-4" }.to_string(),
         "-n".into(),
