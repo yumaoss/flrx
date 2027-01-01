@@ -49,6 +49,17 @@ fn main() {
         }
         return;
     }
+    // Early-boot firewall restore runs this same root-owned binary to
+    // validate the agent-writable nft fragment against the FLYX-table
+    // allowlist before invoking nft. Dispatch before normal-agent
+    // setup/guards; the mode itself requires euid 0.
+    if root_daemon::is_early_apply_invocation() {
+        if let Err(e) = root_daemon::run_early_apply() {
+            eprintln!("flyx-fw-early: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // The root daemon binary is the same executable; its normal-agent
     // entrypoint must never run as root or from the daemon path. Only
     // the explicit --flyx-root-daemon flag above may run privileged.

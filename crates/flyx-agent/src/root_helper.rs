@@ -298,7 +298,7 @@ pub(crate) fn execute_root_op(
     }
 }
 
-fn normalize_abs_path(s: &str) -> Option<String> {
+pub(crate) fn normalize_abs_path(s: &str) -> Option<String> {
     if s.len() > 4096 || !s.starts_with('/') || s.chars().any(|c| c.is_control()) {
         return None;
     }
@@ -322,7 +322,7 @@ fn normalize_abs_path(s: &str) -> Option<String> {
 /// Data directories declared by the root-owned agent unit
 /// (`ReadWritePaths=`). Used to pin kernel/persist/staged paths to the
 /// configured data dir rather than trusting an agent-supplied path.
-fn trusted_data_roots() -> Vec<PathBuf> {
+pub(crate) fn trusted_data_roots() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     let unit_path = "/etc/systemd/system/flyx-agent.service";
     let unit_ok = std::fs::symlink_metadata(unit_path)

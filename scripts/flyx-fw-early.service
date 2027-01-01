@@ -25,11 +25,14 @@ Type=oneshot
 # nothing Requires this unit, and the agent restore + panel
 # reconcile are the backstop. The previous `|| echo` form
 # exited 0 on failure and hid a fail-open boot window.
-ExecStart=/bin/sh -c 'if ! command -v nft >/dev/null 2>&1; then echo "flyx-fw-early: nft unavailable, early firewall restore NOT applied" >&2; exit 1; fi; exec nft -f /var/lib/flyx-agent/firewall-early.nft'
+ExecStart=/usr/local/lib/flyx/flyx-agent-rootd --flyx-early-apply /var/lib/flyx-agent/firewall-early.nft
 RemainAfterExit=yes
 # Least-privilege early-boot sandbox: the fragment is agent-owned
 # (mode 0600), so reading it needs DAC override/read-search, and nft
 # needs NET_ADMIN; nothing else. No shell escalation / host writes.
+# ExecStart uses the root daemon binary's early-apply mode, which
+# validates the fragment against the same FLYX-table nft allowlist as
+# the runtime daemon RPC before feeding it to nft on stdin.
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
 NoNewPrivileges=yes
 ProtectSystem=strict

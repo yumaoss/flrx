@@ -4990,12 +4990,14 @@ Match User backup
         let fragment = std::fs::read_to_string(dir.join("firewall-early.nft")).unwrap();
         assert!(fragment.contains("tcp dport 443 accept"), "{fragment}");
         assert!(!fragment.contains("40001"), "{fragment}");
+        crate::root_daemon::validate_nft_script(&fragment).unwrap();
         // Disabled plan: fragment becomes the delete script.
         let mut disabled = enabled_plan(52021, false);
         disabled.config.enabled = false;
         persist_state(&state_path, &PersistedFirewallState { confirmed_plan: Some(disabled) }).unwrap();
         let fragment = std::fs::read_to_string(dir.join("firewall-early.nft")).unwrap();
         assert!(fragment.contains("delete table inet flyx_fw"), "{fragment}");
+        crate::root_daemon::validate_nft_script(&fragment).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

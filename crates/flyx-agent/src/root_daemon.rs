@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -35,6 +35,7 @@ use crate::root_helper::{Caller, KernelExecRequest, RootOp};
 
 pub const ROOT_DAEMON_PATH: &str = "/usr/local/lib/flyx/flyx-agent-rootd";
 pub const ROOT_DAEMON_FLAG: &str = "--flyx-root-daemon";
+pub const EARLY_APPLY_FLAG: &str = "--flyx-early-apply";
 pub const ROOT_DAEMON_DIR: &str = "/run/flyx-agent-rootd";
 pub const ROOT_DAEMON_SOCKET: &str = "/run/flyx-agent-rootd/helper.sock";
 
@@ -60,6 +61,83 @@ pub fn is_daemon_invocation() -> bool {
         .nth(1)
         .map(|a| a == std::ffi::OsStr::new(ROOT_DAEMON_FLAG))
         .unwrap_or(false)
+}
+
+pub fn is_early_apply_invocation() -> bool {
+    std::env::args_os()
+        .nth(1)
+        .map(|a| a == std::ffi::OsStr::new(EARLY_APPLY_FLAG))
+        .unwrap_or(false)
+}
+
+fn early_fragment_path_for_roots(path: &str, roots: &[std::path::PathBuf]) -> Option<String> {
+    let norm = crate::root_helper::normalize_abs_path(path)?;
+    let allowed = roots.iter().any(|root| {
+        crate::root_helper::normalize_abs_path(
+            &root.join("firewall-early.nft").to_string_lossy(),
+        )
+        .as_deref()
+            == Some(norm.as_str())
+    });
+    allowed.then_some(norm)
+}
+
+/// Early-boot nft fragment applier: `flyx-fw-early.service` runs this
+/// as root before network-pre. The fragment lives in the agent-writable
+/// data dir, so it must pass the same FLYX-table script allowlist as
+/// the daemon's runtime nft RPC before being handed to `nft -f -`.
+pub(crate) fn run_early_apply() -> Result<()> {
+    if unsafe { libc::geteuid() } != 0 {
+        bail!("early firewall apply 仅允许 root 运行");
+    }
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    if args.len() != 1 {
+        bail!("early firewall apply 参数错误");
+    }
+    let roots = crate::root_helper::trusted_data_roots();
+    let path = early_fragment_path_for_roots(&args[0], &roots)
+        .ok_or_else(|| anyhow!("early firewall 片段路径不在受信任数据目录"))?;
+    let meta = std::fs::symlink_metadata(&path)
+        .with_context(|| format!("检查 early firewall 片段失败: {path}"))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        bail!("early firewall 片段不是普通文件或为符号链接");
+    }
+    if meta.len() == 0 || meta.len() > MAX_NFT_SCRIPT_BYTES as u64 {
+        bail!("early firewall 片段大小非法");
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .with_context(|| format!("打开 early firewall 片段失败: {path}"))?;
+    let fmeta = file.metadata()?;
+    if !fmeta.is_file() || fmeta.len() == 0 || fmeta.len() > MAX_NFT_SCRIPT_BYTES as u64 {
+        bail!("early firewall 片段属性非法");
+    }
+    let mut script = String::new();
+    Read::by_ref(&mut file)
+        .take(MAX_NFT_SCRIPT_BYTES as u64 + 1)
+        .read_to_string(&mut script)
+        .context("读取 early firewall 片段失败")?;
+    if script.len() as u64 > MAX_NFT_SCRIPT_BYTES as u64 {
+        bail!("early firewall 片段过大");
+    }
+    validate_nft_script(&script)?;
+    let Some(mut cmd) = crate::privs::helper_std("nft", crate::privs::MASK_NET_ADMIN) else {
+        bail!("找不到受信任的 nft 可执行文件");
+    };
+    cmd.args(["-f", "-"]).stdin(Stdio::piped());
+    let mut child = cmd.spawn().context("启动 nft 失败")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(script.as_bytes())
+            .context("向 nft 写入 early firewall 脚本失败")?;
+    }
+    let status = child.wait().context("等待 nft 失败")?;
+    if !status.success() {
+        bail!("nft 应用 early firewall 脚本失败: {status}");
+    }
+    Ok(())
 }
 
 pub fn socket_available() -> bool {
@@ -1800,6 +1878,35 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn early_fragment_path_must_match_trusted_data_root() {
+        let roots = vec![
+            std::path::PathBuf::from("/var/lib/flyx-agent"),
+            std::path::PathBuf::from("/srv/flyx"),
+        ];
+        assert_eq!(
+            early_fragment_path_for_roots("/var/lib/flyx-agent/firewall-early.nft", &roots)
+                .as_deref(),
+            Some("/var/lib/flyx-agent/firewall-early.nft")
+        );
+        assert_eq!(
+            early_fragment_path_for_roots("/srv/flyx/firewall-early.nft", &roots).as_deref(),
+            Some("/srv/flyx/firewall-early.nft")
+        );
+        for bad in [
+            "/var/lib/flyx-agent/other.nft",
+            "/var/lib/flyx-agent/../etc/evil.nft",
+            "/etc/flyx-agent/firewall-early.nft",
+            "relative/firewall-early.nft",
+            "/var/lib/flyx-agent/firewall-early.nft/",
+        ] {
+            assert!(
+                early_fragment_path_for_roots(bad, &roots).is_none(),
+                "accepted {bad}"
+            );
+        }
     }
 
     #[test]
