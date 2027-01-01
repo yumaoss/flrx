@@ -26,6 +26,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const AGENT_BIN_PATH: &str = "/usr/local/bin/flyx-agent";
+const AGENT_BAK_PATH: &str = "/usr/local/bin/flyx-agent.bak";
+const AGENT_BAK_SIDECAR_PATH: &str = "/usr/local/bin/flyx-agent.bak.sha256";
 const AGENT_SERVICE: &str = "flyx-agent.service";
 const MAX_STAGED_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_CHECKSUMS_BYTES: u64 = 1024 * 1024;
@@ -785,14 +787,142 @@ fn run_systemd_op(op: RootOp, prefix: &str, args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Validate ownership/type/size of a root-owned rollback artifact.
+/// Agent-writable staged files must never be accepted for rollback.
+fn validate_root_owned_regular(
+    uid: u32,
+    is_file: bool,
+    is_symlink: bool,
+    size: u64,
+    max_bytes: u64,
+    what: &str,
+) -> Result<()> {
+    if is_symlink || !is_file {
+        bail!("{what} 不是普通文件或为符号链接");
+    }
+    if uid != 0 {
+        bail!("{what} 必须由 root 所有");
+    }
+    if size == 0 || size > max_bytes {
+        bail!("{what} 大小非法");
+    }
+    Ok(())
+}
+
+fn parse_root_backup_sidecar_hash(text: &str) -> Result<String> {
+    let first = text
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .next()
+        .unwrap_or("");
+    if first.len() != 64 || !first.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("rollback 备份哈希侧车格式非法");
+    }
+    Ok(first.to_ascii_lowercase())
+}
+
+fn sha256_open_file(file: &mut std::fs::File) -> Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = file.read(&mut buf).context("读取 rollback 备份失败")?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > MAX_STAGED_BYTES {
+            bail!("rollback 备份过大");
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Open the root-owned `/usr/local/bin/flyx-agent.bak` and its root-owned
+/// hash sidecar, verify they agree, and return the rewound backup stream
+/// plus its SHA-256. The agent-controlled staged file is never consulted
+/// for rollback mode.
+fn open_root_owned_rollback_backup() -> Result<(std::fs::File, String)> {
+    let meta = std::fs::symlink_metadata(AGENT_BAK_PATH)
+        .with_context(|| format!("缺少 rollback 备份 {AGENT_BAK_PATH}"))?;
+    validate_root_owned_regular(
+        meta.uid(),
+        meta.is_file(),
+        meta.file_type().is_symlink(),
+        meta.size(),
+        MAX_STAGED_BYTES,
+        "rollback 备份",
+    )?;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(AGENT_BAK_PATH)
+        .with_context(|| format!("打开 rollback 备份失败: {AGENT_BAK_PATH}"))?;
+    let fm = file.metadata()?;
+    validate_root_owned_regular(
+        fm.uid(),
+        fm.is_file(),
+        false,
+        fm.size(),
+        MAX_STAGED_BYTES,
+        "rollback 备份",
+    )?;
+    let actual = sha256_open_file(&mut file)?;
+
+    let smeta = std::fs::symlink_metadata(AGENT_BAK_SIDECAR_PATH)
+        .with_context(|| format!("缺少 rollback 备份哈希侧车 {AGENT_BAK_SIDECAR_PATH}"))?;
+    validate_root_owned_regular(
+        smeta.uid(),
+        smeta.is_file(),
+        smeta.file_type().is_symlink(),
+        smeta.size(),
+        4096,
+        "rollback 备份哈希侧车",
+    )?;
+    let mut sidecar = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(AGENT_BAK_SIDECAR_PATH)
+        .with_context(|| format!("打开 rollback 备份哈希侧车失败: {AGENT_BAK_SIDECAR_PATH}"))?;
+    let mut sidecar_bytes = Vec::new();
+    Read::by_ref(&mut sidecar)
+        .take(4097)
+        .read_to_end(&mut sidecar_bytes)
+        .context("读取 rollback 备份哈希侧车失败")?;
+    if sidecar_bytes.is_empty() || sidecar_bytes.len() > 4096 {
+        bail!("rollback 备份哈希侧车大小非法");
+    }
+    let sidecar_text = std::str::from_utf8(&sidecar_bytes)
+        .map_err(|_| anyhow!("rollback 备份哈希侧车不是 UTF-8"))?;
+    let expected = parse_root_backup_sidecar_hash(sidecar_text)?;
+    if actual != expected {
+        bail!(
+            "rollback 备份哈希与 root 所有侧车不符（期望 {expected}，实际 {actual}），拒绝回退"
+        );
+    }
+    file.seek(SeekFrom::Start(0))
+        .context("重置 rollback 备份读取位置失败")?;
+    Ok((file, actual))
+}
+
 fn run_persist_kind(prefix: &str, args: &[String], caller: Caller) -> Result<()> {
     let kind = match args.get(3).map(String::as_str) {
         None => "",
-        // Explicit operator rollback: also restore the root daemon copy
-        // from its root-owned .bak so the privileged pair stays paired.
+        // Explicit operator rollback: restore both halves only from the
+        // root-owned backup pair, never from an agent-writable staged file.
         Some("rollback") => "rollback",
         Some(_) => bail!("persist 更新模式非法"),
     };
+    if kind == "rollback" {
+        let (source, expected) = open_root_owned_rollback_backup()?;
+        if args[2] != expected {
+            bail!("persist rollback 期望哈希与 root 所有备份不一致，拒绝回退");
+        }
+        return run_persist_stream(prefix, &args[1], &expected, source, kind);
+    }
     let staged = open_persist_staged(&args[0], caller)?;
     run_persist_stream(prefix, &args[1], &args[2], staged, kind)
 }
@@ -1298,6 +1428,29 @@ mod tests {
                 validate_root_op_args(RootOp::Watchdog, "flyx-upgrade-watchdog", &args, c).is_err(),
                 "accepted bad watchdog arg {bad}"
             );
+        }
+    }
+
+    #[test]
+    fn root_rollback_backup_ownership_and_sidecar_rules() {
+        assert!(validate_root_owned_regular(0, true, false, 10, 100, "backup").is_ok());
+        assert!(validate_root_owned_regular(1000, true, false, 10, 100, "backup").is_err());
+        assert!(validate_root_owned_regular(0, true, true, 10, 100, "backup").is_err());
+        assert!(validate_root_owned_regular(0, false, false, 10, 100, "backup").is_err());
+        assert!(validate_root_owned_regular(0, true, false, 0, 100, "backup").is_err());
+        assert!(validate_root_owned_regular(0, true, false, 101, 100, "backup").is_err());
+
+        let hash = "a".repeat(64);
+        let sidecar = format!("{hash}  flyx-agent.bak\n# flyx-agent version 4.3.40\n");
+        assert_eq!(parse_root_backup_sidecar_hash(&sidecar).unwrap(), hash);
+        let upper = format!("{}  flyx-agent.bak\n", hash.to_ascii_uppercase());
+        assert_eq!(parse_root_backup_sidecar_hash(&upper).unwrap(), hash);
+        for bad in [
+            String::new(),
+            "abc  flyx-agent.bak".to_string(),
+            format!("{}g  flyx-agent.bak", "a".repeat(63)),
+        ] {
+            assert!(parse_root_backup_sidecar_hash(&bad).is_err(), "accepted {bad:?}");
         }
     }
 

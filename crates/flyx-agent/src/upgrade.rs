@@ -1026,6 +1026,48 @@ fn verify_bak_sidecar(bak: &Path) -> Result<Option<String>> {
     Ok(version)
 }
 
+/// Rollback may only install a backup produced by the root persistence
+/// path and owned by root, never an agent-writable staged `.bak`.
+fn validate_rollback_backup_owner(
+    uid: u32,
+    is_file: bool,
+    is_symlink: bool,
+    what: &str,
+) -> Result<()> {
+    if is_symlink || !is_file {
+        bail!("{what} 不是普通文件或为符号链接，拒绝回退");
+    }
+    if uid != 0 {
+        bail!("{what} 必须由 root 所有，拒绝回退");
+    }
+    Ok(())
+}
+
+fn verify_root_owned_bak_sidecar(bak: &Path) -> Result<Option<String>> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::symlink_metadata(bak)
+        .with_context(|| format!("检查回退备份失败: {}", bak.display()))?;
+    validate_rollback_backup_owner(
+        meta.uid(),
+        meta.is_file(),
+        meta.file_type().is_symlink(),
+        "回退备份",
+    )?;
+    let sidecar = bak_sidecar_path(bak);
+    let smeta = std::fs::symlink_metadata(&sidecar)
+        .with_context(|| format!("回退备份缺少 root 所有的哈希侧车: {}", sidecar.display()))?;
+    validate_rollback_backup_owner(
+        smeta.uid(),
+        smeta.is_file(),
+        smeta.file_type().is_symlink(),
+        "回退备份哈希侧车",
+    )?;
+    if smeta.size() == 0 || smeta.size() > 4096 {
+        bail!("回退备份哈希侧车大小非法: {}", sidecar.display());
+    }
+    verify_bak_sidecar(bak)
+}
+
 fn bak_path(exe: &Path) -> PathBuf {
     let mut name = exe
         .file_name()
@@ -1234,6 +1276,13 @@ pub(crate) const WATCHDOG_SCRIPT: &str = r#"
 mode="$1"; unit="$2"; target="$3"; bak="$4"; pid="$5"; shift 5
 restore_file() {
   [ -f "$bak" ] && [ ! -L "$bak" ] || return 1
+  # Root persistent rollback may only restore root-owned backup and
+  # sidecar; staged-systemd runs as the agent user and keeps its own.
+  if [ "$mode" = "systemd" ]; then
+    [ "$(stat -c %u "$bak" 2>/dev/null)" = "0" ] || return 1
+    [ -f "$bak.sha256" ] && [ ! -L "$bak.sha256" ] || return 1
+    [ "$(stat -c %u "$bak.sha256" 2>/dev/null)" = "0" ] || return 1
+  fi
   # Verify the hash sidecar recorded at backup time when present;
   # a corrupted/tampered .bak must not be restored and executed.
   if [ -f "$bak.sha256" ]; then
@@ -1265,6 +1314,7 @@ restore_one() {
   dest="$1"; owner="$2"; group="$3"; mode="$4"
   ubak="$dest.bak"
   [ -f "$ubak" ] && [ ! -L "$ubak" ] || return 0
+  [ "$(stat -c %u "$ubak" 2>/dev/null)" = "0" ] || return 1
   if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
     return 0
   fi
@@ -1455,9 +1505,14 @@ elif [ "$update_kind" = "rollback" ]; then
   update_mode=0700
   update_dir=$(dirname "$update_dest")
   [ -d "$update_dir" ] && [ ! -L "$update_dir" ] || { rm -f "$tmp"; exit 18; }
-  if [ -f "$update_dest" ] && [ -f "$update_dest.bak" ]; then
+  if [ -f "$update_dest" ]; then
+    # A paired rollback must restore both halves: refuse to leave the
+    # new root daemon next to the restored agent if its backup is
+    # missing or not root-owned.
+    [ -f "$update_dest.bak" ] || { rm -f "$tmp"; exit 18; }
     [ ! -L "$update_dest" ] || { rm -f "$tmp"; exit 18; }
     [ ! -L "$update_dest.bak" ] || { rm -f "$tmp"; exit 18; }
+    [ "$(stat -c %u "$update_dest.bak" 2>/dev/null)" = "0" ] || { rm -f "$tmp"; exit 18; }
     update_src_hash=$(sha256sum "$update_dest.bak" 2>/dev/null | awk '{print $1}')
     # The paired root daemon backup must match the backup main binary
     # being installed; otherwise roll back nothing rather than leave
@@ -2129,37 +2184,31 @@ fn install_binary_file(
     }
 }
 
-/// Roll back to `<exe>.bak` (or the staged backup), swapping current
-/// and backup so a second rollback toggles back.
+/// Roll back to the root-owned persisted `<install-target>.bak`,
+/// swapping current and backup so a second rollback toggles back.
 pub async fn rollback_agent() -> Result<UpgradeOutcome> {
     let exe = normalize_exe_path(&std::env::current_exe().context("无法确定当前 agent 二进制路径")?);
-    let exe_name = exe
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "flyx-agent".into());
-    let bak = bak_path(&exe);
-    let staged_bak = staging_dir().join(format!("{exe_name}.bak"));
-    let backup_path = if bak.is_file() {
-        bak.clone()
-    } else if staged_bak.is_file() {
-        staged_bak
-    } else {
-        bail!(
-            "没有可回退的备份二进制（{} 不存在），请先升级一次或手动恢复",
-            bak.display()
-        );
+    let staging = staging_dir();
+    let Some(backup_path) = persist_target(&exe, &staging).map(|t| bak_path(&t)) else {
+        bail!("无法确定 root 持久化备份路径，拒绝回退");
     };
+    if !backup_path.is_file() {
+        bail!(
+            "没有可回退的 root 持久化备份二进制（{} 不存在），请先完成一次持久化升级或手动恢复",
+            backup_path.display()
+        );
+    }
+    // Hash-verify against the root-owned sidecar recorded at backup time;
+    // agent-writable staged `.bak`/sidecar files are never trusted.
+    let recorded_version = verify_root_owned_bak_sidecar(&backup_path)?;
     validate_elf_file_for_host(&backup_path)
         .map_err(|e| anyhow!("备份二进制校验失败，拒绝回退：{e}"))?;
-    // Hash-verify against the sidecar recorded at backup time; the
-    // recorded version is then also smoke-test matched below.
-    let recorded_version = verify_bak_sidecar(&backup_path)?;
     // Copy the backup aside first (streamed): the install path
     // overwrites `.bak` with the current binary, which must not
     // destroy the rollback source before it is installed.
     let candidate = stage_copy(
         &backup_path,
-        &staging_dir(),
+        &staging,
         ".rollback-candidate-",
         MAX_BACKUP_BYTES,
     )
@@ -2592,6 +2641,8 @@ mod tests {
         assert!(PERSIST_SCRIPT.contains("elif [ \"$update_kind\" = \"rollback\" ]"));
         assert!(PERSIST_SCRIPT.contains("update_src_hash=$(sha256sum \"$update_dest.bak\""));
         assert!(PERSIST_SCRIPT.contains("[ \"$update_src_hash\" = \"$expected\" ]"));
+        assert!(PERSIST_SCRIPT.contains("[ -f \"$update_dest.bak\" ] || { rm -f \"$tmp\"; exit 18; }"));
+        assert!(PERSIST_SCRIPT.contains("stat -c %u \"$update_dest.bak\""));
     }
 
     #[test]
@@ -2682,10 +2733,35 @@ mod tests {
         // Systemd-mode rollback restores the root daemon copy from its
         // .bak as well.
         assert!(WATCHDOG_SCRIPT.contains("restore_update_dest"));
+        assert!(WATCHDOG_SCRIPT.contains("stat -c %u \"$bak\""));
+        assert!(WATCHDOG_SCRIPT.contains("stat -c %u \"$ubak\""));
         assert!(WATCHDOG_SCRIPT.contains("/usr/local/lib/flyx/flyx-agent-rootd"));
         assert!(WATCHDOG_SCRIPT.contains("root root 700"));
         assert!(!WATCHDOG_SCRIPT.contains("flyx-agent-helper"));
         assert!(WATCHDOG_SCRIPT.contains("[ \"$mode\" = \"systemd\" ]"));
+    }
+
+    #[test]
+    fn rollback_backup_owner_and_path_rules() {
+        assert!(validate_rollback_backup_owner(0, true, false, "回退备份").is_ok());
+        assert!(validate_rollback_backup_owner(1000, true, false, "回退备份").is_err());
+        assert!(validate_rollback_backup_owner(0, true, true, "回退备份").is_err());
+        assert!(validate_rollback_backup_owner(0, false, false, "回退备份").is_err());
+
+        let staging = Path::new("/var/lib/flyx-agent/upgrade");
+        assert_eq!(
+            persist_target(
+                Path::new("/var/lib/flyx-agent/upgrade/flyx-agent"),
+                staging
+            )
+            .map(|t| bak_path(&t)),
+            Some(PathBuf::from("/usr/local/bin/flyx-agent.bak"))
+        );
+        assert_eq!(
+            persist_target(Path::new("/usr/local/bin/flyx-agent"), staging)
+                .map(|t| bak_path(&t)),
+            Some(PathBuf::from("/usr/local/bin/flyx-agent.bak"))
+        );
     }
 
     #[test]
