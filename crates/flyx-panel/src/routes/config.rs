@@ -3928,7 +3928,14 @@ pub async fn backup_import(
                     }
                     let in_flow = f.get("inFlow").and_then(|v| v.as_i64()).unwrap_or(0);
                     let out_flow = f.get("outFlow").and_then(|v| v.as_i64()).unwrap_or(0);
-                    let status = f.get("status").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+                    // Only 0/1 are valid forward states; out-of-range values
+                    // fail closed to paused. Missing field (very old backup)
+                    // keeps the historical active default.
+                    let status = match f.get("status").and_then(|v| v.as_i64()) {
+                        Some(1) => 1,
+                        Some(_) => 0,
+                        None => 1,
+                    };
                     let paused_reason = if status == 1 {
                         ""
                     } else {

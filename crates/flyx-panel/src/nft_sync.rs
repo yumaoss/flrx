@@ -1277,6 +1277,81 @@ pub async fn sync_node_nft_forwards(state: &AppState, node_id: i64) -> Result<()
     }
 }
 
+/// Whether `forward_id` is currently open (status = 1) in the DB.
+/// `None` means the row is missing or the query failed.
+pub(crate) fn forward_status_open(conn: &Connection, forward_id: i64) -> Option<bool> {
+    conn.query_row(
+        "SELECT status FROM forward WHERE id = ?1",
+        params![forward_id],
+        |r| r.get::<_, i32>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .map(|status| status == 1)
+}
+
+/// Drive one port's agent block state to match the forward's *current*
+/// DB status, re-checking after every agent command. This closes the
+/// reset/resume vs manual-pause race: a pause that commits after the
+/// caller's snapshot, or while an unblock is in flight, would otherwise
+/// be undone by the stale unblock and leave the port reachable until
+/// the next sync/reconnect.
+///
+/// `initial_unblock` is the direction the caller intends. An unblock is
+/// only dispatched after the DB confirms the forward is open; if the DB
+/// cannot be read during an unblock, the port is left (or put back)
+/// blocked. Failures are returned to the caller; terminal non-convergence
+/// leaves the port blocked.
+pub async fn reconcile_forward_port_block(
+    state: &AppState,
+    forward_id: i64,
+    node_id: i64,
+    port: u16,
+    initial_unblock: bool,
+) -> Result<()> {
+    let db_open = |state: &AppState| -> Option<bool> {
+        state
+            .db
+            .get()
+            .ok()
+            .and_then(|conn| forward_status_open(&conn, forward_id))
+    };
+    let mut unblock = initial_unblock;
+    if unblock {
+        match db_open(state) {
+            Some(true) => {}
+            Some(false) => return Ok(()),
+            None => bail!("转发状态不可用，保持端口阻断"),
+        }
+    }
+    for _ in 0..3 {
+        set_forward_port_blocked(state, node_id, port, !unblock).await?;
+        match db_open(state) {
+            Some(open) if open == unblock => return Ok(()),
+            Some(open) => unblock = open,
+            None => {
+                if unblock {
+                    if let Err(e) = set_forward_port_blocked(state, node_id, port, true).await {
+                        warn!(
+                            forward_id,
+                            node_id,
+                            port,
+                            error = %e,
+                            "failed to restore port block after DB recheck failure"
+                        );
+                    }
+                    bail!("转发状态复检失败，已恢复端口阻断");
+                }
+                return Ok(());
+            }
+        }
+    }
+    // Concurrent state changes kept overtaking the command: fail closed.
+    let _ = set_forward_port_blocked(state, node_id, port, true).await;
+    bail!("转发端口阻断状态未能与数据库收敛")
+}
+
 /// Block/unblock a single port on a node.
 ///
 /// H3: this must serialize with `sync_node_nft_forwards` on the same
@@ -2155,6 +2230,23 @@ fn mark_block_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forward_status_open_reads_live_status() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE forward (id INTEGER PRIMARY KEY, status INTEGER NOT NULL DEFAULT 1);
+             INSERT INTO forward (id, status) VALUES (1, 1), (2, 0);",
+        )
+        .unwrap();
+        assert_eq!(forward_status_open(&conn, 1), Some(true));
+        assert_eq!(forward_status_open(&conn, 2), Some(false));
+        // Missing row and broken schema are both unknown (fail-safe callers
+        // keep the port blocked).
+        assert_eq!(forward_status_open(&conn, 3), None);
+        conn.execute_batch("DROP TABLE forward").unwrap();
+        assert_eq!(forward_status_open(&conn, 1), None);
+    }
 
     #[test]
     fn delta_normal_and_rollback() {

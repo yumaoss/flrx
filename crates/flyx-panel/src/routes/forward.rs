@@ -1,6 +1,6 @@
 use crate::kernel::render::inbound_port_occupancy;
 use crate::middleware::AuthUser;
-use crate::nft_sync::{collect_node_nft_counters, set_forward_port_blocked, sync_node_nft_forwards};
+use crate::nft_sync::{collect_node_nft_counters, reconcile_forward_port_block, sync_node_nft_forwards};
 use crate::routes::helpers::{
     compute_flow_limit_bytes, diagnosis_stream_error, err_code, err_msg, i64_field, i64_vec_field,
     ndjson_response, ok, ok_empty, parse_port_ranges, port_in_ranges, resolve_public_host_port,
@@ -18,6 +18,7 @@ use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use tokio::time::Duration;
+use tracing::warn;
 
 
 /// Well-known service ports a non-admin user may not claim as a forward
@@ -1336,7 +1337,7 @@ async fn toggle_forward_status(
             nodes_to_sync.insert(nid);
         }
         if state.ws.is_node_online(nid).await {
-            if let Err(e) = set_forward_port_blocked(state, nid, port, !active).await {
+            if let Err(e) = reconcile_forward_port_block(state, id, nid, port, active).await {
                 block_errs.push(format!("节点#{nid}: {e}"));
             }
         }
@@ -1898,7 +1899,7 @@ async fn batch_toggle_forwards(
     let mut ok_cnt = 0usize;
     let mut fail_cnt = 0usize;
     let mut nodes_to_sync: HashSet<i64> = HashSet::new();
-    let mut ports_to_unblock: Vec<(i64, u16)> = Vec::new();
+    let mut ports_to_unblock: Vec<(i64, i64, u16)> = Vec::new();
     {
         let Ok(mut conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
@@ -1969,7 +1970,7 @@ async fn batch_toggle_forwards(
                         if nid > 0 {
                             nodes_to_sync.insert(nid);
                             if active && p > 0 && p <= 65535 {
-                                ports_to_unblock.push((nid, p as u16));
+                                ports_to_unblock.push((id, nid, p as u16));
                             }
                         }
                     }
@@ -1987,9 +1988,11 @@ async fn batch_toggle_forwards(
     // On batch resume, also clear quota_blocked_ports so forwards
     // previously paused via single-pause or quota enforcement are
     // actually unblocked on the agent.
-    for (nid, port) in ports_to_unblock {
+    for (fid, nid, port) in ports_to_unblock {
         if state.ws.is_node_online(nid).await {
-            let _ = set_forward_port_blocked(state, nid, port, false).await;
+            if let Err(e) = reconcile_forward_port_block(state, fid, nid, port, true).await {
+                warn!(forward_id = fid, node_id = nid, port, error = %e, "batch resume: forward port unblock failed");
+            }
         }
     }
     let _ = sync_nodes_after_write(state, auth, nodes_to_sync).await;

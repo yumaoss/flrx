@@ -266,7 +266,17 @@ async fn build_v2_agent_request(
     req
 }
 
+type MockCommandHook = std::sync::Arc<dyn Fn(&WsCommand) + Send + Sync>;
+
 async fn connect_mock_agent(host: &str, secret: &str) -> MockAgent {
+    connect_mock_agent_with_hook(host, secret, None).await
+}
+
+async fn connect_mock_agent_with_hook(
+    host: &str,
+    secret: &str,
+    hook: Option<MockCommandHook>,
+) -> MockAgent {
     let ws_req = build_v2_agent_request(host, secret).await;
     let (ws_stream, _) = connect_async(ws_req).await.unwrap();
     let (mut ws_write, mut ws_read) = ws_stream.split();
@@ -306,6 +316,9 @@ async fn connect_mock_agent(host: &str, secret: &str) -> MockAgent {
                 continue;
             };
             commands_clone.lock().unwrap().push(cmd.clone());
+            if let Some(hook) = hook.as_ref() {
+                hook(&cmd);
+            }
             let resp = CommandResponse {
                 r#type: format!("{}Response", cmd.r#type),
                 success: true,
@@ -4292,4 +4305,431 @@ async fn subscription_credentials_encrypted_at_rest_and_backup_roundtrip() {
 
     let _ = sd_a.send(true);
     let _ = sd_b.send(true);
+}
+
+
+#[tokio::test]
+async fn forward_unblock_race_rechecks_db_after_agent_command() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let (host, client, shutdown_tx, pool) = spawn_test_server_with_pool().await;
+    let admin_tok = login_token(&client, &host, "admin_user", "admin_user").await;
+
+    let node = api_post(
+        &client,
+        &host,
+        "/api/v1/node/create",
+        Some(&admin_tok),
+        json!({"name": "race-node", "serverIp": "203.0.113.77", "port": "29500-29550"}),
+    )
+    .await;
+    assert_eq!(node["code"], 0);
+    let nid = node["data"]["id"].as_i64().unwrap();
+    let nodes = api_post(&client, &host, "/api/v1/node/list", Some(&admin_tok), json!({})).await;
+    let secret = nodes["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == nid)
+        .unwrap()["secret"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Simulate a concurrent manual pause landing while an unblock command
+    // is in flight: the hook flips DB to paused/manual before the agent
+    // replies to NftForwardSetBlocked(blocked=false).
+    let race_fid: Arc<Mutex<Option<i64>>> = Arc::new(Mutex::new(None));
+    let raced = Arc::new(AtomicBool::new(false));
+    let hook_fid = race_fid.clone();
+    let hook_raced = raced.clone();
+    let hook_pool = pool.clone();
+    let hook: MockCommandHook = Arc::new(move |cmd: &WsCommand| {
+        if cmd.r#type != "NftForwardSetBlocked"
+            || cmd.data.get("blocked").and_then(|v| v.as_bool()) != Some(false)
+        {
+            return;
+        }
+        if hook_raced.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let fid = hook_fid.lock().unwrap().expect("forward id set");
+        let conn = hook_pool.get().unwrap();
+        conn.execute(
+            "UPDATE forward SET status = 0, paused_reason = 'manual', updated_time = ?1 WHERE id = ?2",
+            rusqlite::params![Utc::now().timestamp_millis(), fid],
+        )
+        .unwrap();
+    });
+    let agent = connect_mock_agent_with_hook(&host, &secret, Some(hook)).await;
+
+    let tunnel = api_post(
+        &client,
+        &host,
+        "/api/v1/tunnel/create",
+        Some(&admin_tok),
+        json!({"name": "race-tunnel", "type": 1, "flow": 1, "inNodeId": [{"nodeId": nid}]}),
+    )
+    .await;
+    assert_eq!(tunnel["code"], 0, "{tunnel}");
+    let tid = tunnel["data"]["id"].as_i64().unwrap();
+    let fwd = api_post(
+        &client,
+        &host,
+        "/api/v1/forward/create",
+        Some(&admin_tok),
+        json!({"name": "race-fwd", "tunnelId": tid, "remoteAddr": "198.51.100.9:443"}),
+    )
+    .await;
+    assert_eq!(fwd["code"], 0, "{fwd}");
+    let (fid, port, admin_id): (i64, i64, i64) = {
+        let conn = pool.get().unwrap();
+        let fid: i64 = conn
+            .query_row(
+                "SELECT id FROM forward WHERE name = 'race-fwd'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let port: i64 = conn
+            .query_row(
+                "SELECT port FROM forward_port WHERE forward_id = ?1",
+                rusqlite::params![fid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let admin_id: i64 = conn
+            .query_row("SELECT id FROM \"user\" WHERE user = 'admin_user'", [], |r| r.get(0))
+            .unwrap();
+        (fid, port, admin_id)
+    };
+    *race_fid.lock().unwrap() = Some(fid);
+
+    let last_blocked = || -> Option<bool> {
+        agent
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|c| {
+                c.r#type == "NftForwardSetBlocked"
+                    && c.data.get("port").and_then(|v| v.as_i64()) == Some(port)
+            })
+            .and_then(|c| c.data.get("blocked").and_then(|v| v.as_bool()))
+    };
+    let assert_paused_manual_reblocked = || {
+        let conn = pool.get().unwrap();
+        let (status, reason): (i32, String) = conn
+            .query_row(
+                "SELECT status, paused_reason FROM forward WHERE id = ?1",
+                rusqlite::params![fid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, 0, "raced manual pause must survive");
+        assert_eq!(reason, "manual", "raced manual pause reason must survive");
+        drop(conn);
+        assert_eq!(
+            last_blocked(),
+            Some(true),
+            "stale unblock must be followed by a re-block; commands: {:?}",
+            agent
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.r#type == "NftForwardSetBlocked")
+                .map(|c| (c.data.get("port").clone(), c.data.get("blocked").clone()))
+                .collect::<Vec<_>>()
+        );
+    };
+
+    // 1. Single resume race.
+    {
+        let conn = pool.get().unwrap();
+        conn.execute(
+            "UPDATE forward SET status = 0, paused_reason = 'manual' WHERE id = ?1",
+            rusqlite::params![fid],
+        )
+        .unwrap();
+    }
+    raced.store(false, Ordering::SeqCst);
+    let res = api_post(
+        &client,
+        &host,
+        "/api/v1/forward/resume",
+        Some(&admin_tok),
+        json!({"id": fid}),
+    )
+    .await;
+    assert_eq!(res["code"], 0, "{res}");
+    assert!(raced.load(Ordering::SeqCst), "hook must have raced the resume unblock");
+    assert_paused_manual_reblocked();
+
+    // 2. Admin flow reset race (quota-paused forward restored, then pause wins).
+    {
+        let conn = pool.get().unwrap();
+        conn.execute(
+            "UPDATE forward SET status = 0, paused_reason = 'quota' WHERE id = ?1",
+            rusqlite::params![fid],
+        )
+        .unwrap();
+    }
+    raced.store(false, Ordering::SeqCst);
+    let res = api_post(
+        &client,
+        &host,
+        "/api/v1/user/reset",
+        Some(&admin_tok),
+        json!({"id": admin_id, "type": 1}),
+    )
+    .await;
+    assert_eq!(res["code"], 0, "{res}");
+    assert!(raced.load(Ordering::SeqCst), "hook must have raced the reset unblock");
+    assert_paused_manual_reblocked();
+
+    // 3. Batch resume race.
+    {
+        let conn = pool.get().unwrap();
+        conn.execute(
+            "UPDATE forward SET status = 0, paused_reason = 'manual' WHERE id = ?1",
+            rusqlite::params![fid],
+        )
+        .unwrap();
+    }
+    raced.store(false, Ordering::SeqCst);
+    let res = api_post(
+        &client,
+        &host,
+        "/api/v1/forward/batch-resume",
+        Some(&admin_tok),
+        json!({"ids": [fid]}),
+    )
+    .await;
+    assert_eq!(res["code"], 0, "{res}");
+    assert_eq!(res["data"]["successCount"], 1, "{res}");
+    assert!(raced.load(Ordering::SeqCst), "hook must have raced the batch-resume unblock");
+    assert_paused_manual_reblocked();
+
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn forward_pause_reason_batch_backup_and_legacy_reset() {
+    let (host, client, shutdown_tx, pool) = spawn_test_server_with_pool().await;
+    let admin_tok = login_token(&client, &host, "admin_user", "admin_user").await;
+
+    let node = api_post(
+        &client,
+        &host,
+        "/api/v1/node/create",
+        Some(&admin_tok),
+        json!({"name": "p3-node", "serverIp": "203.0.113.88", "port": "29600-29650"}),
+    )
+    .await;
+    assert_eq!(node["code"], 0);
+    let nid = node["data"]["id"].as_i64().unwrap();
+    let tunnel = api_post(
+        &client,
+        &host,
+        "/api/v1/tunnel/create",
+        Some(&admin_tok),
+        json!({"name": "p3-tunnel", "type": 1, "flow": 1, "inNodeId": [{"nodeId": nid}]}),
+    )
+    .await;
+    assert_eq!(tunnel["code"], 0);
+    let tid = tunnel["data"]["id"].as_i64().unwrap();
+    for name in ["p3-f1", "p3-f2"] {
+        let res = api_post(
+            &client,
+            &host,
+            "/api/v1/forward/create",
+            Some(&admin_tok),
+            json!({"name": name, "tunnelId": tid, "remoteAddr": "198.51.100.11:443"}),
+        )
+        .await;
+        assert_eq!(res["code"], 0, "{res}");
+    }
+    let (f1, f2, admin_id): (i64, i64, i64) = {
+        let conn = pool.get().unwrap();
+        let f1: i64 = conn
+            .query_row("SELECT id FROM forward WHERE name = 'p3-f1'", [], |r| r.get(0))
+            .unwrap();
+        let f2: i64 = conn
+            .query_row("SELECT id FROM forward WHERE name = 'p3-f2'", [], |r| r.get(0))
+            .unwrap();
+        let admin_id: i64 = conn
+            .query_row("SELECT id FROM \"user\" WHERE user = 'admin_user'", [], |r| r.get(0))
+            .unwrap();
+        (f1, f2, admin_id)
+    };
+    let reason_of = |fid: i64| -> (i32, String) {
+        pool.get()
+            .unwrap()
+            .query_row(
+                "SELECT status, paused_reason FROM forward WHERE id = ?1",
+                rusqlite::params![fid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    };
+
+    // 1. Batch pause records reason=manual for every forward; batch resume
+    // clears it.
+    let res = api_post(
+        &client,
+        &host,
+        "/api/v1/forward/batch-pause",
+        Some(&admin_tok),
+        json!({"ids": [f1, f2]}),
+    )
+    .await;
+    assert_eq!(res["code"], 0, "{res}");
+    assert_eq!(res["data"]["successCount"], 2, "{res}");
+    assert_eq!(reason_of(f1), (0, "manual".to_string()));
+    assert_eq!(reason_of(f2), (0, "manual".to_string()));
+    let res = api_post(
+        &client,
+        &host,
+        "/api/v1/forward/batch-resume",
+        Some(&admin_tok),
+        json!({"ids": [f1, f2]}),
+    )
+    .await;
+    assert_eq!(res["code"], 0, "{res}");
+    assert_eq!(reason_of(f1), (1, String::new()));
+    assert_eq!(reason_of(f2), (1, String::new()));
+
+    // 2. Backup export carries pausedReason; a roundtrip restores it.
+    {
+        let conn = pool.get().unwrap();
+        conn.execute(
+            "UPDATE forward SET status = 0, paused_reason = 'manual' WHERE id = ?1",
+            rusqlite::params![f1],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE forward SET status = 0, paused_reason = 'quota' WHERE id = ?1",
+            rusqlite::params![f2],
+        )
+        .unwrap();
+    }
+    let exported: Value = client
+        .post(format!("http://{host}/api/v1/backup/export"))
+        .header("Authorization", &admin_tok)
+        .json(&json!({"types": ["forwards"]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let exported_forwards = exported["forwards"].as_array().unwrap();
+    let f1_entry = exported_forwards
+        .iter()
+        .find(|f| f["id"].as_i64() == Some(f1))
+        .unwrap()
+        .clone();
+    let f2_entry = exported_forwards
+        .iter()
+        .find(|f| f["id"].as_i64() == Some(f2))
+        .unwrap()
+        .clone();
+    assert_eq!(f1_entry["pausedReason"], "manual");
+    assert_eq!(f2_entry["pausedReason"], "quota");
+    {
+        let conn = pool.get().unwrap();
+        conn.execute(
+            "UPDATE forward SET paused_reason = '' WHERE id IN (?1, ?2)",
+            rusqlite::params![f1, f2],
+        )
+        .unwrap();
+    }
+    let import = |forwards: Vec<Value>| {
+        let client = client.clone();
+        let host = host.clone();
+        let tok = admin_tok.clone();
+        async move {
+            api_post(
+                &client,
+                &host,
+                "/api/v1/backup/import",
+                Some(&tok),
+                json!({"types": ["forwards"], "confirmSensitive": true, "forwards": forwards}),
+            )
+            .await
+        }
+    };
+    let res = import(vec![f1_entry.clone(), f2_entry.clone()]).await;
+    assert_eq!(res["code"], 0, "{res}");
+    assert_eq!(reason_of(f1), (0, "manual".to_string()));
+    assert_eq!(reason_of(f2), (0, "quota".to_string()));
+
+    // 3. Old backup without pausedReason + arbitrary reason value both fall
+    // back to the manual-safe empty reason; out-of-range status maps to 0.
+    let mut old_entry = f1_entry.clone();
+    old_entry.as_object_mut().unwrap().remove("pausedReason");
+    old_entry["status"] = json!(0);
+    let res = import(vec![old_entry]).await;
+    assert_eq!(res["code"], 0, "{res}");
+    assert_eq!(reason_of(f1), (0, String::new()));
+
+    let mut bogus_entry = f2_entry.clone();
+    bogus_entry["status"] = json!(0);
+    bogus_entry["pausedReason"] = json!("future-reason");
+    let res = import(vec![bogus_entry]).await;
+    assert_eq!(res["code"], 0, "{res}");
+    assert_eq!(reason_of(f2), (0, String::new()));
+
+    let mut bad_status = f1_entry.clone();
+    bad_status["status"] = json!(7);
+    bad_status["pausedReason"] = json!("manual");
+    let res = import(vec![bad_status]).await;
+    assert_eq!(res["code"], 0, "{res}");
+    let (f1_status, _) = reason_of(f1);
+    assert_eq!(f1_status, 0, "out-of-range import status must stay paused");
+
+    // 4. Legacy empty-reason paused row is manual-safe: reset leaves it alone.
+    {
+        let conn = pool.get().unwrap();
+        conn.execute(
+            "UPDATE forward SET status = 0, paused_reason = '' WHERE id = ?1",
+            rusqlite::params![f1],
+        )
+        .unwrap();
+    }
+    let res = api_post(
+        &client,
+        &host,
+        "/api/v1/user/reset",
+        Some(&admin_tok),
+        json!({"id": admin_id, "type": 1}),
+    )
+    .await;
+    assert_eq!(res["code"], 0, "{res}");
+    assert_eq!(reason_of(f1), (0, String::new()));
+
+    // 5. A forward query failure after the flow reset is reported instead of
+    // being swallowed as a plain success.
+    {
+        let conn = pool.get().unwrap();
+        conn.execute("DROP TABLE forward_port", []).unwrap();
+    }
+    let res = api_post(
+        &client,
+        &host,
+        "/api/v1/user/reset",
+        Some(&admin_tok),
+        json!({"id": admin_id, "type": 1}),
+    )
+    .await;
+    assert_ne!(res["code"], 0, "{res}");
+    assert!(
+        res["msg"].as_str().unwrap_or("").contains("查询待恢复转发失败"),
+        "{res}"
+    );
+
+    let _ = shutdown_tx.send(true);
 }
