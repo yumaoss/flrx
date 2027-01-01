@@ -554,6 +554,11 @@ pub struct MuxConfig {
     pub fallback_target: String,
     #[serde(rename = "fallbackProxy", default)]
     pub fallback_proxy: bool,
+    /// Source IP/CIDR allow list mirrored from a whitelisted backend
+    /// inbound when the fallback target points at one; None = no
+    /// fallback allowlist configured (legacy behavior).
+    #[serde(rename = "fallbackAllow", default, skip_serializing_if = "Option::is_none")]
+    pub fallback_allow: Option<Vec<String>>,
     #[serde(default)]
     pub hash: String,
 }

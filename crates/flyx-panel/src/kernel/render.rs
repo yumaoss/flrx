@@ -15280,7 +15280,16 @@ fn inbound_network(ib: &InboundRow) -> String {
 }
 
 fn build_allow_list(conn: &Connection, ib: &InboundRow) -> Result<Option<Vec<String>>> {
-    if !ib.relay_whitelist && ib.whitelist_extra.trim().is_empty() {
+    build_allow_list_for(conn, ib.id, ib.relay_whitelist, &ib.whitelist_extra)
+}
+
+fn build_allow_list_for(
+    conn: &Connection,
+    ib_id: i64,
+    relay_whitelist: bool,
+    whitelist_extra: &str,
+) -> Result<Option<Vec<String>>> {
+    if !relay_whitelist && whitelist_extra.trim().is_empty() {
         return Ok(None);
     }
     // Fail closed on malformed entries: silently dropping a typo'd CIDR
@@ -15289,17 +15298,17 @@ fn build_allow_list(conn: &Connection, ib: &InboundRow) -> Result<Option<Vec<Str
     let mut cidrs = vec!["127.0.0.1/32".to_string(), "::1/128".to_string()];
     let push_validated = |raw: &str, cidrs: &mut Vec<String>| -> Result<()> {
         let normalized = normalize_cidr(raw)
-            .ok_or_else(|| anyhow!("入站 {} 白名单条目不合法", ib.id))?;
+            .ok_or_else(|| anyhow!("入站 {} 白名单条目不合法", ib_id))?;
         if normalized.ends_with("/0") {
             return Err(anyhow!(
                 "入站 {} 白名单不允许 /0 全网放行: {raw}",
-                ib.id
+                ib_id
             ));
         }
         cidrs.push(normalized);
         Ok(())
     };
-    if ib.relay_whitelist {
+    if relay_whitelist {
         // Queried live from the DB on every render (no cache), with
         // the same口径 as subscription relay entries: only enabled
         // forwards count, so disabling/deleting a forward or relay,
@@ -15316,27 +15325,27 @@ fn build_allow_list(conn: &Connection, ib: &InboundRow) -> Result<Option<Vec<Str
                      JOIN node n ON n.id = fp.node_id
                      WHERE r.inbound_id = ?1",
                 )
-                .map_err(|e| anyhow!("入站 {} 中转白名单读取失败: {e}", ib.id))?;
+                .map_err(|e| anyhow!("入站 {} 中转白名单读取失败: {e}", ib_id))?;
             let rows = stmt
-                .query_map(params![ib.id], |r| {
+                .query_map(params![ib_id], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
                     ))
                 })
-                .map_err(|e| anyhow!("入站 {} 中转白名单读取失败: {e}", ib.id))?;
+                .map_err(|e| anyhow!("入站 {} 中转白名单读取失败: {e}", ib_id))?;
             {
                 let rows: Vec<_> = rows.collect();
-                if rows.is_empty() && ib.whitelist_extra.trim().is_empty() {
+                if rows.is_empty() && whitelist_extra.trim().is_empty() {
                     return Err(anyhow!(
                         "入站 {} 已开启中转白名单，但没有启用的中转转发指向该入站，白名单只剩回环地址会切断中转；请添加/启用中转转发，或关闭中转白名单",
-                        ib.id
+                        ib_id
                     ));
                 }
                 for row in rows {
                     let (server_ip, server_ip_v4, server_ip_v6) = row
-                        .map_err(|e| anyhow!("入站 {} 中转白名单读取失败: {e}", ib.id))?;
+                        .map_err(|e| anyhow!("入站 {} 中转白名单读取失败: {e}", ib_id))?;
                     // server_ip may hold a hostname while the literal
                     // addresses live in server_ip_v4/v6: whitelist
                     // every candidate that parses as an IP/CIDR. A
@@ -15354,14 +15363,14 @@ fn build_allow_list(conn: &Connection, ib: &InboundRow) -> Result<Option<Vec<Str
                     if !found {
                         return Err(anyhow!(
                             "入站 {} 中转节点没有可用的 IP 地址（server_ip/server_ip_v4/server_ip_v6 均非 IP），无法生成中转白名单；请在服务器设置中填写 IP，或用额外放行补充中转机出口 IP",
-                            ib.id
+                            ib_id
                         ));
                     }
                 }
             }
         }
     }
-    for part in ib.whitelist_extra.split([',', '\n', ' ']) {
+    for part in whitelist_extra.split([',', '\n', ' ']) {
         let t = part.trim();
         if !t.is_empty() {
             push_validated(t, &mut cidrs)?;
@@ -19090,6 +19099,38 @@ pub fn rotate_single_credential_inbound_ids_result(
                     changed = true;
                 }
             }
+            "wireguard" => {
+                // WireGuard is a single-peer shared-key inbound; rotate
+                // both key pairs (and PSK when configured) so a revoked
+                // subscription's downloaded config no longer handshakes.
+                // Canonicalize aliases to the spellings render/share read.
+                let Some(map) = settings.as_object_mut() else {
+                    return Err(anyhow!(
+                        "入站 {id} WireGuard settings 不是对象，凭据轮换未执行"
+                    ));
+                };
+                let had_psk = WG_PSK_KEYS.iter().any(|key| match map.get(*key) {
+                    None | Some(Value::Null) => false,
+                    Some(Value::String(s)) => !s.trim().is_empty(),
+                    Some(_) => true,
+                });
+                let (server_sk, server_pk) = generate_wireguard_keypair();
+                let (peer_sk, peer_pk) = generate_wireguard_keypair();
+                map.remove("private-key");
+                map.insert("privateKey".into(), json!(server_sk));
+                map.insert("publicKey".into(), json!(server_pk));
+                map.remove("peer-private-key");
+                map.insert("peerPrivateKey".into(), json!(peer_sk));
+                map.insert("peerPublicKey".into(), json!(peer_pk));
+                for key in WG_PSK_KEYS {
+                    map.remove(*key);
+                }
+                if had_psk {
+                    let (psk, _) = generate_wireguard_keypair();
+                    map.insert("preSharedKey".into(), json!(psk));
+                }
+                changed = true;
+            }
             _ => {}
         }
         if changed {
@@ -19111,7 +19152,8 @@ pub fn rotate_single_credential_inbound_ids_result(
 
 /// Rotate only those ids that are not still reachable by another
 /// active subscription. Single-credential protocols (Snell, shared
-/// Shadowsocks password, ShadowTLS) have one password per inbound:
+/// Shadowsocks password, ShadowTLS, WireGuard) have one credential set
+/// per inbound:
 /// rotating a shared inbound when one subscription is reset/deleted/
 /// deactivated would invalidate every other subscriber until they
 /// re-pull. `exclude_subscription_id` is the subscription being
@@ -19359,6 +19401,135 @@ pub async fn reconcile_subscription_access(state: &AppState) {
     }
 }
 
+#[derive(Clone)]
+struct MuxBackendInbound {
+    id: i64,
+    accept_proxy_protocol: bool,
+    relay_whitelist: bool,
+    whitelist_extra: String,
+}
+
+fn mux_target_port(target: &str) -> Option<u16> {
+    let val = target.trim();
+    let (host, port_str) = if let Some(rest) = val.strip_prefix('[') {
+        rest.split_once("]:")?
+    } else {
+        val.rsplit_once(':')?
+    };
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return Some(port);
+    }
+    let ip: std::net::IpAddr = host.parse().ok()?;
+    let ip = match ip {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => ip,
+        },
+        v4 => v4,
+    };
+    ip.is_loopback().then_some(port)
+}
+
+fn mux_backend_for_target(
+    backends: &HashMap<u16, Vec<MuxBackendInbound>>,
+    node_id: i64,
+    target: &str,
+) -> Result<Option<MuxBackendInbound>> {
+    let Some(port) = mux_target_port(target) else {
+        return Ok(None);
+    };
+    match backends.get(&port).map(Vec::as_slice) {
+        None => Ok(None),
+        Some([one]) => Ok(Some(one.clone())),
+        Some(_) => Err(anyhow!(
+            "节点 {node_id} 端口复用目标端口 {port} 对应多个后端入站，无法确定白名单/代理协议；请为各入站设置不同的 muxPort"
+        )),
+    }
+}
+
+/// Mirror backend inbound source-whitelist and PROXY-protocol settings
+/// into the SNI mux config. The kernel nft allow list always permits
+/// loopback (so the mux can reach the backend), so without this the
+/// mux would pass any source IP through to a whitelisted backend.
+/// Target-matched routes/fallback use the inbound's authoritative
+/// whitelist and acceptProxyProtocol flag; unknown local targets keep
+/// their explicit config.
+fn mirror_mux_policies(
+    conn: &Connection,
+    node_id: i64,
+    routes: &mut [MuxRoute],
+    fallback_target: &str,
+    fallback_proxy: &mut bool,
+    fallback_allow: &mut Option<Vec<String>>,
+) -> Result<()> {
+    let mut backends: HashMap<u16, Vec<MuxBackendInbound>> = HashMap::new();
+    if !routes.is_empty() || !fallback_target.trim().is_empty() {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, mux_port, accept_proxy_protocol, relay_whitelist, whitelist_extra
+                 FROM node_inbound
+                 WHERE node_id = ?1 AND source_id = 0 AND COALESCE(external, 0) = 0 AND mux_port > 0
+                 ORDER BY id ASC",
+            )
+            .map_err(|e| anyhow!("端口复用后端入站查询失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![node_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i32>(2)? != 0,
+                    r.get::<_, i32>(3)? != 0,
+                    r.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(|e| anyhow!("端口复用后端入站查询失败: {e}"))?;
+        for row in rows {
+            let (id, mux_port, accept_pp, relay_whitelist, whitelist_extra) =
+                row.map_err(|e| anyhow!("端口复用后端入站读取失败: {e}"))?;
+            if (1..=65535).contains(&mux_port) {
+                backends
+                    .entry(mux_port as u16)
+                    .or_default()
+                    .push(MuxBackendInbound {
+                        id,
+                        accept_proxy_protocol: accept_pp,
+                        relay_whitelist,
+                        whitelist_extra,
+                    });
+            }
+        }
+    }
+    for route in routes.iter_mut() {
+        if let Some(backend) = mux_backend_for_target(&backends, node_id, &route.target)? {
+            route.proxy_protocol = backend.accept_proxy_protocol;
+            if backend.relay_whitelist || !backend.whitelist_extra.trim().is_empty() {
+                route.allow = build_allow_list_for(
+                    conn,
+                    backend.id,
+                    backend.relay_whitelist,
+                    &backend.whitelist_extra,
+                )?;
+            }
+        }
+    }
+    if let Some(backend) = mux_backend_for_target(&backends, node_id, fallback_target)? {
+        *fallback_proxy = backend.accept_proxy_protocol;
+        if backend.relay_whitelist || !backend.whitelist_extra.trim().is_empty() {
+            *fallback_allow = build_allow_list_for(
+                conn,
+                backend.id,
+                backend.relay_whitelist,
+                &backend.whitelist_extra,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn sync_node_port_mux(state: &AppState, node_id: i64) -> Result<()> {
     let mux_cfg: Option<MuxConfig> = {
         let conn = state.db.get()?;
@@ -19379,17 +19550,31 @@ pub async fn sync_node_port_mux(state: &AppState, node_id: i64) -> Result<()> {
                 }
                 // Malformed rules must not apply as an empty route
                 // set under a success report.
-                let routes: Vec<MuxRoute> = serde_json::from_str(&rules_json)
+                let mut routes: Vec<MuxRoute> = serde_json::from_str(&rules_json)
                     .map_err(|e| anyhow!("节点 {node_id} 端口复用 rules 不是合法的路由数组，未下发: {e}"))?;
-                let hash_raw =
-                    format!("{enabled}|{listen}|{port}|{rules_json}|{fb_target}|{fb_proxy}");
+                let mut effective_fb_proxy = fb_proxy != 0;
+                let mut fallback_allow: Option<Vec<String>> = None;
+                mirror_mux_policies(
+                    &conn,
+                    node_id,
+                    &mut routes,
+                    &fb_target,
+                    &mut effective_fb_proxy,
+                    &mut fallback_allow,
+                )?;
+                let effective_rules_json = serde_json::to_string(&routes)?;
+                let fallback_allow_json = serde_json::to_string(&fallback_allow)?;
+                let hash_raw = format!(
+                    "{enabled}|{listen}|{port}|{effective_rules_json}|{fb_target}|{effective_fb_proxy}|{fallback_allow_json}"
+                );
                 Some(MuxConfig {
                     enabled: enabled != 0,
                     listen,
                     port: port as u16,
                     routes,
                     fallback_target: fb_target,
-                    fallback_proxy: fb_proxy != 0,
+                    fallback_proxy: effective_fb_proxy,
+                    fallback_allow,
                     hash: sha256_hex(hash_raw.as_bytes()),
                 })
             }
@@ -20849,6 +21034,148 @@ mod tests {
         // Per-user SS keeps its server PSK; ShadowTLS wrapper rotates.
         assert!(get(3, "settings").contains("old-ss"));
         assert!(!get(3, "security").contains("old-st"));
+    }
+
+    #[test]
+    fn rotate_single_credential_rotates_wireguard_keys_and_psk() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE node_inbound (
+                id INTEGER PRIMARY KEY, protocol TEXT, settings TEXT,
+                security TEXT, source_id INTEGER DEFAULT 0,
+                external INTEGER DEFAULT 0, updated_time INTEGER DEFAULT 0
+            );",
+        )
+        .unwrap();
+        let (s_sk, s_pk) = generate_wireguard_keypair();
+        let (p_sk, p_pk) = generate_wireguard_keypair();
+        let (psk, _) = generate_wireguard_keypair();
+        let old = json!({
+            "private-key": s_sk,
+            "publicKey": s_pk,
+            "peer-private-key": p_sk,
+            "peerPublicKey": p_pk,
+            "presharedKey": psk,
+            "peerAddress": "10.66.66.2/32"
+        });
+        conn.execute(
+            "INSERT INTO node_inbound (id, protocol, settings, security) VALUES (1, 'wireguard', ?1, '{}')",
+            params![old.to_string()],
+        )
+        .unwrap();
+        let no_psk = json!({
+            "privateKey": s_sk,
+            "publicKey": s_pk,
+            "peerPrivateKey": p_sk,
+            "peerPublicKey": p_pk
+        });
+        conn.execute(
+            "INSERT INTO node_inbound (id, protocol, settings, security) VALUES (2, 'wireguard', ?1, '{}')",
+            params![no_psk.to_string()],
+        )
+        .unwrap();
+        rotate_single_credential_inbound_ids_result(&conn, &HashSet::from([1, 2])).unwrap();
+        let read = |id: i64| -> Value {
+            let raw: String = conn
+                .query_row(
+                    "SELECT settings FROM node_inbound WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            serde_json::from_str(&raw).unwrap()
+        };
+        let now = read(1);
+        let new_s_sk = now["privateKey"].as_str().unwrap();
+        let new_s_pk = now["publicKey"].as_str().unwrap();
+        let new_p_sk = now["peerPrivateKey"].as_str().unwrap();
+        let new_p_pk = now["peerPublicKey"].as_str().unwrap();
+        assert_ne!(new_s_sk, old["private-key"].as_str().unwrap());
+        assert_ne!(new_p_sk, old["peer-private-key"].as_str().unwrap());
+        assert_eq!(derive_wireguard_public_key(new_s_sk).unwrap(), new_s_pk);
+        assert_eq!(derive_wireguard_public_key(new_p_sk).unwrap(), new_p_pk);
+        assert!(now.get("private-key").is_none());
+        assert!(now.get("peer-private-key").is_none());
+        assert!(now.get("presharedKey").is_none());
+        let new_psk = now["preSharedKey"].as_str().unwrap();
+        assert_ne!(new_psk, psk);
+        assert!(wg_b64_32(new_psk), "{new_psk}");
+        assert_eq!(now["peerAddress"], "10.66.66.2/32");
+        let now2 = read(2);
+        assert_eq!(
+            derive_wireguard_public_key(now2["privateKey"].as_str().unwrap()).unwrap(),
+            now2["publicKey"].as_str().unwrap()
+        );
+        assert!(now2.get("preSharedKey").is_none());
+        assert!(now2.get("presharedKey").is_none());
+    }
+
+    #[test]
+    fn mux_route_policy_mirrors_inbound_whitelist_and_proxy_protocol() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE node_inbound (
+                id INTEGER PRIMARY KEY,
+                node_id INTEGER NOT NULL,
+                source_id INTEGER NOT NULL DEFAULT 0,
+                external INTEGER NOT NULL DEFAULT 0,
+                mux_port INTEGER NOT NULL DEFAULT 0,
+                accept_proxy_protocol INTEGER NOT NULL DEFAULT 0,
+                relay_whitelist INTEGER NOT NULL DEFAULT 0,
+                whitelist_extra TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO node_inbound
+                (id, node_id, mux_port, accept_proxy_protocol, relay_whitelist, whitelist_extra)
+            VALUES
+                (1, 1, 8443, 1, 0, '203.0.113.9/32'),
+                (2, 1, 9443, 1, 0, '198.51.100.4/32'),
+                (3, 1, 10443, 0, 0, '');",
+        )
+        .unwrap();
+        let route = |sni: &str, target: &str, pp: bool| MuxRoute {
+            sni: sni.to_string(),
+            target: target.to_string(),
+            proxy_protocol: pp,
+            allow: None,
+        };
+        let mut routes = vec![
+            route("a.example.com", "127.0.0.1:8443", false),
+            route("b.example.com", "127.0.0.1:9443", false),
+            route("c.example.com", "127.0.0.1:10443", true),
+            route("d.example.com", "127.0.0.1:12443", true),
+        ];
+        routes[3].allow = Some(vec!["192.0.2.1/32".to_string()]);
+        let mut fallback_proxy = false;
+        let mut fallback_allow = None;
+        mirror_mux_policies(
+            &conn,
+            1,
+            &mut routes,
+            "127.0.0.1:9443",
+            &mut fallback_proxy,
+            &mut fallback_allow,
+        )
+        .unwrap();
+        // Target-matched backends: proxy_protocol mirrors the inbound
+        // acceptProxyProtocol flag; whitelisted inbounds mirror allow
+        // lists into the route.
+        assert!(routes[0].proxy_protocol);
+        let allow = routes[0].allow.as_ref().unwrap();
+        assert!(allow.iter().any(|c| c == "203.0.113.9/32"), "{allow:?}");
+        assert!(allow.iter().any(|c| c == "127.0.0.1/32"), "{allow:?}");
+        assert!(routes[1].proxy_protocol);
+        let allow = routes[1].allow.as_ref().unwrap();
+        assert!(allow.iter().any(|c| c == "198.51.100.4/32"), "{allow:?}");
+        // Without whitelist the route proxy flag still mirrors backend.
+        assert!(!routes[2].proxy_protocol);
+        assert!(routes[2].allow.is_none());
+        // Unknown local target keeps explicit config untouched.
+        assert!(routes[3].proxy_protocol);
+        assert_eq!(routes[3].allow.as_deref(), Some(&["192.0.2.1/32".to_string()][..]));
+        // Fallback mirrors the same backend policy.
+        assert!(fallback_proxy);
+        let fb_allow = fallback_allow.unwrap();
+        assert!(fb_allow.iter().any(|c| c == "198.51.100.4/32"), "{fb_allow:?}");
     }
 
     #[test]

@@ -2677,10 +2677,13 @@ async fn sync_kernel_reporting(
             "节点 {node_id} 离线，配置未下发（节点仍运行旧配置，上线后需重新同步）"
         ));
     }
-    sync_node_kernel(state, kernel_id)
-        .await
-        .err()
-        .map(|e| e.to_string())
+    match sync_node_kernel(state, kernel_id).await {
+        Ok(()) => sync_node_port_mux(state, node_id)
+            .await
+            .err()
+            .map(|e| format!("内核已同步，但端口复用同步失败: {e}")),
+        Err(e) => Some(e.to_string()),
+    }
 }
 
 /// Fold a primary sync error and chain-referencer errors into

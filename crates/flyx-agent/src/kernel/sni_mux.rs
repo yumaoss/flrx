@@ -80,6 +80,7 @@ struct MuxTable {
     wildcards: Vec<CompiledRoute>,
     fallback_target: String,
     fallback_proxy: bool,
+    fallback_allow: Option<Vec<(IpAddr, u8)>>,
 }
 
 impl MuxTable {
@@ -148,6 +149,16 @@ impl MuxTable {
             table.fallback_target = validate_loopback_target(&cfg.fallback_target)
                 .map_err(|e| anyhow!("SNI mux fallback 目标必须是 loopback 地址: {e}"))?;
             table.fallback_proxy = cfg.fallback_proxy;
+            table.fallback_allow = match &cfg.fallback_allow {
+                Some(entries) => {
+                    let parsed = parse_allow_list(entries)?;
+                    if parsed.is_empty() {
+                        bail!("SNI mux fallback allow 列表为空");
+                    }
+                    Some(parsed)
+                }
+                None => None,
+            };
         }
         Ok(table)
     }
@@ -174,6 +185,11 @@ impl MuxTable {
         }
 
         if !self.fallback_target.is_empty() {
+            if let Some(allow) = &self.fallback_allow {
+                if !ip_in_allow(client_ip, allow) {
+                    return None;
+                }
+            }
             return Some((self.fallback_target.clone(), self.fallback_proxy));
         }
         None
@@ -1110,6 +1126,7 @@ mod tests {
             }],
             fallback_target: "127.0.0.1:8080".into(),
             fallback_proxy: false,
+            fallback_allow: None,
             hash: "h".into(),
         };
         let table = MuxTable::from_config(&cfg).unwrap();
@@ -1125,6 +1142,29 @@ mod tests {
             table.resolve("other.org", "1.2.3.4".parse().unwrap()),
             Some(("127.0.0.1:8080".into(), false))
         );
+    }
+
+    #[test]
+    fn fallback_allow_filters_client_ip() {
+        let cfg = |allow: Option<Vec<String>>| MuxConfig {
+            enabled: true,
+            listen: "::".into(),
+            port: 443,
+            routes: vec![],
+            fallback_target: "127.0.0.1:8080".into(),
+            fallback_proxy: false,
+            fallback_allow: allow,
+            hash: String::new(),
+        };
+        let table = MuxTable::from_config(&cfg(Some(vec!["203.0.113.9/32".into()]))).unwrap();
+        assert_eq!(
+            table
+                .resolve("", "203.0.113.9".parse().unwrap())
+                .map(|(t, _)| t),
+            Some("127.0.0.1:8080".to_string())
+        );
+        assert!(table.resolve("", "203.0.113.10".parse().unwrap()).is_none());
+        assert!(MuxTable::from_config(&cfg(Some(vec![]))).is_err());
     }
 
     #[tokio::test]
@@ -1166,6 +1206,7 @@ mod tests {
             }],
             fallback_target: String::new(),
             fallback_proxy: false,
+            fallback_allow: None,
             hash: "pq".into(),
         };
         let st = mux.apply(cfg).await;
@@ -1359,6 +1400,7 @@ mod tests {
             routes: vec![],
             fallback_target: fb.into(),
             fallback_proxy: false,
+            fallback_allow: None,
             hash: String::new(),
         };
         assert!(MuxTable::from_config(&cfg("127.0.0.1:8080")).is_ok());
@@ -1436,6 +1478,7 @@ mod tests {
             routes: vec![],
             fallback_target: up_addr.to_string(),
             fallback_proxy: false,
+            fallback_allow: None,
             hash: "idle-test".into(),
         };
         let st = mux.apply(cfg).await;
@@ -1491,6 +1534,7 @@ mod tests {
             routes,
             fallback_target: String::new(),
             fallback_proxy: false,
+            fallback_allow: None,
             hash: "h".into(),
         };
         let route = |sni: &str| flyx_common::protocol::MuxRoute {
@@ -1557,6 +1601,7 @@ mod tests {
             routes: vec![],
             fallback_target: up_addr.to_string(),
             fallback_proxy: false,
+            fallback_allow: None,
             hash: "maxdur-test".into(),
         };
         let st = mux.apply(cfg).await;

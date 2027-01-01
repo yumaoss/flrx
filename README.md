@@ -133,14 +133,14 @@ panel.example.com {
 
 ## 已知限制
 
-- WireGuard 入站为单 peer 共享配置，不支持按订阅单独撤销；禁用/过期订阅不会切断已分发的 WireGuard 客户端。
+- WireGuard 入站为单 peer 共享配置，不支持按订阅单独撤销；停用/到期/删除等撤销路径会像 Snell/共享 Shadowsocks 一样轮换服务端/客户端密钥（含已配置 PSK）并同步，使已分发的旧客户端配置失效（用户重新拉取订阅获得新密钥）；若同一入站仍被其他有效订阅共享，为避免中断其他订阅会跳过轮换，旧客户端可能继续可用直至共享解除或下次轮换。
 - NaïveProxy 无法生成 mihomo 节点（mihomo 不支持该协议），预览会明确提示。
 - ACME 自动证书仅 sing-box 内核支持，在 agent 所在机器上由 sing-box 申请（HTTP-01 需域名解析到该机器且 80 端口可达，或使用 Cloudflare/阿里云 DNS-01）。
 - VLESS Encryption 客户端需 Xray 25.9+ / 新版 Mihomo / Surge 6+。
 - 节点 Xray 内核需 ≥ v26.5.9（面板下发现行 `users[]`/扁平出站 schema，旧核心会静默忽略未知字段导致用户全丢）。
 - 订阅流量计量走内核 stats API：Xray 入站可计量；sing-box 官方构建不含 `with_v2ray_api`，其协议（Hysteria2/TUIC/AnyTLS/Naïve 等）不计量（面板日志与前端文案会标注，带该 tag 的自定义构建可计量）。WireGuard/Snell/Mieru/共享密码 Shadowsocks/ShadowTLS 不计量，流量上限对这些协议不触发。
 - 在线 IP 统计暂不支持（内核不提供 per-user 源 IP）：在线 IP 上限不会触发暂停/停用；24 小时订阅拉取 IP 限制与拉取记录可用。
-- 备份导入为两步流程（预览 → 确认敏感项后落库）；SNI mux fallback 仅允许 loopback 目标。
+- 备份导入为两步流程（预览 → 确认敏感项后落库）；SNI mux 路由与 fallback 仅允许 loopback 目标，面板同步时会把后端入站的中转白名单/额外白名单镜像为 mux 的源 IP allow 列表（含 fallbackAllow），并按后端入站 `acceptProxyProtocol` 设置 `proxyProtocol`；后端白名单或 proxy 标志变更会随内核同步重新下发 mux。
 - 外部内核下载镜像需在 agent 本地配置 `download_hosts`（官方 GitHub 直连与面板通道不受影响）。
 - 发布包完整性：面板/Agent/安装脚本除 SHA-256 外强制校验 `checksums.txt.sig`（离线 Ed25519 私钥签名，公钥内置于 `release-public-key.hex` 与脚本中）；未签名或验签失败的发布包一律拒绝安装/升级。发布时用 `scripts/sign-release.sh checksums.txt <离线私钥>` 生成签名并随发布资产上传。
 - 无 arm64 发布包；Passkey 需 HTTPS 域名且未在全部认证器上实测；Loon/QX 订阅字段按公开惯例生成，未在真实客户端逐一验证。
