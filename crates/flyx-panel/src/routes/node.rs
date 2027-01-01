@@ -2190,17 +2190,107 @@ normalize_release_version() {{
   fi
   printf '%s' "$v"
 }}
+# Natural semver-ish ordering matching Rust's is_downgrade
+# (flyx-panel self_upgrade): release > prerelease of the same core,
+# and prerelease tokens compare numerically / alpha+number naturally
+# (rc18 > rc9). `sort -V` does the opposite for the release-vs-rc case.
+_release_cmp_num() {{
+  local a="$1" b="$2"
+  local LC_ALL=C
+  a="${{a#"${{a%%[!0]*}}"}}"
+  [ -n "$a" ] || a=0
+  b="${{b#"${{b%%[!0]*}}"}}"
+  [ -n "$b" ] || b=0
+  if [ "${{#a}}" -ne "${{#b}}" ]; then
+    if [ "${{#a}}" -lt "${{#b}}" ]; then _release_cmp_result=-1; else _release_cmp_result=1; fi
+  elif [ "$a" = "$b" ]; then
+    _release_cmp_result=0
+  elif [[ "$a" < "$b" ]]; then
+    _release_cmp_result=-1
+  else
+    _release_cmp_result=1
+  fi
+}}
+_release_cmp_ident() {{
+  local x="$1" y="$2" px="" nx="" py="" ny=""
+  local LC_ALL=C
+  if [[ "$x" =~ ^[0-9]+$ && "$y" =~ ^[0-9]+$ ]]; then
+    _release_cmp_num "$x" "$y"
+    return
+  fi
+  if [[ "$x" =~ ^[0-9]+$ ]]; then _release_cmp_result=-1; return; fi
+  if [[ "$y" =~ ^[0-9]+$ ]]; then _release_cmp_result=1; return; fi
+  if [[ "$x" =~ ^([^0-9]+)([0-9]+)$ ]]; then px="${{BASH_REMATCH[1]}}"; nx="${{BASH_REMATCH[2]}}"; fi
+  if [[ "$y" =~ ^([^0-9]+)([0-9]+)$ ]]; then py="${{BASH_REMATCH[1]}}"; ny="${{BASH_REMATCH[2]}}"; fi
+  if [ -n "$px" ] && [ -n "$py" ]; then
+    px="${{px,,}}" py="${{py,,}}"
+    if [ "$px" != "$py" ]; then
+      if [[ "$px" < "$py" ]]; then _release_cmp_result=-1; else _release_cmp_result=1; fi
+      return
+    fi
+    _release_cmp_num "$nx" "$ny"
+    return
+  fi
+  if [ "$x" = "$y" ]; then _release_cmp_result=0
+  elif [[ "$x" < "$y" ]]; then _release_cmp_result=-1
+  else _release_cmp_result=1; fi
+}}
+_release_cmp() {{
+  local a="${{1#v}}" b="${{2#v}}" ac ap bc bp i n m max
+  a="${{a#V}}" b="${{b#V}}"
+  ac="${{a%%-*}}" bc="${{b%%-*}}"
+  ap="" bp=""
+  case "$a" in *-*) ap="${{a#*-}}" ;; esac
+  case "$b" in *-*) bp="${{b#*-}}" ;; esac
+  local IFS=.
+  local -a av bv apv bpv
+  read -r -a av <<< "$ac"
+  read -r -a bv <<< "$bc"
+  for i in 0 1 2; do
+    _release_cmp_num "${{av[i]:-0}}" "${{bv[i]:-0}}"
+    if [ "$_release_cmp_result" -ne 0 ]; then return; fi
+  done
+  if [ -z "$ap" ] && [ -z "$bp" ]; then _release_cmp_result=0; return; fi
+  if [ -z "$ap" ]; then _release_cmp_result=1; return; fi
+  if [ -z "$bp" ]; then _release_cmp_result=-1; return; fi
+  read -r -a apv <<< "$ap"
+  read -r -a bpv <<< "$bp"
+  n=${{#apv[@]}} m=${{#bpv[@]}}
+  if [ "$n" -gt "$m" ]; then max=$n; else max=$m; fi
+  for ((i=0; i<max; i++)); do
+    if [ "$i" -ge "$n" ]; then _release_cmp_result=-1; return; fi
+    if [ "$i" -ge "$m" ]; then _release_cmp_result=1; return; fi
+    _release_cmp_ident "${{apv[i]}}" "${{bpv[i]}}"
+    if [ "$_release_cmp_result" -ne 0 ]; then return; fi
+  done
+  _release_cmp_result=0
+}}
 release_version_lt() {{
-  [ "$1" != "$2" ] || return 1
-  [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n1)" = "$1" ]
+  _release_cmp "$1" "$2"
+  [ "$_release_cmp_result" -lt 0 ]
 }}
 verify_release_version_against_installed() {{
   local expected="$1" bin="$2" label="$3" cur_raw cur
-  if [ ! -x "$bin" ]; then
+  if [ ! -e "$bin" ] && [ ! -L "$bin" ]; then
     return 0
   fi
+  if [ ! -x "$bin" ]; then
+    if [ "${{FLYX_ALLOW_DOWNGRADE:-}}" = "1" ]; then
+      echo "警告: 已安装 ${{label}} 路径存在但不可执行（$bin），已按 FLYX_ALLOW_DOWNGRADE=1 允许继续" >&2
+      return 0
+    fi
+    echo "已安装 ${{label}} 路径存在但不可执行（$bin），无法确认已装版本；确认覆盖请修复权限或设置 FLYX_ALLOW_DOWNGRADE=1 后重试" >&2
+    return 1
+  fi
   cur_raw="$("$bin" --version 2>/dev/null | awk -v l="$label" '$1==l {{print $2; exit}}')" || true
-  cur="$(normalize_release_version "$cur_raw" 2>/dev/null)" || return 0
+  if ! cur="$(normalize_release_version "$cur_raw" 2>/dev/null)"; then
+    if [ "${{FLYX_ALLOW_DOWNGRADE:-}}" = "1" ]; then
+      echo "警告: 无法解析已安装 ${{label}} 的版本号（输出: ${{cur_raw:-空}}），已按 FLYX_ALLOW_DOWNGRADE=1 允许继续" >&2
+      return 0
+    fi
+    echo "无法解析已安装 ${{label}} 的版本号（输出: ${{cur_raw:-空}}），无法确认是否为降级，拒绝安装；确认覆盖请修复已装二进制或设置 FLYX_ALLOW_DOWNGRADE=1 后重试" >&2
+    return 1
+  fi
   if release_version_lt "$expected" "$cur"; then
     if [ "${{FLYX_ALLOW_DOWNGRADE:-}}" != "1" ]; then
       echo "检测到降级：已安装 v${{cur}}，发布包 v${{expected}}；默认拒绝静默降级，确需降级请设置 FLYX_ALLOW_DOWNGRADE=1 后重试" >&2
@@ -4778,6 +4868,130 @@ mod upgrade_tests {
             .unwrap();
         let status = child.wait().unwrap();
         assert!(status.success(), "generated install script has bash syntax errors");
+    }
+
+    #[test]
+    fn release_version_gate_scripts_match_rust_semantics() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        if Command::new("bash").arg("--version").output().is_err() {
+            return;
+        }
+        let embedded = build_agent_install_script(
+            "panel.example.com:6365",
+            "wss",
+            "test-secret",
+            "# download block\n",
+            "",
+            "",
+        );
+        let agent = include_str!("../../../../scripts/install-agent.sh");
+        let panel = include_str!("../../../../scripts/install-panel.sh");
+        let extract = |script: &str| -> String {
+            let start = script.find("normalize_release_version() {").unwrap();
+            let end = script.find("verify_release_binary_version() {").unwrap();
+            script[start..end].to_string()
+        };
+        let pairs: &[(&str, &str)] = &[
+            ("4.4.0-rc59", "4.4.0"),
+            ("4.4.0", "4.4.0-rc59"),
+            ("4.4.0-rc59", "4.4.0-rc60"),
+            ("4.4.0-rc9", "4.4.0-rc10"),
+            ("4.4.0-rc10", "4.4.0-rc9"),
+            ("4.4.0", "4.4.0"),
+            ("4.3.99", "4.4.0"),
+            ("4.4.0-rc1", "4.4.0-rc1.1"),
+            ("4.4.0-rc1.1", "4.4.0-rc1"),
+            ("4.4.0-rc.1", "4.4.0-rc.2"),
+            ("4.4.0-alpha", "4.4.0-beta"),
+            ("4.4.0-1", "4.4.0-rc"),
+            ("4.4.0-rc", "4.4.0-1"),
+            ("04.4.0", "4.4.0"),
+            ("v4.4.0-rc1", "4.4.0-rc2"),
+            ("4.10.0", "4.9.0"),
+            ("4.9.0", "4.10.0"),
+        ];
+        for (name, script) in [("embedded", embedded.as_str()), ("agent", agent), ("panel", panel)] {
+            let funcs = extract(script);
+            for (target, current) in pairs {
+                let expected = crate::self_upgrade::is_downgrade(current, target);
+                let out = Command::new("bash")
+                    .arg("-c")
+                    .arg(format!(
+                        "set -euo pipefail\n{funcs}\nif release_version_lt \"$1\" \"$2\"; then echo 1; else echo 0; fi"
+                    ))
+                    .arg("bash")
+                    .arg(target)
+                    .arg(current)
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "{name}: bash failed for {target} < {current}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let got = String::from_utf8_lossy(&out.stdout).trim() == "1";
+                assert_eq!(
+                    got, expected,
+                    "{name}: release_version_lt {target} {current} = {got}, Rust is_downgrade = {expected}"
+                );
+            }
+
+            let tmp = std::env::temp_dir().join(format!(
+                "flyx-vergate-{}-{}-{}",
+                name,
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&tmp).unwrap();
+            let good = tmp.join("good");
+            std::fs::write(&good, "#!/bin/sh\necho 'flyx-panel 4.4.0'\n").unwrap();
+            std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let bad = tmp.join("bad");
+            std::fs::write(&bad, "#!/bin/sh\necho 'flyx-panel garbage'\n").unwrap();
+            std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let noexec = tmp.join("noexec");
+            std::fs::write(&noexec, "#!/bin/sh\necho 'flyx-panel 4.4.0'\n").unwrap();
+            std::fs::set_permissions(&noexec, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let run_check = |expected: &str, bin: &std::path::Path, allow: bool| {
+                let mut cmd = Command::new("bash");
+                cmd.arg("-c")
+                    .arg(format!(
+                        "set -euo pipefail\n{funcs}\nverify_release_version_against_installed \"$1\" \"$2\" flyx-panel"
+                    ))
+                    .arg("bash")
+                    .arg(expected)
+                    .arg(bin);
+                cmd.env_remove("FLYX_ALLOW_DOWNGRADE");
+                if allow {
+                    cmd.env("FLYX_ALLOW_DOWNGRADE", "1");
+                }
+                cmd.output().unwrap()
+            };
+            // Downgrade detected, including rc -> release and release -> rc.
+            let out = run_check("4.4.0-rc59", &good, false);
+            assert!(!out.status.success(), "{name}: rc install over release passed");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("检测到降级"));
+            let out = run_check("4.4.0-rc59", &good, true);
+            assert!(out.status.success(), "{name}: explicit allow downgrade failed");
+            // Same version and upgrade allowed; fail-closed on unparseable
+            // installed binary unless explicitly overridden.
+            assert!(run_check("4.4.0", &good, false).status.success());
+            assert!(run_check("4.5.0", &good, false).status.success());
+            let out = run_check("4.5.0", &bad, false);
+            assert!(!out.status.success(), "{name}: unparseable installed version passed");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("无法解析"));
+            let out = run_check("4.5.0", &bad, true);
+            assert!(out.status.success(), "{name}: explicit allow on unparseable failed");
+            let out = run_check("4.4.0", &noexec, false);
+            assert!(!out.status.success(), "{name}: non-executable installed path passed");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("不可执行"));
+            assert!(run_check("4.4.0", &noexec, true).status.success());
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
     }
 
     #[test]

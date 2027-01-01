@@ -395,7 +395,37 @@ fn version_key(v: &str) -> ((u64, u64, u64), Option<Vec<String>>) {
     )
 }
 
-/// Semver-ish ordering (release > prerelease of same core).
+fn split_alpha_num(s: &str) -> Option<(&str, u64)> {
+    let idx = s.find(|c: char| c.is_ascii_digit())?;
+    let (prefix, rest) = s.split_at(idx);
+    if prefix.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((prefix, rest.parse::<u64>().ok()?))
+}
+
+/// Compare one prerelease dot-separated token naturally so `"rc18"` >
+/// `"rc9"` and `"rc10"` > `"rc9"` instead of ASCII `'1' < '9'`
+/// (same ordering as flyx-panel's self_upgrade::compare_versions and
+/// the installer scripts' release_version_lt).
+fn compare_prerelease_ident(x: &str, y: &str) -> Ordering {
+    match (x.parse::<u64>(), y.parse::<u64>()) {
+        (Ok(nx), Ok(ny)) => return nx.cmp(&ny),
+        (Ok(_), Err(_)) => return Ordering::Less,
+        (Err(_), Ok(_)) => return Ordering::Greater,
+        (Err(_), Err(_)) => {}
+    }
+    if let (Some((px, nx)), Some((py, ny))) = (split_alpha_num(x), split_alpha_num(y)) {
+        match px.to_ascii_lowercase().cmp(&py.to_ascii_lowercase()) {
+            Ordering::Equal => return nx.cmp(&ny),
+            other => return other,
+        }
+    }
+    x.cmp(y)
+}
+
+/// Semver-ish ordering (release > prerelease of same core; prerelease
+/// tokens compare numerically / alpha+number naturally).
 pub fn compare_versions(a: &str, b: &str) -> Ordering {
     let (core_a, pre_a) = version_key(a);
     let (core_b, pre_b) = version_key(b);
@@ -413,12 +443,7 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
                     (None, Some(_)) => return Ordering::Less,
                     (Some(_), None) => return Ordering::Greater,
                     (Some(x), Some(y)) => {
-                        let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
-                            (Ok(nx), Ok(ny)) => nx.cmp(&ny),
-                            (Ok(_), Err(_)) => Ordering::Less,
-                            (Err(_), Ok(_)) => Ordering::Greater,
-                            _ => x.cmp(y),
-                        };
+                        let ord = compare_prerelease_ident(x, y);
                         if ord != Ordering::Equal {
                             return ord;
                         }
@@ -2424,6 +2449,10 @@ mod tests {
         assert!(is_downgrade("4.0.0", "4.1.0"));
         assert!(is_downgrade("4.1.0-rc.1", "4.1.0"));
         assert!(is_downgrade("4.1.0-rc.1", "4.1.0-rc.2"));
+        assert!(is_downgrade("4.4.0-rc59", "4.4.0"));
+        assert!(!is_downgrade("4.4.0", "4.4.0-rc59"));
+        assert!(!is_downgrade("4.4.0-rc10", "4.4.0-rc9"));
+        assert!(is_downgrade("4.4.0-rc9", "4.4.0-rc10"));
         assert!(!is_downgrade("4.1.0", "4.1.0"));
         assert!(!is_downgrade("4.1.1", "4.1.0"));
         assert!(!is_downgrade("4.2.0-rc.1", "4.1.0"));

@@ -210,17 +210,107 @@ normalize_release_version() {
 release_manifest_version_file() {
   sed -n 's/^[[:space:]]*# flyx-release-version:[[:space:]]*//p' "$1" | tr -d '\r' | head -n1
 }
+# Natural semver-ish ordering matching Rust's is_downgrade
+# (flyx-panel self_upgrade): release > prerelease of the same core,
+# and prerelease tokens compare numerically / alpha+number naturally
+# (rc18 > rc9). `sort -V` does the opposite for the release-vs-rc case.
+_release_cmp_num() {
+  local a="$1" b="$2"
+  local LC_ALL=C
+  a="${a#"${a%%[!0]*}"}"
+  [ -n "$a" ] || a=0
+  b="${b#"${b%%[!0]*}"}"
+  [ -n "$b" ] || b=0
+  if [ "${#a}" -ne "${#b}" ]; then
+    if [ "${#a}" -lt "${#b}" ]; then _release_cmp_result=-1; else _release_cmp_result=1; fi
+  elif [ "$a" = "$b" ]; then
+    _release_cmp_result=0
+  elif [[ "$a" < "$b" ]]; then
+    _release_cmp_result=-1
+  else
+    _release_cmp_result=1
+  fi
+}
+_release_cmp_ident() {
+  local x="$1" y="$2" px="" nx="" py="" ny=""
+  local LC_ALL=C
+  if [[ "$x" =~ ^[0-9]+$ && "$y" =~ ^[0-9]+$ ]]; then
+    _release_cmp_num "$x" "$y"
+    return
+  fi
+  if [[ "$x" =~ ^[0-9]+$ ]]; then _release_cmp_result=-1; return; fi
+  if [[ "$y" =~ ^[0-9]+$ ]]; then _release_cmp_result=1; return; fi
+  if [[ "$x" =~ ^([^0-9]+)([0-9]+)$ ]]; then px="${BASH_REMATCH[1]}"; nx="${BASH_REMATCH[2]}"; fi
+  if [[ "$y" =~ ^([^0-9]+)([0-9]+)$ ]]; then py="${BASH_REMATCH[1]}"; ny="${BASH_REMATCH[2]}"; fi
+  if [ -n "$px" ] && [ -n "$py" ]; then
+    px="${px,,}" py="${py,,}"
+    if [ "$px" != "$py" ]; then
+      if [[ "$px" < "$py" ]]; then _release_cmp_result=-1; else _release_cmp_result=1; fi
+      return
+    fi
+    _release_cmp_num "$nx" "$ny"
+    return
+  fi
+  if [ "$x" = "$y" ]; then _release_cmp_result=0
+  elif [[ "$x" < "$y" ]]; then _release_cmp_result=-1
+  else _release_cmp_result=1; fi
+}
+_release_cmp() {
+  local a="${1#v}" b="${2#v}" ac ap bc bp i n m max
+  a="${a#V}" b="${b#V}"
+  ac="${a%%-*}" bc="${b%%-*}"
+  ap="" bp=""
+  case "$a" in *-*) ap="${a#*-}" ;; esac
+  case "$b" in *-*) bp="${b#*-}" ;; esac
+  local IFS=.
+  local -a av bv apv bpv
+  read -r -a av <<< "$ac"
+  read -r -a bv <<< "$bc"
+  for i in 0 1 2; do
+    _release_cmp_num "${av[i]:-0}" "${bv[i]:-0}"
+    if [ "$_release_cmp_result" -ne 0 ]; then return; fi
+  done
+  if [ -z "$ap" ] && [ -z "$bp" ]; then _release_cmp_result=0; return; fi
+  if [ -z "$ap" ]; then _release_cmp_result=1; return; fi
+  if [ -z "$bp" ]; then _release_cmp_result=-1; return; fi
+  read -r -a apv <<< "$ap"
+  read -r -a bpv <<< "$bp"
+  n=${#apv[@]} m=${#bpv[@]}
+  if [ "$n" -gt "$m" ]; then max=$n; else max=$m; fi
+  for ((i=0; i<max; i++)); do
+    if [ "$i" -ge "$n" ]; then _release_cmp_result=-1; return; fi
+    if [ "$i" -ge "$m" ]; then _release_cmp_result=1; return; fi
+    _release_cmp_ident "${apv[i]}" "${bpv[i]}"
+    if [ "$_release_cmp_result" -ne 0 ]; then return; fi
+  done
+  _release_cmp_result=0
+}
 release_version_lt() {
-  [ "$1" != "$2" ] || return 1
-  [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n1)" = "$1" ]
+  _release_cmp "$1" "$2"
+  [ "$_release_cmp_result" -lt 0 ]
 }
 verify_release_version_against_installed() {
   local expected="$1" bin="$2" label="$3" cur_raw cur
-  if [ ! -x "$bin" ]; then
+  if [ ! -e "$bin" ] && [ ! -L "$bin" ]; then
     return 0
   fi
+  if [ ! -x "$bin" ]; then
+    if [ "${FLYX_ALLOW_DOWNGRADE:-}" = "1" ]; then
+      echo "警告: 已安装 ${label} 路径存在但不可执行（$bin），已按 FLYX_ALLOW_DOWNGRADE=1 允许继续" >&2
+      return 0
+    fi
+    echo "已安装 ${label} 路径存在但不可执行（$bin），无法确认已装版本；确认覆盖请修复权限或设置 FLYX_ALLOW_DOWNGRADE=1 后重试" >&2
+    return 1
+  fi
   cur_raw="$("$bin" --version 2>/dev/null | awk -v l="$label" '$1==l {print $2; exit}')" || true
-  cur="$(normalize_release_version "$cur_raw" 2>/dev/null)" || return 0
+  if ! cur="$(normalize_release_version "$cur_raw" 2>/dev/null)"; then
+    if [ "${FLYX_ALLOW_DOWNGRADE:-}" = "1" ]; then
+      echo "警告: 无法解析已安装 ${label} 的版本号（输出: ${cur_raw:-空}），已按 FLYX_ALLOW_DOWNGRADE=1 允许继续" >&2
+      return 0
+    fi
+    echo "无法解析已安装 ${label} 的版本号（输出: ${cur_raw:-空}），无法确认是否为降级，拒绝安装；确认覆盖请修复已装二进制或设置 FLYX_ALLOW_DOWNGRADE=1 后重试" >&2
+    return 1
+  fi
   if release_version_lt "$expected" "$cur"; then
     if [ "${FLYX_ALLOW_DOWNGRADE:-}" != "1" ]; then
       echo "检测到降级：已安装 v${cur}，发布包 v${expected}；默认拒绝静默降级，确需降级请设置 FLYX_ALLOW_DOWNGRADE=1 后重试" >&2
