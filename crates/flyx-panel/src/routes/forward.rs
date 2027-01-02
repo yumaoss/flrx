@@ -2243,8 +2243,13 @@ pub async fn forward_batch_redeploy(
                 fail_cnt += 1;
             } else {
                 if f_status == 1 {
-                    if let Ok(ports) = load_agent_forward_ports(&conn, *id) {
-                        fwd_agent_ports.push((*id, ports));
+                    match load_agent_forward_ports(&conn, *id) {
+                        Ok(ports) => fwd_agent_ports.push((*id, ports)),
+                        Err(e) => {
+                            warn!(forward_id = *id, error = %e, "batch redeploy: failed to load agent forward ports");
+                            fail_cnt += 1;
+                            continue;
+                        }
                     }
                 }
                 fwd_nodes.push(hop_nids);
@@ -2277,9 +2282,6 @@ pub async fn forward_batch_redeploy(
     }
     for (fid, ports) in fwd_agent_ports {
         for (nid, port) in ports {
-            if failed_nodes.contains(&nid) {
-                continue;
-            }
             if let Err(e) =
                 crate::nft_sync::unblock_forward_port_or_queue(&state, fid, nid, port).await
             {
@@ -2428,22 +2430,23 @@ pub async fn forward_batch_change_tunnel(
                 .or_else(|_| rebuild_forward_ports(&sp, fid, target_tid, 0, &in_ip))
             {
                 Ok((_, changed_nodes)) => {
+                    let ports_to_unblock = if cur_status == 1 {
+                        match load_agent_forward_ports(&sp, fid) {
+                            Ok(ports) => ports,
+                            Err(_) => {
+                                fail_cnt += 1;
+                                continue;
+                            }
+                        }
+                    } else {
+                        Vec::new()
+                    };
                     if sp.commit().is_ok() {
                         for nid in changed_nodes {
                             nodes.insert(nid);
                         }
-                        if cur_status == 1 {
-                            match load_agent_forward_ports(&tx, fid) {
-                                Ok(ports) => {
-                                    for (nid, port) in ports {
-                                        active_ports_to_unblock.push((fid, nid, port));
-                                    }
-                                }
-                                Err(_) => {
-                                    fail_cnt += 1;
-                                    continue;
-                                }
-                            }
+                        for (nid, port) in ports_to_unblock {
+                            active_ports_to_unblock.push((fid, nid, port));
                         }
                         ok_cnt += 1;
                     } else {

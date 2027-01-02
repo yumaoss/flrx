@@ -332,6 +332,17 @@ fn forget_node_nft_state_locked(
         map.remove(&node_id);
     }
     clear_nft_resync_attempts(state, node_id);
+    if let Ok(mut map) = state.nft_runtime.pause_retry_backoff.lock() {
+        map.remove(&node_id);
+    }
+    if let Ok(mut map) = state.draining_unblock_locks.try_write() {
+        if map
+            .get(&node_id)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1)
+        {
+            map.remove(&node_id);
+        }
+    }
     Ok(())
 }
 
@@ -1416,34 +1427,184 @@ pub(crate) fn forward_port_desired_state(
     if f_status != 1 {
         return Ok(ForwardPortBlockDesired::Paused);
     }
+    if eval_forward_policy(
+        user_id, t_exists, t_status, u_exists, u_role_id, u_status, u_flow_gb, u_flow_mib, u_in,
+        u_out, u_exp, ut_exists, ut_status, ut_flow_gb, ut_flow_mib, ut_in, ut_out, ut_exp, now,
+    ) {
+        Ok(ForwardPortBlockDesired::Open)
+    } else {
+        Ok(ForwardPortBlockDesired::PolicyBlocked)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_forward_policy(
+    user_id: i64,
+    t_exists: i32,
+    t_status: i32,
+    u_exists: i32,
+    u_role_id: i32,
+    u_status: i32,
+    u_flow_gb: i64,
+    u_flow_mib: i64,
+    u_in: i64,
+    u_out: i64,
+    u_exp: i64,
+    ut_exists: i32,
+    ut_status: i32,
+    ut_flow_gb: i64,
+    ut_flow_mib: i64,
+    ut_in: i64,
+    ut_out: i64,
+    ut_exp: i64,
+    now: i64,
+) -> bool {
     if t_exists == 0 || t_status != 1 {
-        return Ok(ForwardPortBlockDesired::PolicyBlocked);
+        return false;
     }
     if user_id == 0 {
-        return Ok(ForwardPortBlockDesired::Open);
+        return true;
     }
     if u_exists == 0 {
-        return Ok(ForwardPortBlockDesired::PolicyBlocked);
+        return false;
     }
     if u_role_id == 0 {
-        return Ok(ForwardPortBlockDesired::Open);
+        return true;
     }
     let u_limit = crate::routes::helpers::compute_flow_limit_bytes(u_flow_gb, u_flow_mib);
     let user_blocked = u_status != 1
         || (u_exp > 0 && u_exp <= now)
         || (u_limit > 0 && u_in.saturating_add(u_out) >= u_limit);
     if user_blocked {
-        return Ok(ForwardPortBlockDesired::PolicyBlocked);
+        return false;
     }
     let ut_limit = crate::routes::helpers::compute_flow_limit_bytes(ut_flow_gb, ut_flow_mib);
     let tunnel_blocked = ut_exists == 0
         || ut_status != 1
         || (ut_exp > 0 && ut_exp <= now)
         || (ut_limit > 0 && ut_in.saturating_add(ut_out) >= ut_limit);
-    if tunnel_blocked {
-        return Ok(ForwardPortBlockDesired::PolicyBlocked);
+    !tunnel_blocked
+}
+
+/// Restore forwards paused strictly for quota (`status = 0 AND paused_reason = 'quota'`)
+/// whose tunnel, owner, and `user_tunnel` grant are all currently allowed.
+/// Manual pauses (`'manual'`) and legacy empty-reason pauses (`''`) are NEVER touched.
+pub(crate) fn restore_quota_paused_forwards_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    fids: &[i64],
+    now: i64,
+) -> Result<Vec<i64>> {
+    let mut restored = Vec::new();
+    for &fid in fids {
+        let row: Option<(
+            i32,
+            String,
+            i64,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i32,
+            i32,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+        )> = tx
+            .query_row(
+                "SELECT f.status, COALESCE(f.paused_reason, ''), f.user_id,
+                        (t.id IS NOT NULL), COALESCE(t.status, 0),
+                        (u.id IS NOT NULL), COALESCE(u.role_id, 1), COALESCE(u.status, 0),
+                        COALESCE(u.flow, 0), COALESCE(u.flow_mib, 0),
+                        COALESCE(u.in_flow, 0), COALESCE(u.out_flow, 0), COALESCE(u.exp_time, 0),
+                        (ut.id IS NOT NULL), COALESCE(ut.status, 0),
+                        COALESCE(ut.flow, 0), COALESCE(ut.flow_mib, 0),
+                        COALESCE(ut.in_flow, 0), COALESCE(ut.out_flow, 0), COALESCE(ut.exp_time, 0)
+                 FROM forward f
+                 LEFT JOIN tunnel t ON t.id = f.tunnel_id
+                 LEFT JOIN \"user\" u ON u.id = f.user_id
+                 LEFT JOIN user_tunnel ut ON ut.user_id = f.user_id AND ut.tunnel_id = f.tunnel_id
+                 WHERE f.id = ?1
+                 LIMIT 1",
+                params![fid],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                        r.get(11)?,
+                        r.get(12)?,
+                        r.get(13)?,
+                        r.get(14)?,
+                        r.get(15)?,
+                        r.get(16)?,
+                        r.get(17)?,
+                        r.get(18)?,
+                        r.get(19)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            f_status,
+            f_reason,
+            user_id,
+            t_exists,
+            t_status,
+            u_exists,
+            u_role_id,
+            u_status,
+            u_flow_gb,
+            u_flow_mib,
+            u_in,
+            u_out,
+            u_exp,
+            ut_exists,
+            ut_status,
+            ut_flow_gb,
+            ut_flow_mib,
+            ut_in,
+            ut_out,
+            ut_exp,
+        )) = row
+        else {
+            continue;
+        };
+        if f_status != 0 || f_reason != crate::db::FORWARD_PAUSE_QUOTA {
+            continue;
+        }
+        if !eval_forward_policy(
+            user_id, t_exists, t_status, u_exists, u_role_id, u_status, u_flow_gb, u_flow_mib,
+            u_in, u_out, u_exp, ut_exists, ut_status, ut_flow_gb, ut_flow_mib, ut_in, ut_out,
+            ut_exp, now,
+        ) {
+            continue;
+        }
+        let updated = tx.execute(
+            "UPDATE forward SET status = 1, paused_reason = '', updated_time = ?1
+             WHERE id = ?2 AND status = 0 AND paused_reason = ?3",
+            params![now, fid, crate::db::FORWARD_PAUSE_QUOTA],
+        )?;
+        if updated == 1 {
+            restored.push(fid);
+        }
     }
-    Ok(ForwardPortBlockDesired::Open)
+    Ok(restored)
 }
 
 fn port_current_owner_desired_state(
@@ -1632,7 +1793,11 @@ async fn reconcile_forward_port_block_outcome(
     // unless the port is now unowned or owned by an Open forward.
     let should_block = match check_state(state) {
         Some(ForwardPortBlockDesired::NotOwned) => match check_current_owner(state) {
-            Some(Some((_, ForwardPortBlockDesired::Open))) | Some(None) => false,
+            Some(Some((new_fid, ForwardPortBlockDesired::Open))) => {
+                let _ = queue_forward_port_unblock(state, new_fid, node_id, port);
+                false
+            }
+            Some(None) => false,
             _ => true,
         },
         _ => true,
@@ -1900,15 +2065,42 @@ pub async fn drain_all_pending_forward_unblocks(state: &AppState) {
     }
 }
 
-/// Unblock-or-queue every currently desired-`Open` agent forward port
-/// belonging to `user_id`, then resync online affected nodes. Never
-/// touches paused forwards (`forward.status != 1`).
+/// Restore `paused_reason = 'quota'` forwards whose policy is now allowed,
+/// then unblock-or-queue every currently desired-`Open` agent forward port
+/// belonging to `user_id` and resync online affected nodes. Never touches
+/// manual or legacy empty-reason pauses (`paused_reason != 'quota'`).
 pub async fn unblock_open_forwards_for_user(state: &AppState, user_id: i64) -> Vec<String> {
     let now = Utc::now().timestamp_millis();
+    let mut errs = Vec::new();
     let open_ports: Vec<(i64, i64, u16)> = {
-        let Ok(conn) = state.db.get() else {
+        let Ok(mut conn) = state.db.get() else {
             return vec!["数据库不可用，无法查询待解封转发".to_string()];
         };
+        let restore_res: Result<()> = (|| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let quota_fids: Vec<i64> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM forward
+                     WHERE user_id = ?1 AND status = 0 AND paused_reason = ?2
+                     ORDER BY id ASC",
+                )?;
+                let rows = stmt
+                    .query_map(params![user_id, crate::db::FORWARD_PAUSE_QUOTA], |r| {
+                        r.get::<_, i64>(0)
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                rows
+            };
+            if !quota_fids.is_empty() {
+                restore_quota_paused_forwards_in_tx(&tx, &quota_fids, now)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })();
+        if let Err(e) = restore_res {
+            warn!(user_id, %e, "failed to restore quota-paused forwards during policy recovery");
+            errs.push(format!("恢复配额暂停转发失败: {e}"));
+        }
         let rows: Vec<(i64, i64, i64)> = match conn.prepare(
             "SELECT f.id, fp.node_id, fp.port
              FROM forward f
@@ -1926,7 +2118,10 @@ pub async fn unblock_open_forwards_for_user(state: &AppState, user_id: i64) -> V
                 .ok()
                 .map(|it| it.flatten().collect())
                 .unwrap_or_default(),
-            Err(e) => return vec![format!("查询待解封转发失败: {e}")],
+            Err(e) => {
+                errs.push(format!("查询待解封转发失败: {e}"));
+                return errs;
+            }
         };
         let mut out = Vec::new();
         for (fid, nid, p) in rows {
@@ -1942,7 +2137,6 @@ pub async fn unblock_open_forwards_for_user(state: &AppState, user_id: i64) -> V
         }
         out
     };
-    let mut errs = Vec::new();
     let mut nodes = HashSet::new();
     for (fid, nid, port) in open_ports {
         nodes.insert(nid);

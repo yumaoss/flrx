@@ -2301,6 +2301,7 @@ fn find_elements_keyword(body: &str) -> Option<&str> {
 }
 
 fn resolve_service_port(name: &str) -> Option<u16> {
+    static SERV_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
     if name.is_empty()
         || name.len() > 32
         || !name.bytes().any(|b| b.is_ascii_alphabetic())
@@ -2311,15 +2312,24 @@ fn resolve_service_port(name: &str) -> Option<u16> {
         return None;
     }
     let cname = std::ffi::CString::new(name).ok()?;
+    let _guard = SERV_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut resolved: Option<u16> = None;
     for proto in ["tcp", "udp"] {
         let cproto = std::ffi::CString::new(proto).ok()?;
         let ent = unsafe { libc::getservbyname(cname.as_ptr(), cproto.as_ptr()) };
         if !ent.is_null() {
-            let raw = unsafe { (*ent).s_port };
-            return Some(u16::from_be(raw as u16));
+            let port = u16::from_be(unsafe { (*ent).s_port } as u16);
+            match resolved {
+                Some(prev) if prev != port => return None,
+                None => resolved = Some(port),
+                Some(_) => {}
+            }
         }
     }
-    None
+    resolved
 }
 
 #[cfg(test)]

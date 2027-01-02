@@ -3697,19 +3697,31 @@ pub async fn node_nftables_reconcile(
     Json(req): Json<Value>,
 ) -> ApiResult {
     let node_id = i64_field(&req, &["nodeId"], 0);
-    match sync_node_nft_forwards(&state, node_id).await {
-        Ok(()) => {
-            if let Err(e) = crate::nft_sync::unblock_open_ports_on_node(&state, node_id).await {
-                tracing::warn!(node_id, %e, "reconcile: unblocking desired-open ports failed");
-                return err_msg(format!("已下发 nftables 规则，但解封活跃端口失败: {e}"));
-            }
+    let sync_res = sync_node_nft_forwards(&state, node_id).await;
+    let unblock_res = crate::nft_sync::unblock_open_ports_on_node(&state, node_id).await;
+    match (sync_res, unblock_res) {
+        (Ok(()), Ok(())) => {
             if let Err(e) = crate::nft_sync::drain_pending_forward_unblocks(&state, node_id).await {
                 tracing::warn!(node_id, %e, "reconcile: draining pending forward unblocks failed");
                 return err_msg(format!("已下发 nftables 规则，但补发待解封端口失败: {e}"));
             }
             ok(json!({ "ok": true, "message": "已下发 nftables 规则" }))
         }
-        Err(e) => err_msg(format!("下发 nftables 规则失败: {e}")),
+        (Ok(()), Err(e)) => {
+            tracing::warn!(node_id, %e, "reconcile: unblocking desired-open ports failed");
+            err_msg(format!("已下发 nftables 规则，但解封活跃端口失败: {e}"))
+        }
+        (Err(sync_err), Ok(())) => {
+            err_msg(format!(
+                "下发 nftables 规则失败（已为活跃端口排队待重连解封）: {sync_err}"
+            ))
+        }
+        (Err(sync_err), Err(unblock_err)) => {
+            tracing::warn!(node_id, %unblock_err, "reconcile: queueing desired-open ports after sync failure failed");
+            err_msg(format!(
+                "下发 nftables 规则失败: {sync_err}；且解封/入队活跃端口失败: {unblock_err}"
+            ))
+        }
     }
 }
 

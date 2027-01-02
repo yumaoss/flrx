@@ -603,6 +603,36 @@ pub async fn tunnel_update(State(state): State<AppState>, Json(req): Json<Value>
             }
         }
 
+        let restored_quota_fids: Vec<i64> = if status == 1 {
+            let quota_fids: Vec<i64> = match tx.prepare(
+                "SELECT id FROM forward
+                 WHERE tunnel_id = ?1 AND status = 0 AND paused_reason = ?2
+                 ORDER BY id ASC",
+            ) {
+                Ok(mut s) => match s.query_map(
+                    params![id, crate::db::FORWARD_PAUSE_QUOTA],
+                    |r| r.get::<_, i64>(0),
+                ) {
+                    Ok(rows) => match rows.collect::<std::result::Result<Vec<_>, _>>() {
+                        Ok(v) => v,
+                        Err(e) => return err_code(-2, format!("查询配额暂停转发失败: {e}")),
+                    },
+                    Err(e) => return err_code(-2, format!("查询配额暂停转发失败: {e}")),
+                },
+                Err(e) => return err_code(-2, format!("查询配额暂停转发失败: {e}")),
+            };
+            if quota_fids.is_empty() {
+                Vec::new()
+            } else {
+                match crate::nft_sync::restore_quota_paused_forwards_in_tx(&tx, &quota_fids, now) {
+                    Ok(v) => v,
+                    Err(e) => return err_code(-2, format!("恢复配额暂停转发失败: {e}")),
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
         let has_chain_update = req.get("inNodeId").and_then(|v| v.as_array()).is_some()
             || (cur_type == 2
                 && (req.get("outNodeId").is_some() || req.get("chainNodes").is_some()));
@@ -736,6 +766,17 @@ pub async fn tunnel_update(State(state): State<AppState>, Json(req): Json<Value>
                 Err(e) => return err_code(-2, format!("查询隧道活跃转发失败: {e}")),
             };
             for fid in fids {
+                match crate::routes::forward::load_agent_forward_ports(&tx, fid) {
+                    Ok(ports) => {
+                        for (nid, port) in ports {
+                            active_ports_to_unblock.push((fid, nid, port));
+                        }
+                    }
+                    Err(e) => return err_code(-2, e),
+                }
+            }
+        } else if !restored_quota_fids.is_empty() {
+            for fid in restored_quota_fids {
                 match crate::routes::forward::load_agent_forward_ports(&tx, fid) {
                     Ok(ports) => {
                         for (nid, port) in ports {
@@ -1234,21 +1275,42 @@ pub async fn tunnel_batch_redeploy(
     let mut success_count = 0;
     let mut fail_count = 0;
     for tid in ids {
-        let nids: Vec<i64> = state
+        let nids_res: Result<Vec<i64>, String> = state
             .db
             .get()
-            .ok()
+            .map_err(|e| e.to_string())
             .and_then(|conn| {
-                conn.prepare("SELECT node_id FROM chain_tunnel WHERE tunnel_id = ?1")
-                    .ok()
-                    .and_then(|mut s| s.query_map(params![tid], |r| r.get(0)).ok().map(|it| it.flatten().collect()))
-            })
-            .unwrap_or_default();
+                let mut s = conn
+                    .prepare(
+                        "SELECT DISTINCT node_id FROM (
+                             SELECT node_id FROM chain_tunnel WHERE tunnel_id = ?1
+                             UNION
+                             SELECT fp.node_id FROM forward_port fp
+                             JOIN forward f ON f.id = fp.forward_id
+                             WHERE f.tunnel_id = ?1
+                         ) WHERE node_id > 0",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = s
+                    .query_map(params![tid], |r| r.get::<_, i64>(0))
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())
+            });
+        let nids = match nids_res {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(tunnel_id = tid, error = %e, "tunnel batch redeploy: query nodes failed");
+                fail_count += 1;
+                continue;
+            }
+        };
         let mut ok_flag = true;
         for nid in nids {
             if sync_node_nft_forwards(&state, nid).await.is_err() {
                 ok_flag = false;
-            } else if let Err(e) = crate::nft_sync::unblock_open_ports_on_node(&state, nid).await {
+            }
+            if let Err(e) = crate::nft_sync::unblock_open_ports_on_node(&state, nid).await {
                 tracing::warn!(tunnel_id = tid, node_id = nid, error = %e, "tunnel batch redeploy: unblock failed");
                 ok_flag = false;
             }

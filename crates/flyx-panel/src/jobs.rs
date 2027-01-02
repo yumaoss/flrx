@@ -2721,4 +2721,207 @@ mod tests {
             .unwrap();
         assert_eq!((p_status, p_reason), (0, "manual".to_string()));
     }
+
+    #[tokio::test]
+    async fn monthly_flow_reset_recovers_enforce_quota_paused_forwards_without_touching_manual_or_legacy() {
+        let (pool, jwt) = crate::db::init_memory_pool("test-jwt-secret").unwrap();
+        let cfg = crate::config::PanelConfig {
+            addr: "127.0.0.1:0".into(),
+            db_path: std::path::PathBuf::from(":memory:"),
+            jwt_secret: jwt.clone(),
+            frontend_dir: std::path::PathBuf::from("/nonexistent-frontend"),
+            builtin_status_theme_dir: std::path::PathBuf::from("/nonexistent-theme"),
+            status_themes_dir: std::path::PathBuf::from("/nonexistent-themes"),
+            version: "4.4.0-test".into(),
+            agent_bin_dir: std::path::PathBuf::from("/nonexistent-bin"),
+            trusted_proxies: Vec::new(),
+            cors_allowed_origins: Vec::new(),
+        };
+        let state = AppState::new(cfg, pool, jwt);
+        let node_id = 990_502;
+        let now_ms = Utc::now().timestamp_millis();
+        let old_ts = now_ms - 40 * 86_400_000;
+        {
+            let conn = state.db.get().unwrap();
+            conn.execute(
+                "INSERT INTO node (id, name, secret, server_ip, status, forward_mode, created_time, updated_time)
+                 VALUES (?1, 'mr-enf', 'secret-mr-enf', '203.0.113.56', 1, 'agent', 0, 0)",
+                params![node_id],
+            )
+            .unwrap();
+        }
+        {
+            let conn = state.db.get().unwrap();
+            conn.execute(
+                "INSERT INTO tunnel (id, name, type, created_time, updated_time, status, flow)
+                 VALUES (1, 't', 1, 0, 0, 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO \"user\" (id, user, pwd, role_id, flow, flow_mib, in_flow, out_flow, flow_reset_time, flow_reset_at, created_time, status)
+                 VALUES (56, 'bob', 'x', 1, 0, 1, 2000000, 0, 1, ?1, ?1, 1)",
+                params![old_ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO user_tunnel (user_id, tunnel_id, status) VALUES (56, 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO forward (id, user_id, user_name, name, tunnel_id, remote_addr, created_time, updated_time, status, paused_reason)
+                 VALUES (601, 56, 'bob', 'active-over', 1, '198.51.100.11:443', 0, 0, 1, ''),
+                        (602, 56, 'bob', 'manual-pause', 1, '198.51.100.12:443', 0, 0, 0, 'manual'),
+                        (603, 56, 'bob', 'legacy-pause', 1, '198.51.100.13:443', 0, 0, 0, '')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO forward_port (forward_id, node_id, port, hop_index, target_addr)
+                 VALUES (601, ?1, 27011, 0, ''), (602, ?1, 27012, 0, ''), (603, ?1, 27013, 0, '')",
+                params![node_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO forward_unblock_pending (forward_id, node_id, port, created_time)
+                 VALUES (601, ?1, 27011, 0)",
+                params![node_id],
+            )
+            .unwrap();
+        }
+        let mut rx = state.ws.insert_test_session(node_id, "secret-mr-enf").await;
+        let test_crypto =
+            flyx_common::crypto::AesCrypto::new_ws_v2("secret-mr-enf").expect("test crypto");
+        let decrypt_cmd = |msg: axum::extract::ws::Message| -> serde_json::Value {
+            let env: flyx_common::protocol::EncryptedMessage =
+                serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            let aad = flyx_common::crypto::ws_aad(
+                flyx_common::crypto::WS_DIR_PANEL_TO_AGENT,
+                env.timestamp,
+            );
+            let (plain, _) = test_crypto.decrypt_with_aad(&env.data, &aad).unwrap();
+            serde_json::from_slice(&plain).unwrap()
+        };
+
+        // 1. Enforce runs first while over quota: pauses 601 with paused_reason='quota',
+        // clears pending, and may also retry blocking already-paused 602/603.
+        let st = state.clone();
+        let mut enforce_task = tokio::spawn(async move {
+            crate::nft_sync::enforce_user_forward_quota(&st, 56).await;
+        });
+        let mut blocked_ports = std::collections::BTreeSet::new();
+        loop {
+            tokio::select! {
+                res = &mut enforce_task => {
+                    res.unwrap();
+                    break;
+                }
+                msg = rx.recv() => {
+                    let cmd = decrypt_cmd(msg.expect("ws command during enforce"));
+                    assert_eq!(cmd["type"], "NftForwardSetBlocked");
+                    assert_eq!(cmd["data"]["blocked"], true);
+                    blocked_ports.insert(cmd["data"]["port"].as_i64().unwrap());
+                    assert!(
+                        state
+                            .ws
+                            .complete_test_command(
+                                node_id,
+                                flyx_common::protocol::CommandResponse {
+                                    r#type: "test".into(),
+                                    success: true,
+                                    message: String::new(),
+                                    data: None,
+                                    request_id: None,
+                                },
+                            )
+                            .await
+                    );
+                }
+            }
+        }
+        assert!(blocked_ports.contains(&27011), "enforce must block 27011: {blocked_ports:?}");
+
+        let (s601, r601): (i32, String) = state
+            .db
+            .get()
+            .unwrap()
+            .query_row(
+                "SELECT status, paused_reason FROM forward WHERE id = 601",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((s601, r601), (0, "quota".to_string()));
+        let pending_mid: i64 = state
+            .db
+            .get()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM forward_unblock_pending WHERE forward_id = 601",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending_mid, 0);
+
+        // 2. Monthly reset clears traffic, restores 601 to status=1 / reason='', unblocks 27011, and resyncs.
+        let st = state.clone();
+        let reset_task = tokio::spawn(async move {
+            run_due_monthly_flow_resets(&st).await;
+        });
+        let unblock_json = decrypt_cmd(rx.recv().await.expect("unblock command for 601"));
+        assert_eq!(unblock_json["type"], "NftForwardSetBlocked");
+        assert_eq!(unblock_json["data"]["port"], 27011);
+        assert_eq!(unblock_json["data"]["blocked"], false);
+        assert!(
+            state
+                .ws
+                .complete_test_command(
+                    node_id,
+                    flyx_common::protocol::CommandResponse {
+                        r#type: "test".into(),
+                        success: true,
+                        message: String::new(),
+                        data: None,
+                        request_id: None,
+                    },
+                )
+                .await
+        );
+        let _sync_msg = rx.recv().await.expect("resync command after monthly reset");
+        assert!(
+            state
+                .ws
+                .complete_test_command(
+                    node_id,
+                    flyx_common::protocol::CommandResponse {
+                        r#type: "test".into(),
+                        success: true,
+                        message: String::new(),
+                        data: None,
+                        request_id: None,
+                    },
+                )
+                .await
+        );
+        reset_task.await.unwrap();
+        assert!(rx.try_recv().is_err(), "manual/legacy paused forwards must not be unblocked");
+
+        let status_of = |fid: i64| -> (i32, String) {
+            state
+                .db
+                .get()
+                .unwrap()
+                .query_row(
+                    "SELECT status, paused_reason FROM forward WHERE id = ?1",
+                    params![fid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap()
+        };
+        assert_eq!(status_of(601), (1, "".to_string()));
+        assert_eq!(status_of(602), (0, "manual".to_string()));
+        assert_eq!(status_of(603), (0, "".to_string()));
+    }
 }

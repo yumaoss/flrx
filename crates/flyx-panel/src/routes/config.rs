@@ -4058,7 +4058,8 @@ pub async fn backup_import(
                     }
                 }
             }
-            let mut imported_pending_keys: Vec<(i64, i64, i64)> = Vec::new();
+            let mut imported_pending_keys: std::collections::HashSet<(i64, i64, i64)> =
+                std::collections::HashSet::new();
             if let Some(pendings) = req.get("forwardUnblockPending").and_then(|v| v.as_array()) {
                 for p in pendings {
                     let forward_id = p.get("forwardId").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -4079,7 +4080,9 @@ pub async fn backup_import(
                             created_time = excluded.created_time",
                         params![forward_id, node_id, port, created_time],
                     ) {
-                        Ok(_) => imported_pending_keys.push((forward_id, node_id, port)),
+                        Ok(_) => {
+                            imported_pending_keys.insert((forward_id, node_id, port));
+                        }
                         Err(e) => record_import_error(
                             &mut import_errors,
                             &mut import_error_total,

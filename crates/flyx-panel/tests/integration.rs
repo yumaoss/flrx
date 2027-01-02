@@ -6249,6 +6249,12 @@ async fn backup_roundtrip_forward_unblock_pending_and_prunes_stale() {
         .execute("DELETE FROM forward_unblock_pending", [])
         .unwrap();
     let mut payload = exported.clone();
+    // Duplicate an exported pending entry to verify forwardUnblockPendingImported does not double-count.
+    if let Some(arr) = payload["forwardUnblockPending"].as_array_mut() {
+        if let Some(first) = arr.first().cloned() {
+            arr.push(first);
+        }
+    }
     payload["confirmSensitive"] = json!(true);
     payload["types"] = json!(["nodes", "tunnels", "forwards"]);
     if let Some(arr) = payload["nodes"].as_array_mut() {
@@ -6793,6 +6799,464 @@ async fn external_to_agent_switch_and_batch_redeploy_unblock_open_ports() {
                 && c.data.get("blocked").and_then(|v| v.as_bool()) == Some(false)
         }));
     }
+
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn enforce_quota_pause_recovers_on_user_update_batch_assign_and_tunnel_reenable() {
+    let (host, client, shutdown_tx, pool) = spawn_test_server_with_pool().await;
+    let admin_tok = login_token(&client, &host, "admin_user", "admin_user").await;
+
+    let nid = api_post(
+        &client,
+        &host,
+        "/api/v1/node/create",
+        Some(&admin_tok),
+        json!({"name": "qp-node", "serverIp": "203.0.113.151", "port": "30300-30320"}),
+    )
+    .await["data"]["id"]
+        .as_i64()
+        .unwrap();
+    let secret: String = pool
+        .get()
+        .unwrap()
+        .query_row(
+            "SELECT secret FROM node WHERE id = ?1",
+            rusqlite::params![nid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let agent = connect_mock_agent(&host, &secret).await;
+    let t1 = api_post(
+        &client,
+        &host,
+        "/api/v1/tunnel/create",
+        Some(&admin_tok),
+        json!({"name": "qp-t1", "type": 1, "flow": 1, "inNodeId": [{"nodeId": nid}]}),
+    )
+    .await["data"]["id"]
+        .as_i64()
+        .unwrap();
+    let t2 = api_post(
+        &client,
+        &host,
+        "/api/v1/tunnel/create",
+        Some(&admin_tok),
+        json!({"name": "qp-t2", "type": 1, "flow": 1, "inNodeId": [{"nodeId": nid}]}),
+    )
+    .await["data"]["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        api_post(
+            &client,
+            &host,
+            "/api/v1/user/create",
+            Some(&admin_tok),
+            json!({"user": "qpuser", "pwd": "qp_user_password", "flow": 100, "flowMiB": 0, "num": 10}),
+        )
+        .await["code"],
+        0
+    );
+    let users = api_post(&client, &host, "/api/v1/user/list", Some(&admin_tok), json!({})).await;
+    let uid = users["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["user"] == "qpuser")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        api_post(
+            &client,
+            &host,
+            "/api/v1/tunnel/user/batch-assign",
+            Some(&admin_tok),
+            json!({"userId": uid, "tunnels": [{"tunnelId": t1}, {"tunnelId": t2}]}),
+        )
+        .await["code"],
+        0
+    );
+    let user_tok = login_token(&client, &host, "qpuser", "qp_user_password").await;
+
+    for (name, tid, port) in [
+        ("qp-f1", t1, 30301),
+        ("qp-f2", t1, 30302),
+        ("qp-f3", t2, 30303),
+        ("qp-manual", t1, 30304),
+        ("qp-legacy", t1, 30305),
+    ] {
+        let res = api_post(
+            &client,
+            &host,
+            "/api/v1/forward/create",
+            Some(&user_tok),
+            json!({"name": name, "tunnelId": tid, "inPort": port, "remoteAddr": "198.51.100.71:443"}),
+        )
+        .await;
+        assert_eq!(res["code"], 0, "{res}");
+    }
+    let fid_of = |name: &str| -> i64 {
+        pool.get()
+            .unwrap()
+            .query_row("SELECT id FROM forward WHERE name = ?1", rusqlite::params![name], |r| r.get(0))
+            .unwrap()
+    };
+    let status_of = |fid: i64| -> (i32, String) {
+        pool.get()
+            .unwrap()
+            .query_row(
+                "SELECT status, paused_reason FROM forward WHERE id = ?1",
+                rusqlite::params![fid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    };
+    let f1 = fid_of("qp-f1");
+    let f2 = fid_of("qp-f2");
+    let f3 = fid_of("qp-f3");
+    let f_manual = fid_of("qp-manual");
+    let f_legacy = fid_of("qp-legacy");
+
+    {
+        let conn = pool.get().unwrap();
+        conn.execute(
+            "UPDATE forward SET status = 0, paused_reason = 'manual' WHERE id = ?1",
+            rusqlite::params![f_manual],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE forward SET status = 0, paused_reason = '' WHERE id = ?1",
+            rusqlite::params![f_legacy],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE \"user\" SET in_flow = 2000000, out_flow = 0 WHERE id = ?1",
+            rusqlite::params![uid],
+        )
+        .unwrap();
+    }
+
+    // 1. Trigger enforce via user/update keeping user over quota -> f1/f2/f3 paused as 'quota' and blocked.
+    let before = agent.commands.lock().unwrap().len();
+    let lower = api_post(
+        &client,
+        &host,
+        "/api/v1/user/update",
+        Some(&admin_tok),
+        json!({"id": uid, "user": "qpuser", "flow": 0, "flowMiB": 1, "num": 10, "status": 1}),
+    )
+    .await;
+    assert_eq!(lower["code"], 0, "{lower}");
+    for fid in [f1, f2, f3] {
+        assert_eq!(status_of(fid), (0, "quota".to_string()));
+    }
+    for port in [30301, 30302, 30303] {
+        assert!(
+            agent
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .skip(before)
+                .any(|c| {
+                    c.r#type == "NftForwardSetBlocked"
+                        && c.data.get("port").and_then(|v| v.as_i64()) == Some(port)
+                        && c.data.get("blocked").and_then(|v| v.as_bool()) == Some(true)
+                }),
+            "enforce must block port {port}"
+        );
+    }
+
+    // 2. Raise quota via user/update -> f1/f2/f3 auto-restore & unblock; manual/legacy stay paused & blocked.
+    let before = agent.commands.lock().unwrap().len();
+    let raise = api_post(
+        &client,
+        &host,
+        "/api/v1/user/update",
+        Some(&admin_tok),
+        json!({"id": uid, "user": "qpuser", "flow": 100, "flowMiB": 0, "num": 10, "status": 1}),
+    )
+    .await;
+    assert_eq!(raise["code"], 0, "{raise}");
+    for fid in [f1, f2, f3] {
+        assert_eq!(status_of(fid), (1, "".to_string()));
+    }
+    {
+        let cmds = agent.commands.lock().unwrap();
+        for port in [30301, 30302, 30303] {
+            assert!(
+                cmds.iter().skip(before).any(|c| {
+                    c.r#type == "NftForwardSetBlocked"
+                        && c.data.get("port").and_then(|v| v.as_i64()) == Some(port)
+                        && c.data.get("blocked").and_then(|v| v.as_bool()) == Some(false)
+                }),
+                "user/update raising quota must unblock port {port}"
+            );
+        }
+        for port in [30304, 30305] {
+            assert!(
+                !cmds.iter().skip(before).any(|c| {
+                    c.r#type == "NftForwardSetBlocked"
+                        && c.data.get("port").and_then(|v| v.as_i64()) == Some(port)
+                        && c.data.get("blocked").and_then(|v| v.as_bool()) == Some(false)
+                }),
+                "manual/legacy paused port {port} must never be unblocked"
+            );
+        }
+    }
+
+    // 3. Revoke t1 grant via batch-assign (enforce sets f1/f2 to quota-pause), then restore t1 -> f1/f2 recover.
+    let revoke = api_post(
+        &client,
+        &host,
+        "/api/v1/tunnel/user/batch-assign",
+        Some(&admin_tok),
+        json!({"userId": uid, "tunnels": [{"tunnelId": t2}]}),
+    )
+    .await;
+    assert_eq!(revoke["code"], 0, "{revoke}");
+    assert_eq!(status_of(f1), (0, "quota".to_string()));
+    assert_eq!(status_of(f2), (0, "quota".to_string()));
+    assert_eq!(status_of(f3), (1, "".to_string()));
+
+    let before = agent.commands.lock().unwrap().len();
+    let restore = api_post(
+        &client,
+        &host,
+        "/api/v1/tunnel/user/batch-assign",
+        Some(&admin_tok),
+        json!({"userId": uid, "tunnels": [{"tunnelId": t1}, {"tunnelId": t2}]}),
+    )
+    .await;
+    assert_eq!(restore["code"], 0, "{restore}");
+    assert_eq!(status_of(f1), (1, "".to_string()));
+    assert_eq!(status_of(f2), (1, "".to_string()));
+    {
+        let cmds = agent.commands.lock().unwrap();
+        for port in [30301, 30302] {
+            assert!(
+                cmds.iter().skip(before).any(|c| {
+                    c.r#type == "NftForwardSetBlocked"
+                        && c.data.get("port").and_then(|v| v.as_i64()) == Some(port)
+                        && c.data.get("blocked").and_then(|v| v.as_bool()) == Some(false)
+                }),
+                "batch-assign restoring grant must unblock quota-paused port {port}"
+            );
+        }
+        for port in [30304, 30305] {
+            assert!(!cmds.iter().skip(before).any(|c| {
+                c.r#type == "NftForwardSetBlocked"
+                    && c.data.get("port").and_then(|v| v.as_i64()) == Some(port)
+                    && c.data.get("blocked").and_then(|v| v.as_bool()) == Some(false)
+            }));
+        }
+    }
+
+    // 4. Disable t2 and quota-pause f3, then status-only tunnel/update re-enable -> f3 recovers.
+    {
+        let conn = pool.get().unwrap();
+        conn.execute("UPDATE tunnel SET status = 0 WHERE id = ?1", rusqlite::params![t2])
+            .unwrap();
+        conn.execute(
+            "UPDATE forward SET status = 0, paused_reason = 'quota' WHERE id = ?1",
+            rusqlite::params![f3],
+        )
+        .unwrap();
+    }
+    let before = agent.commands.lock().unwrap().len();
+    let reenable = api_post(
+        &client,
+        &host,
+        "/api/v1/tunnel/update",
+        Some(&admin_tok),
+        json!({"id": t2, "name": "qp-t2", "status": 1}),
+    )
+    .await;
+    assert_eq!(reenable["code"], 0, "{reenable}");
+    assert_eq!(status_of(f3), (1, "".to_string()));
+    assert!(
+        agent
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(before)
+            .any(|c| {
+                c.r#type == "NftForwardSetBlocked"
+                    && c.data.get("port").and_then(|v| v.as_i64()) == Some(30303)
+                    && c.data.get("blocked").and_then(|v| v.as_bool()) == Some(false)
+            }),
+        "tunnel/update re-enable must unblock quota-paused port 30303"
+    );
+    assert_eq!(status_of(f_manual), (0, "manual".to_string()));
+    assert_eq!(status_of(f_legacy), (0, "".to_string()));
+
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn offline_reconcile_and_batch_redeploy_queue_unblocks_for_reconnect() {
+    let (host, client, shutdown_tx, pool) = spawn_test_server_with_pool().await;
+    let admin_tok = login_token(&client, &host, "admin_user", "admin_user").await;
+
+    let nid = api_post(
+        &client,
+        &host,
+        "/api/v1/node/create",
+        Some(&admin_tok),
+        json!({"name": "offrec-node", "serverIp": "203.0.113.152", "port": "30310-30320"}),
+    )
+    .await["data"]["id"]
+        .as_i64()
+        .unwrap();
+    let secret: String = pool
+        .get()
+        .unwrap()
+        .query_row(
+            "SELECT secret FROM node WHERE id = ?1",
+            rusqlite::params![nid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let agent = connect_mock_agent(&host, &secret).await;
+    let tid = api_post(
+        &client,
+        &host,
+        "/api/v1/tunnel/create",
+        Some(&admin_tok),
+        json!({"name": "offrec-tunnel", "type": 1, "flow": 1, "inNodeId": [{"nodeId": nid}]}),
+    )
+    .await["data"]["id"]
+        .as_i64()
+        .unwrap();
+    for (name, port) in [("offrec-open", 30311), ("offrec-paused", 30312)] {
+        assert_eq!(
+            api_post(
+                &client,
+                &host,
+                "/api/v1/forward/create",
+                Some(&admin_tok),
+                json!({"name": name, "tunnelId": tid, "inPort": port, "remoteAddr": "198.51.100.82:443"}),
+            )
+            .await["code"],
+            0
+        );
+    }
+    let f_open: i64 = pool
+        .get()
+        .unwrap()
+        .query_row("SELECT id FROM forward WHERE name = 'offrec-open'", [], |r| r.get(0))
+        .unwrap();
+    let f_paused: i64 = pool
+        .get()
+        .unwrap()
+        .query_row("SELECT id FROM forward WHERE name = 'offrec-paused'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        api_post(&client, &host, "/api/v1/forward/pause", Some(&admin_tok), json!({"id": f_paused}))
+            .await["code"],
+        0
+    );
+
+    // Take node offline and clear any pending rows.
+    agent.disconnect();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let status: i32 = pool
+            .get()
+            .unwrap()
+            .query_row("SELECT status FROM node WHERE id = ?1", rusqlite::params![nid], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        if status == 0 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "node did not go offline");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let clear_pending = || {
+        pool.get()
+            .unwrap()
+            .execute("DELETE FROM forward_unblock_pending", [])
+            .unwrap();
+    };
+    let pending_ports = || -> Vec<(i64, i64)> {
+        let conn = pool.get().unwrap();
+        let mut s = conn
+            .prepare("SELECT forward_id, port FROM forward_unblock_pending WHERE node_id = ?1 ORDER BY forward_id, port")
+            .unwrap();
+        let rows: Vec<(i64, i64)> = s
+            .query_map(rusqlite::params![nid], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .flatten()
+            .collect();
+        rows
+    };
+
+    // 1. Offline node/nftables/reconcile returns error AND still queues f_open (not f_paused).
+    clear_pending();
+    let rec = api_post(
+        &client,
+        &host,
+        "/api/v1/node/nftables/reconcile",
+        Some(&admin_tok),
+        json!({"nodeId": nid}),
+    )
+    .await;
+    assert_ne!(rec["code"], 0, "offline reconcile must report failure: {rec}");
+    assert_eq!(pending_ports(), vec![(f_open, 30311)]);
+
+    // 2. Offline admin forward/batch-redeploy reports failCount AND still queues f_open (not f_paused).
+    clear_pending();
+    let fre = api_post(
+        &client,
+        &host,
+        "/api/v1/forward/batch-redeploy",
+        Some(&admin_tok),
+        json!({"ids": [f_open, f_paused]}),
+    )
+    .await;
+    assert_eq!(fre["code"], 0, "{fre}");
+    assert!(fre["data"]["failCount"].as_i64().unwrap_or(0) >= 1, "{fre}");
+    assert_eq!(pending_ports(), vec![(f_open, 30311)]);
+
+    // 3. Offline tunnel/batch-redeploy reports failCount == 1 AND still queues f_open (not f_paused).
+    clear_pending();
+    let tre = api_post(
+        &client,
+        &host,
+        "/api/v1/tunnel/batch-redeploy",
+        Some(&admin_tok),
+        json!({"ids": [tid]}),
+    )
+    .await;
+    assert_eq!(tre["code"], 0, "{tre}");
+    assert_eq!(tre["data"]["failCount"], 1, "{tre}");
+    assert_eq!(pending_ports(), vec![(f_open, 30311)]);
+
+    // Reconnect: pending unblock replays for 30311, clears table, and never touches 30312.
+    let agent2 = connect_mock_agent(&host, &secret).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if pending_ports().is_empty()
+            && agent2.has_command("NftForwardSetBlocked", |c| {
+                c.data.get("port").and_then(|v| v.as_i64()) == Some(30311)
+                    && c.data.get("blocked").and_then(|v| v.as_bool()) == Some(false)
+            })
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "queued unblock was not replayed on reconnect");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(!agent2.has_command("NftForwardSetBlocked", |c| {
+        c.data.get("port").and_then(|v| v.as_i64()) == Some(30312)
+            && c.data.get("blocked").and_then(|v| v.as_bool()) == Some(false)
+    }));
 
     let _ = shutdown_tx.send(true);
 }
