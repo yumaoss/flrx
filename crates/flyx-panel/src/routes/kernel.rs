@@ -1168,6 +1168,7 @@ pub async fn kernel_control(
                     for sql in [
                         "DELETE FROM forward_port WHERE forward_id = ?1",
                         "DELETE FROM nft_rule_binding WHERE forward_id = ?1",
+                        "DELETE FROM forward_unblock_pending WHERE forward_id = ?1",
                         "DELETE FROM nft_counter_state WHERE forward_id = ?1",
                         "DELETE FROM forward WHERE id = ?1",
                     ] {
@@ -3847,6 +3848,7 @@ pub async fn inbound_delete(State(state): State<AppState>, Json(req): Json<Value
             for sql in [
                 "DELETE FROM forward_port WHERE forward_id = ?1",
                 "DELETE FROM nft_rule_binding WHERE forward_id = ?1",
+                "DELETE FROM forward_unblock_pending WHERE forward_id = ?1",
                 "DELETE FROM nft_counter_state WHERE forward_id = ?1",
                 "DELETE FROM forward WHERE id = ?1",
             ] {
@@ -6262,6 +6264,7 @@ pub async fn inbound_relay_delete(State(state): State<AppState>, Json(req): Json
                 for sql in [
                     "DELETE FROM forward_port WHERE forward_id = ?1",
                     "DELETE FROM nft_rule_binding WHERE forward_id = ?1",
+                    "DELETE FROM forward_unblock_pending WHERE forward_id = ?1",
                     "DELETE FROM nft_counter_state WHERE forward_id = ?1",
                     "DELETE FROM forward WHERE id = ?1",
                 ] {

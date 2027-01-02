@@ -5,7 +5,7 @@ use crate::middleware::{
 use crate::kernel::render::{
     reconcile_subscription_access, sync_all_kernels,
 };
-use crate::nft_sync::{enforce_user_forward_quota, reconcile_forward_port_block, sync_node_nft_forwards};
+use crate::nft_sync::{enforce_user_forward_quota, sync_node_nft_forwards};
 use crate::routes::helpers::{
     compute_flow_limit_bytes, err_code, err_msg, extract_client_ip, i64_field, i64_vec_field, ok,
     ok_empty, str_field, traffic_range_since_sec, ApiResult,
@@ -1248,6 +1248,10 @@ pub async fn user_delete(
             params![id],
         );
         let _ = tx.execute(
+            "DELETE FROM forward_unblock_pending WHERE forward_id IN (SELECT id FROM forward WHERE user_id = ?1)",
+            params![id],
+        );
+        let _ = tx.execute(
             "DELETE FROM nft_counter_state WHERE forward_id IN (SELECT id FROM forward WHERE user_id = ?1)",
             params![id],
         );
@@ -1494,10 +1498,10 @@ pub async fn user_reset_flow(State(state): State<AppState>, Json(req): Json<Valu
     let mut nodes_to_sync = std::collections::HashSet::new();
     for (fid, nid, port) in to_unblock {
         nodes_to_sync.insert(nid);
-        if state.ws.is_node_online(nid).await {
-            if let Err(e) = reconcile_forward_port_block(&state, fid, nid, port, true).await {
-                warn!(forward_id = fid, node_id = nid, port, error = %e, "flow reset: forward port unblock failed");
-            }
+        if let Err(e) =
+            crate::nft_sync::unblock_forward_port_or_queue(&state, fid, nid, port).await
+        {
+            warn!(forward_id = fid, node_id = nid, port, error = %e, "flow reset: forward port unblock failed");
         }
     }
     for nid in nodes_to_sync {

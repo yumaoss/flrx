@@ -268,6 +268,10 @@ fn clear_retained_nft_error_state(
             params![node_id],
         )?;
         tx.execute(
+            "DELETE FROM forward_unblock_pending WHERE node_id = ?1",
+            params![node_id],
+        )?;
+        tx.execute(
             "UPDATE node SET nft_error = '', nft_generation = '' WHERE id = ?1",
             params![node_id],
         )?;
@@ -330,6 +334,10 @@ fn forget_node_nft_state_locked(
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
             "DELETE FROM nft_rule_binding WHERE node_id = ?1",
+            params![node_id],
+        )?;
+        tx.execute(
+            "DELETE FROM forward_unblock_pending WHERE node_id = ?1",
             params![node_id],
         )?;
         tx.execute(
@@ -1352,6 +1360,182 @@ pub async fn reconcile_forward_port_block(
     bail!("转发端口阻断状态未能与数据库收敛")
 }
 
+fn queue_forward_port_unblock(state: &AppState, forward_id: i64, node_id: i64, port: u16) {
+    if forward_id <= 0 || node_id <= 0 || port == 0 {
+        return;
+    }
+    let now = Utc::now().timestamp_millis();
+    match state.db.get() {
+        Ok(conn) => {
+            if let Err(e) = conn.execute(
+                "INSERT INTO forward_unblock_pending (forward_id, node_id, port, created_time)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(forward_id, node_id, port) DO UPDATE SET
+                    created_time = excluded.created_time",
+                params![forward_id, node_id, port as i64, now],
+            ) {
+                warn!(
+                    forward_id,
+                    node_id,
+                    port,
+                    %e,
+                    "failed to persist pending forward port unblock"
+                );
+            }
+        }
+        Err(e) => warn!(
+            forward_id,
+            node_id,
+            port,
+            %e,
+            "db unavailable persisting pending forward port unblock"
+        ),
+    }
+}
+
+fn clear_pending_forward_unblock(state: &AppState, forward_id: i64, node_id: i64, port: u16) {
+    if let Ok(conn) = state.db.get() {
+        if let Err(e) = conn.execute(
+            "DELETE FROM forward_unblock_pending WHERE forward_id = ?1 AND node_id = ?2 AND port = ?3",
+            params![forward_id, node_id, port as i64],
+        ) {
+            warn!(
+                forward_id,
+                node_id,
+                port,
+                %e,
+                "failed to clear pending forward port unblock"
+            );
+        }
+    }
+}
+
+/// Reconcile one port toward open, persisting a durable retry when the
+/// node is offline or the agent command cannot converge. Replay happens
+/// on reconnect (and periodically while the node is online), otherwise
+/// an offline resume/reset would leave the agent's quota block in place
+/// forever because a later plan apply deliberately preserves it.
+pub async fn unblock_forward_port_or_queue(
+    state: &AppState,
+    forward_id: i64,
+    node_id: i64,
+    port: u16,
+) -> Result<()> {
+    if !state.ws.is_node_online(node_id).await {
+        queue_forward_port_unblock(state, forward_id, node_id, port);
+        return Ok(());
+    }
+    match reconcile_forward_port_block(state, forward_id, node_id, port, true).await {
+        Ok(()) => {
+            clear_pending_forward_unblock(state, forward_id, node_id, port);
+            Ok(())
+        }
+        Err(e) => {
+            queue_forward_port_unblock(state, forward_id, node_id, port);
+            Err(e)
+        }
+    }
+}
+
+/// Replay durable port-unblock requests for one (re)connected node.
+/// Re-checks the forward's live status before every command so a
+/// manually paused/deleted forward is never opened.
+pub async fn drain_pending_forward_unblocks(state: &AppState, node_id: i64) -> Result<()> {
+    if !state.ws.is_node_online(node_id).await {
+        return Ok(());
+    }
+    let pending: Vec<(i64, u16)> = {
+        let conn = state.db.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT forward_id, port FROM forward_unblock_pending
+             WHERE node_id = ?1 ORDER BY created_time ASC, forward_id ASC, port ASC",
+        )?;
+        let rows = stmt.query_map(params![node_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        rows.flatten()
+            .filter(|(_, port)| *port > 0 && *port <= 65535)
+            .map(|(forward_id, port)| (forward_id, port as u16))
+            .collect()
+    };
+    for (forward_id, port) in pending {
+        if !state.ws.is_node_online(node_id).await {
+            break;
+        }
+        let status = match state.db.get() {
+            Ok(conn) => match conn
+                .query_row(
+                    "SELECT status FROM forward WHERE id = ?1",
+                    params![forward_id],
+                    |r| r.get::<_, i32>(0),
+                )
+                .optional()
+            {
+                Ok(Some(status)) => Some(status == 1),
+                Ok(None) => {
+                    // Forward deleted while pending: drop the request.
+                    if let Ok(conn) = state.db.get() {
+                        let _ = conn.execute(
+                            "DELETE FROM forward_unblock_pending WHERE forward_id = ?1 AND node_id = ?2 AND port = ?3",
+                            params![forward_id, node_id, port as i64],
+                        );
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    warn!(forward_id, node_id, port, %e, "pending unblock status read failed");
+                    continue;
+                }
+            },
+            Err(e) => {
+                warn!(forward_id, node_id, port, %e, "db unavailable replaying pending unblock");
+                continue;
+            }
+        };
+        if status == Some(false) {
+            // Forward is paused (again): the paused plan owns the block,
+            // so this unblock request is obsolete.
+            clear_pending_forward_unblock(state, forward_id, node_id, port);
+            continue;
+        }
+        match reconcile_forward_port_block(state, forward_id, node_id, port, true).await {
+            Ok(()) => clear_pending_forward_unblock(state, forward_id, node_id, port),
+            Err(e) => warn!(
+                forward_id,
+                node_id,
+                port,
+                %e,
+                "replaying pending forward port unblock failed; keeping request"
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// Periodic retry for pending unblocks on nodes that stayed online
+/// through a transient command failure (reconnect also replays them).
+pub async fn drain_all_pending_forward_unblocks(state: &AppState) {
+    let nodes: Vec<i64> = match state.db.get() {
+        Ok(conn) => conn
+            .prepare("SELECT DISTINCT node_id FROM forward_unblock_pending")
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| r.get::<_, i64>(0))
+                    .ok()
+                    .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default(),
+        Err(_) => return,
+    };
+    for node_id in nodes {
+        if state.ws.is_node_online(node_id).await {
+            if let Err(e) = drain_pending_forward_unblocks(state, node_id).await {
+                warn!(node_id, %e, "draining pending forward unblocks failed");
+            }
+        }
+    }
+}
+
 /// Block/unblock a single port on a node.
 ///
 /// H3: this must serialize with `sync_node_nft_forwards` on the same
@@ -1819,13 +2003,16 @@ fn ingest_nft_counters_tx(
 /// or quota change). Mirrors the selection rules in
 /// `enforce_user_forward_quota`: global user quota/expiry/disable or
 /// this forward's tunnel grant missing/disabled/expired/over quota.
-fn forward_quota_blocked_now(
+/// `None` means the state could not be determined (missing row or
+/// query error) and callers must fail closed instead of treating it
+/// as "allowed".
+fn forward_quota_blocked_now_checked(
     conn: &Connection,
     user_id: i64,
     forward_id: i64,
     now: i64,
-) -> bool {
-    let user_row: Option<(i32, i32, i64, i64, i64, i64, i64)> = conn
+) -> Option<bool> {
+    let user_row: (i32, i32, i64, i64, i64, i64, i64) = match conn
         .query_row(
             "SELECT role_id, status, flow, flow_mib, in_flow, out_flow, exp_time FROM \"user\" WHERE id = ?1",
             params![user_id],
@@ -1842,13 +2029,13 @@ fn forward_quota_blocked_now(
             },
         )
         .optional()
-        .ok()
-        .flatten();
-    let Some((role_id, status, flow_gb, flow_mib, in_flow, out_flow, exp_time)) = user_row else {
-        return false;
+    {
+        Ok(Some(row)) => row,
+        Ok(None) | Err(_) => return None,
     };
+    let (role_id, status, flow_gb, flow_mib, in_flow, out_flow, exp_time) = user_row;
     if role_id == 0 {
-        return false;
+        return Some(false);
     }
     let limit_bytes = crate::routes::helpers::compute_flow_limit_bytes(flow_gb, flow_mib);
     let global_blocked = (limit_bytes > 0
@@ -1856,30 +2043,31 @@ fn forward_quota_blocked_now(
         || (exp_time > 0 && exp_time <= now)
         || status != 1;
     if global_blocked {
-        return true;
+        return Some(true);
     }
-    let tunnel_id: Option<i64> = conn
+    let tunnel_id: i64 = match conn
         .query_row(
             "SELECT tunnel_id FROM forward WHERE id = ?1",
             params![forward_id],
             |r| r.get(0),
         )
         .optional()
-        .ok()
-        .flatten();
-    let Some(tunnel_id) = tunnel_id else {
-        return false;
+    {
+        Ok(Some(tunnel_id)) => tunnel_id,
+        Ok(None) | Err(_) => return None,
     };
-    let ut: Option<(i32, i64, i64, i64, i64, i64)> = conn
+    let ut: Option<(i32, i64, i64, i64, i64, i64)> = match conn
         .query_row(
             "SELECT status, flow, flow_mib, in_flow, out_flow, exp_time FROM user_tunnel WHERE user_id = ?1 AND tunnel_id = ?2",
             params![user_id, tunnel_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
         .optional()
-        .ok()
-        .flatten();
-    match ut {
+    {
+        Ok(ut) => ut,
+        Err(_) => return None,
+    };
+    Some(match ut {
         None => true,
         Some((ut_status, ut_flow_gb, ut_flow_mib, ut_in, ut_out, ut_exp)) => {
             let ut_limit = crate::routes::helpers::compute_flow_limit_bytes(ut_flow_gb, ut_flow_mib);
@@ -1887,7 +2075,7 @@ fn forward_quota_blocked_now(
                 || (ut_exp > 0 && ut_exp <= now)
                 || (ut_limit > 0 && ut_in.saturating_add(ut_out) >= ut_limit)
         }
-    }
+    })
 }
 
 /// Pause one active forward only if the user/tunnel is still blocked
@@ -1903,7 +2091,7 @@ fn pause_forward_if_still_blocked(
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    if !forward_quota_blocked_now(&tx, user_id, forward_id, now) {
+    if forward_quota_blocked_now_checked(&tx, user_id, forward_id, now) != Some(true) {
         return Ok(false);
     }
     let updated = tx
@@ -1945,7 +2133,8 @@ fn paused_forward_still_blocked(
         .optional()
         .ok()
         .flatten();
-    status.is_some_and(|s| s != 1) && forward_quota_blocked_now(&tx, user_id, forward_id, now)
+    status.is_some_and(|s| s != 1)
+        && forward_quota_blocked_now_checked(&tx, user_id, forward_id, now) == Some(true)
 }
 
 /// Undo a pause this enforce round applied (guarded on the exact
@@ -1962,13 +2151,21 @@ fn restore_stale_pause(state: &AppState, forward_id: i64, paused_at: i64) {
     );
 }
 
-fn forward_quota_blocked_now_db(state: &AppState, user_id: i64, forward_id: i64) -> bool {
+fn forward_quota_blocked_now_db(
+    state: &AppState,
+    user_id: i64,
+    forward_id: i64,
+) -> Option<bool> {
     let Ok(conn) = state.db.get() else {
-        // DB unavailable: keep the block; the reset path unblocks
-        // independently and the next sync reconciles the port.
-        return true;
+        // DB unavailable: unknown, keep the block (fail closed).
+        return None;
     };
-    forward_quota_blocked_now(&conn, user_id, forward_id, Utc::now().timestamp_millis())
+    forward_quota_blocked_now_checked(
+        &conn,
+        user_id,
+        forward_id,
+        Utc::now().timestamp_millis(),
+    )
 }
 
 pub async fn enforce_user_forward_quota(state: &AppState, user_id: i64) {
@@ -2138,27 +2335,48 @@ pub async fn enforce_user_forward_quota(state: &AppState, user_id: i64) {
         // finished (block lands after it) or it starts later and builds
         // its plan from status=0 (paused -> blocked in quota table).
         match set_forward_port_blocked(state, nid, port, true).await {
-            Ok(()) => {
-                if !forward_quota_blocked_now_db(state, user_id, fid) {
+            Ok(()) => match forward_quota_blocked_now_db(state, user_id, fid) {
+                Some(true) => {
+                    mark_block_state(state, fid, nid, &identity, port, "blocked", "");
+                }
+                Some(false) => {
                     // A flow reset / quota increase landed while the
-                    // agent command was in flight: undo the stale block
-                    // and, if this round paused the forward, restore it.
+                    // agent command was in flight: restore a pause this
+                    // round applied, then reconcile the port against the
+                    // forward's *live* status — a manually paused (or
+                    // deleted) forward must stay blocked, never be
+                    // opened by an unconditional unblock.
                     if paused_at > 0 {
                         restore_stale_pause(state, fid, paused_at);
                     }
-                    if let Err(undo) = set_forward_port_blocked(state, nid, port, false).await {
+                    if let Err(undo) =
+                        reconcile_forward_port_block(state, fid, nid, port, true).await
+                    {
                         warn!(
                             forward_id = fid,
                             %undo,
-                            "failed to undo stale quota block after reset"
+                            "failed to reconcile stale quota block after reset; port stays blocked"
                         );
                     }
-                } else {
-                    mark_block_state(state, fid, nid, &identity, port, "blocked", "");
                 }
-            }
-            Err(err) => {
-                if forward_quota_blocked_now_db(state, user_id, fid) {
+                None => {
+                    // State unreadable: fail closed, keep the block.
+                    // No marker write: the DB may be unavailable or the
+                    // forward may have been deleted meanwhile.
+                    warn!(
+                        forward_id = fid,
+                        "quota state unreadable after block; keeping port blocked"
+                    );
+                }
+            },
+            Err(err) => match forward_quota_blocked_now_db(state, user_id, fid) {
+                Some(false) => {
+                    if paused_at > 0 {
+                        restore_stale_pause(state, fid, paused_at);
+                    }
+                    warn!(forward_id = fid, %err, "quota block failed but state changed to allowed; skipped retry marker");
+                }
+                Some(true) | None => {
                     warn!(forward_id = fid, %err, "failed to block port on quota enforcement; will retry on next enforce");
                     // Dirty marker: next enforce round (triggered by counter
                     // ingest / quota checks) sees 'block_pending' and retries.
@@ -2171,13 +2389,8 @@ pub async fn enforce_user_forward_quota(state: &AppState, user_id: i64) {
                         "block_pending",
                         &err.to_string(),
                     );
-                } else {
-                    if paused_at > 0 {
-                        restore_stale_pause(state, fid, paused_at);
-                    }
-                    warn!(forward_id = fid, %err, "quota block failed but state changed to allowed; skipped retry marker");
                 }
-            }
+            },
         }
     }
     if has_active_sub {
@@ -3122,7 +3335,7 @@ mod tests {
         .unwrap();
         let t = Utc::now().timestamp_millis();
         // Snapshot phase of enforce saw the quota exceeded.
-        assert!(forward_quota_blocked_now(&conn, 7, 50, t));
+        assert_eq!(forward_quota_blocked_now_checked(&conn, 7, 50, t), Some(true));
         // Admin flow reset lands between snapshot and the pause UPDATE.
         conn.execute(
             "UPDATE \"user\" SET in_flow = 0, out_flow = 0, flow_reset_at = ?1, updated_time = ?1 WHERE id = 7",
@@ -3141,6 +3354,12 @@ mod tests {
             .unwrap();
         assert_eq!(status, 1);
         assert!(!paused_forward_still_blocked(&mut conn, 7, 50, t + 1));
+        // When the user is allowed, missing user/forward rows or query
+        // failures are "unknown" (None), never "allowed" (Some(false)),
+        // so callers fail closed.
+        assert_eq!(forward_quota_blocked_now_checked(&conn, 7, 50, t + 1), Some(false));
+        assert_eq!(forward_quota_blocked_now_checked(&conn, 9999, 50, t + 1), None);
+        assert_eq!(forward_quota_blocked_now_checked(&conn, 7, 9999, t + 1), None);
         // While still over quota, a fresh pause proceeds and is reported
         // as no longer eligible once reset clears it.
         conn.execute(
@@ -3171,11 +3390,17 @@ mod tests {
             [],
         )
         .unwrap();
-        assert!(forward_quota_blocked_now(&conn, 7, 50, t + 5));
+        assert_eq!(
+            forward_quota_blocked_now_checked(&conn, 7, 50, t + 5),
+            Some(true)
+        );
         // Revoked tunnel grant (row deleted) also blocks.
         conn.execute("DELETE FROM user_tunnel WHERE user_id = 7", [])
             .unwrap();
-        assert!(forward_quota_blocked_now(&conn, 7, 50, t + 6));
+        assert_eq!(
+            forward_quota_blocked_now_checked(&conn, 7, 50, t + 6),
+            Some(true)
+        );
     }
 
     #[test]

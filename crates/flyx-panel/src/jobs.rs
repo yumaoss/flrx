@@ -28,39 +28,46 @@ pub fn register_ws_hooks(state: AppState) {
     let on_online = Arc::new(move |node_id: i64| {
         let st = online_state.clone();
         tokio::spawn(async move {
-            let Some(_sync_guard) = ActiveIdGuard::try_acquire(st.syncing_nodes.clone(), node_id)
-            else {
-                return;
-            };
-            if let Err(err) = sync_node_nft_forwards(&st, node_id).await {
-                warn!(node_id, %err, "auto-sync nft forwards on node online failed");
-            }
-            let kernel_ids: Vec<i64> = st
-                .db
-                .get()
-                .ok()
-                .and_then(|c| {
-                    c.prepare("SELECT id FROM node_kernel WHERE node_id = ?1")
-                        .ok()
-                        .and_then(|mut s| {
-                            s.query_map(params![node_id], |r| r.get(0))
-                                .ok()
-                                .map(|it| it.flatten().collect())
-                        })
-                })
-                .unwrap_or_default();
-            for kid in kernel_ids {
-                if let Err(err) = sync_node_kernel(&st, kid).await {
-                    warn!(node_id, kernel_id = kid, %err, "auto-sync kernel on online failed");
+            let sync_guard = ActiveIdGuard::try_acquire(st.syncing_nodes.clone(), node_id);
+            if sync_guard.is_some() {
+                if let Err(err) = sync_node_nft_forwards(&st, node_id).await {
+                    warn!(node_id, %err, "auto-sync nft forwards on node online failed");
+                }
+                let kernel_ids: Vec<i64> = st
+                    .db
+                    .get()
+                    .ok()
+                    .and_then(|c| {
+                        c.prepare("SELECT id FROM node_kernel WHERE node_id = ?1")
+                            .ok()
+                            .and_then(|mut s| {
+                                s.query_map(params![node_id], |r| r.get(0))
+                                    .ok()
+                                    .map(|it| it.flatten().collect())
+                            })
+                    })
+                    .unwrap_or_default();
+                for kid in kernel_ids {
+                    if let Err(err) = sync_node_kernel(&st, kid).await {
+                        warn!(node_id, kernel_id = kid, %err, "auto-sync kernel on online failed");
+                    }
+                }
+                if let Err(err) = sync_node_port_mux(&st, node_id).await {
+                    warn!(node_id, %err, "auto-sync port mux on online failed");
+                }
+                if let Err(err) =
+                    crate::routes::firewall::sync_node_firewall_if_confirmed(&st, node_id).await
+                {
+                    warn!(node_id, %err, "auto-sync host firewall on online failed");
                 }
             }
-            if let Err(err) = sync_node_port_mux(&st, node_id).await {
-                warn!(node_id, %err, "auto-sync port mux on online failed");
-            }
-            if let Err(err) =
-                crate::routes::firewall::sync_node_firewall_if_confirmed(&st, node_id).await
-            {
-                warn!(node_id, %err, "auto-sync host firewall on online failed");
+            drop(sync_guard);
+            // Replay unblock requests queued while the node was offline
+            // (offline resume/reset). The plan sync above cannot clear
+            // them because the agent deliberately preserves quota blocks
+            // across plan applies.
+            if let Err(err) = crate::nft_sync::drain_pending_forward_unblocks(&st, node_id).await {
+                warn!(node_id, %err, "replaying pending forward port unblocks failed");
             }
         });
     });
@@ -922,6 +929,12 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                     let st = state.clone();
                     tokio::spawn(async move {
                         crate::notify_events::evaluate_node_offline(&st).await;
+                    });
+                    // Retry durable forward-port unblocks queued by an
+                    // offline resume/reset or a transient command failure.
+                    let st = state.clone();
+                    tokio::spawn(async move {
+                        crate::nft_sync::drain_all_pending_forward_unblocks(&st).await;
                     });
                 }
                 _ = tick_15s.tick() => {

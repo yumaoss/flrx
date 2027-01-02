@@ -1229,6 +1229,7 @@ async fn delete_forward_impl(state: &AppState, auth: &AuthUser, id: i64) -> ApiR
         let _ = tx.execute("DELETE FROM node_inbound_relay WHERE forward_id = ?1", params![id]);
         let _ = tx.execute("DELETE FROM forward_port WHERE forward_id = ?1", params![id]);
         let _ = tx.execute("DELETE FROM nft_rule_binding WHERE forward_id = ?1", params![id]);
+        let _ = tx.execute("DELETE FROM forward_unblock_pending WHERE forward_id = ?1", params![id]);
         let _ = tx.execute("DELETE FROM nft_counter_state WHERE forward_id = ?1", params![id]);
         let _ = tx.execute("DELETE FROM forward WHERE id = ?1", params![id]);
         if tx.commit().is_err() {
@@ -1269,10 +1270,14 @@ async fn toggle_forward_status(
     active: bool,
 ) -> ApiResult {
     let hop_ports: Vec<(i64, u16)> = {
-        let Ok(conn) = state.db.get() else {
+        let Ok(mut conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
-        let row: Option<(i64, i64, i32)> = conn
+        let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(t) => t,
+            Err(_) => return err_code(-2, "数据库事务开启失败"),
+        };
+        let row: Option<(i64, i64, i32)> = tx
             .query_row(
                 "SELECT f.user_id, f.tunnel_id, t.status
                  FROM forward f
@@ -1294,14 +1299,14 @@ async fn toggle_forward_status(
             return err_msg("所属隧道已禁用，无法恢复转发");
         }
         if active && auth.role_id != 0 {
-            if !user_can_use_tunnel(&conn, owner_id, tunnel_id) {
+            if !user_can_use_tunnel(&tx, owner_id, tunnel_id) {
                 return err_code(403, "无权使用该隧道或隧道权限已过期");
             }
-            if let Err(reason) = check_user_quota_and_expiry(&conn, owner_id) {
+            if let Err(reason) = check_user_quota_and_expiry(&tx, owner_id) {
                 return err_msg(reason);
             }
         }
-        let ports: Vec<(i64, u16)> = conn
+        let ports: Vec<(i64, u16)> = tx
             .prepare(
                 "SELECT node_id, port FROM forward_port WHERE forward_id = ?1 ORDER BY hop_index ASC",
             )
@@ -1322,30 +1327,59 @@ async fn toggle_forward_status(
         }
         let now = Utc::now().timestamp_millis();
         let pause_reason = if active { "" } else { crate::db::FORWARD_PAUSE_MANUAL };
-        if let Err(e) = conn.execute(
+        if let Err(e) = tx.execute(
             "UPDATE forward SET status = ?1, paused_reason = ?2, updated_time = ?3 WHERE id = ?4",
             params![if active { 1 } else { 0 }, pause_reason, now, id],
         ) {
             return err_code(-2, format!("更新转发状态失败: {e}"));
         }
+        // Status flip and port snapshot commit atomically with any
+        // concurrent forward update, so this pause cannot act on a port
+        // the update already replaced without the update's sync seeing
+        // the paused status.
+        if tx.commit().is_err() {
+            return err_code(-2, "提交转发状态更新失败");
+        }
         ports
     };
     let mut block_errs = Vec::new();
     let mut nodes_to_sync: HashSet<i64> = HashSet::new();
-    for (nid, port) in hop_ports {
-        if active {
-            nodes_to_sync.insert(nid);
+    for (nid, _) in &hop_ports {
+        if *nid > 0 {
+            nodes_to_sync.insert(*nid);
         }
-        if state.ws.is_node_online(nid).await {
-            if let Err(e) = reconcile_forward_port_block(state, id, nid, port, active).await {
+    }
+    if active {
+        // Resume: clear the quota block and restore DNAT on every hop.
+        for (nid, port) in &hop_ports {
+            if let Err(e) =
+                crate::nft_sync::unblock_forward_port_or_queue(state, id, *nid, *port).await
+            {
                 block_errs.push(format!("节点#{nid}: {e}"));
             }
         }
-    }
-    // On resume, also resync nft rules so any DNAT stripped while
-    // paused (during another sync or node reconnect) is restored.
-    if active && !nodes_to_sync.is_empty() {
-        let _ = sync_nodes_after_write(state, auth, nodes_to_sync).await;
+        if !nodes_to_sync.is_empty() {
+            let sync_errs = sync_nodes_after_write(state, auth, nodes_to_sync).await;
+            block_errs.extend(sync_errs);
+        }
+    } else {
+        // Pause: apply the paused plan FIRST so any stale active rule
+        // from a racing update/plan is replaced, then confirm the block
+        // on the current ports (the snapshot is committed with the
+        // status flip above).
+        if !nodes_to_sync.is_empty() {
+            let sync_errs = sync_nodes_after_write(state, auth, nodes_to_sync).await;
+            block_errs.extend(sync_errs);
+        }
+        for (nid, port) in &hop_ports {
+            if state.ws.is_node_online(*nid).await {
+                if let Err(e) =
+                    reconcile_forward_port_block(state, id, *nid, *port, false).await
+                {
+                    block_errs.push(format!("节点#{nid}: {e}"));
+                }
+            }
+        }
     }
     if !block_errs.is_empty() {
         return err_msg(format!(
@@ -1842,6 +1876,7 @@ pub async fn forward_batch_delete(
             let _ = tx.execute("DELETE FROM node_inbound_relay WHERE forward_id = ?1", params![id]);
             let _ = tx.execute("DELETE FROM forward_port WHERE forward_id = ?1", params![id]);
             let _ = tx.execute("DELETE FROM nft_rule_binding WHERE forward_id = ?1", params![id]);
+            let _ = tx.execute("DELETE FROM forward_unblock_pending WHERE forward_id = ?1", params![id]);
             let _ = tx.execute("DELETE FROM nft_counter_state WHERE forward_id = ?1", params![id]);
             let _ = tx.execute("DELETE FROM forward WHERE id = ?1", params![id]);
             ok_cnt += 1;
@@ -1987,12 +2022,11 @@ async fn batch_toggle_forwards(
     }
     // On batch resume, also clear quota_blocked_ports so forwards
     // previously paused via single-pause or quota enforcement are
-    // actually unblocked on the agent.
+    // actually unblocked on the agent. Offline nodes get a durable
+    // pending unblock replayed on reconnect.
     for (fid, nid, port) in ports_to_unblock {
-        if state.ws.is_node_online(nid).await {
-            if let Err(e) = reconcile_forward_port_block(state, fid, nid, port, true).await {
-                warn!(forward_id = fid, node_id = nid, port, error = %e, "batch resume: forward port unblock failed");
-            }
+        if let Err(e) = crate::nft_sync::unblock_forward_port_or_queue(state, fid, nid, port).await {
+            warn!(forward_id = fid, node_id = nid, port, error = %e, "batch resume: forward port unblock failed");
         }
     }
     let _ = sync_nodes_after_write(state, auth, nodes_to_sync).await;

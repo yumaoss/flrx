@@ -892,6 +892,7 @@ pub async fn tunnel_delete_with_forwards(
                 let _ = tx.execute("DELETE FROM node_inbound_relay WHERE forward_id = ?1", params![fid]);
                 let _ = tx.execute("DELETE FROM forward_port WHERE forward_id = ?1", params![fid]);
                 let _ = tx.execute("DELETE FROM nft_rule_binding WHERE forward_id = ?1", params![fid]);
+                let _ = tx.execute("DELETE FROM forward_unblock_pending WHERE forward_id = ?1", params![fid]);
                 let _ = tx.execute("DELETE FROM nft_counter_state WHERE forward_id = ?1", params![fid]);
                 let _ = tx.execute("DELETE FROM forward WHERE id = ?1", params![fid]);
                 deleted_forwards += 1;
@@ -1059,6 +1060,7 @@ pub async fn tunnel_batch_delete_with_forwards(
                     let _ = tx.execute("DELETE FROM node_inbound_relay WHERE forward_id = ?1", params![fid]);
                     let _ = tx.execute("DELETE FROM forward_port WHERE forward_id = ?1", params![fid]);
                     let _ = tx.execute("DELETE FROM nft_rule_binding WHERE forward_id = ?1", params![fid]);
+                    let _ = tx.execute("DELETE FROM forward_unblock_pending WHERE forward_id = ?1", params![fid]);
                     let _ = tx.execute("DELETE FROM nft_counter_state WHERE forward_id = ?1", params![fid]);
                     let _ = tx.execute("DELETE FROM forward WHERE id = ?1", params![fid]);
                     deleted_forwards += 1;

@@ -1732,6 +1732,7 @@ fn delete_node_rows(
         }
         tx.execute("DELETE FROM node_inbound_relay WHERE forward_id = ?1", params![fid])?;
         tx.execute("DELETE FROM nft_rule_binding WHERE forward_id = ?1", params![fid])?;
+        tx.execute("DELETE FROM forward_unblock_pending WHERE forward_id = ?1", params![fid])?;
         tx.execute("DELETE FROM nft_counter_state WHERE forward_id = ?1", params![fid])?;
         tx.execute("DELETE FROM forward_port WHERE forward_id = ?1", params![fid])?;
         tx.execute("DELETE FROM forward WHERE id = ?1", params![fid])?;
@@ -1739,6 +1740,7 @@ fn delete_node_rows(
     tx.execute("DELETE FROM forward_port WHERE node_id = ?1", params![node_id])?;
     tx.execute("DELETE FROM chain_tunnel WHERE node_id = ?1", params![node_id])?;
     tx.execute("DELETE FROM nft_rule_binding WHERE node_id = ?1", params![node_id])?;
+    tx.execute("DELETE FROM forward_unblock_pending WHERE node_id = ?1", params![node_id])?;
     tx.execute("DELETE FROM nft_counter_state WHERE node_id = ?1", params![node_id])?;
     tx.execute(
         "DELETE FROM node_inbound_relay WHERE inbound_id IN (SELECT id FROM node_inbound WHERE node_id = ?1)",

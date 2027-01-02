@@ -338,6 +338,17 @@ CREATE TABLE IF NOT EXISTS nft_rule_binding (
     UNIQUE(forward_id, node_id)
 );
 
+-- Durable unblock requests queued when a forward resume/reset cannot
+-- reach its node (offline or transport failure). Replayed on reconnect
+-- so the agent's quota-blocked port set converges with the DB status.
+CREATE TABLE IF NOT EXISTS forward_unblock_pending (
+    forward_id INTEGER NOT NULL,
+    node_id INTEGER NOT NULL,
+    port INTEGER NOT NULL,
+    created_time INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (forward_id, node_id, port)
+);
+
 CREATE TABLE IF NOT EXISTS nft_counter_state (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     node_id INTEGER NOT NULL,
