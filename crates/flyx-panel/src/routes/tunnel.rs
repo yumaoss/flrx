@@ -505,6 +505,7 @@ pub async fn tunnel_update(State(state): State<AppState>, Json(req): Json<Value>
     if id <= 0 || name.is_empty() {
         return err_msg("隧道ID和名称不能为空");
     }
+    let mut active_ports_to_unblock: Vec<(i64, i64, u16)> = Vec::new();
     let affected_nodes: HashSet<i64> = {
         let Ok(mut conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
@@ -631,22 +632,29 @@ pub async fn tunnel_update(State(state): State<AppState>, Json(req): Json<Value>
                 nodes.insert(node_id);
             }
 
-            let fwds: Vec<(i64, i64, String)> = tx
+            let fwds: Vec<(i64, i64, String, i32)> = tx
                 .prepare(
-                    "SELECT f.id, COALESCE(fp.node_id, 0), COALESCE(fp.in_ip, '')
+                    "SELECT f.id, COALESCE(fp.node_id, 0), COALESCE(fp.in_ip, ''), f.status
                      FROM forward f
                      LEFT JOIN forward_port fp ON fp.forward_id = f.id AND fp.hop_index = 0
                      WHERE f.tunnel_id = ?1",
                 )
                 .ok()
                 .and_then(|mut s| {
-                    s.query_map(params![id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))
-                        .ok()
-                        .map(|it| it.flatten().collect())
+                    s.query_map(params![id], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i32>(3)?,
+                        ))
+                    })
+                    .ok()
+                    .map(|it| it.flatten().collect())
                 })
                 .unwrap_or_default();
 
-            for (fid, old_entry_nid, entry_in_ip) in fwds {
+            for (fid, old_entry_nid, entry_in_ip, f_status) in fwds {
                 let effective_ip = if old_entry_nid == new_entry_nid {
                     entry_in_ip.as_str()
                 } else {
@@ -659,26 +667,37 @@ pub async fn tunnel_update(State(state): State<AppState>, Json(req): Json<Value>
                 for nid in changed_nodes {
                     nodes.insert(nid);
                 }
+                if f_status == 1 {
+                    for (nid, port) in crate::routes::forward::load_agent_forward_ports(&tx, fid) {
+                        active_ports_to_unblock.push((fid, nid, port));
+                    }
+                }
             }
         } else if ip_pref_changed {
             // Hop connect addresses are baked into forward_port
             // target_addr; rebuild so the new preference takes effect
             // immediately instead of on the next chain edit.
-            let fwds: Vec<(i64, String)> = tx
+            let fwds: Vec<(i64, String, i32)> = tx
                 .prepare(
-                    "SELECT f.id, COALESCE(fp.in_ip, '')
+                    "SELECT f.id, COALESCE(fp.in_ip, ''), f.status
                      FROM forward f
                      LEFT JOIN forward_port fp ON fp.forward_id = f.id AND fp.hop_index = 0
                      WHERE f.tunnel_id = ?1",
                 )
                 .ok()
                 .and_then(|mut s| {
-                    s.query_map(params![id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
-                        .ok()
-                        .map(|it| it.flatten().collect())
+                    s.query_map(params![id], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i32>(2)?,
+                        ))
+                    })
+                    .ok()
+                    .map(|it| it.flatten().collect())
                 })
                 .unwrap_or_default();
-            for (fid, entry_in_ip) in fwds {
+            for (fid, entry_in_ip, f_status) in fwds {
                 let (_, changed_nodes) =
                     match rebuild_forward_ports(&tx, fid, id, 0, &entry_in_ip) {
                         Ok(v) => v,
@@ -686,6 +705,11 @@ pub async fn tunnel_update(State(state): State<AppState>, Json(req): Json<Value>
                     };
                 for nid in changed_nodes {
                     nodes.insert(nid);
+                }
+                if f_status == 1 {
+                    for (nid, port) in crate::routes::forward::load_agent_forward_ports(&tx, fid) {
+                        active_ports_to_unblock.push((fid, nid, port));
+                    }
                 }
             }
         }
@@ -695,6 +719,12 @@ pub async fn tunnel_update(State(state): State<AppState>, Json(req): Json<Value>
         nodes
     };
 
+    for (fid, nid, port) in active_ports_to_unblock {
+        if let Err(e) = crate::nft_sync::unblock_forward_port_or_queue(&state, fid, nid, port).await
+        {
+            tracing::warn!(forward_id = fid, node_id = nid, port, error = %e, "tunnel update: unblock failed");
+        }
+    }
     for nid in affected_nodes {
         if state.ws.is_node_online(nid).await {
             let _ = sync_node_nft_forwards(&state, nid).await;
@@ -797,7 +827,7 @@ pub async fn tunnel_delete_with_forwards(
     let id = i64_field(&req, &["id"], 0);
     let action = str_field(&req, &["action"]);
     let target_id = i64_field(&req, &["targetTunnelId"], 0);
-    let (deleted_forwards, migrated, port_adjusted, affected_nodes) = {
+    let (deleted_forwards, migrated, port_adjusted, affected_nodes, active_ports_to_unblock) = {
         let Ok(mut conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
@@ -809,6 +839,7 @@ pub async fn tunnel_delete_with_forwards(
         let mut migrated = 0i64;
         let mut port_adjusted = 0i64;
         let mut nodes = HashSet::new();
+        let mut active_ports_to_unblock: Vec<(i64, i64, u16)> = Vec::new();
 
         if let Ok(mut s) = tx.prepare("SELECT node_id FROM chain_tunnel WHERE tunnel_id = ?1") {
             if let Ok(rows) = s.query_map(params![id], |r| r.get::<_, i64>(0)) {
@@ -839,16 +870,22 @@ pub async fn tunnel_delete_with_forwards(
                 return err_msg("目标隧道不存在或缺少入口节点");
             }
 
-            let fwds: Vec<(i64, i64, i64, String)> = tx
+            let fwds: Vec<(i64, i64, i64, String, i32)> = tx
                 .prepare(
-                    "SELECT f.id, COALESCE(fp.node_id, 0), COALESCE(fp.port, 0), COALESCE(fp.in_ip, '')
+                    "SELECT f.id, COALESCE(fp.node_id, 0), COALESCE(fp.port, 0), COALESCE(fp.in_ip, ''), f.status
                      FROM forward f LEFT JOIN forward_port fp ON fp.forward_id = f.id AND fp.hop_index = 0
                      WHERE f.tunnel_id = ?1",
                 )
                 .ok()
                 .and_then(|mut s| {
                     s.query_map(params![id], |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, i32>(4)?,
+                        ))
                     })
                     .ok()
                     .map(|it| it.flatten().collect())
@@ -857,7 +894,7 @@ pub async fn tunnel_delete_with_forwards(
             let target_entry_nid = load_tunnel_hops(&tx, target_id).first().map(|h| h.node_id).unwrap_or(0);
 
             let now = Utc::now().timestamp_millis();
-            for (fid, old_entry_nid, cur_port, in_ip) in fwds {
+            for (fid, old_entry_nid, cur_port, in_ip, f_status) in fwds {
                 if tx
                     .execute(
                         "UPDATE forward SET tunnel_id = ?1, updated_time = ?2 WHERE id = ?3",
@@ -879,6 +916,11 @@ pub async fn tunnel_delete_with_forwards(
                 }
                 for nid in changed_nodes {
                     nodes.insert(nid);
+                }
+                if f_status == 1 {
+                    for (nid, port) in crate::routes::forward::load_agent_forward_ports(&tx, fid) {
+                        active_ports_to_unblock.push((fid, nid, port));
+                    }
                 }
                 migrated += 1;
             }
@@ -905,11 +947,17 @@ pub async fn tunnel_delete_with_forwards(
         if tx.commit().is_err() {
             return err_code(-2, "提交隧道删除失败");
         }
-        (deleted_forwards, migrated, port_adjusted, nodes)
+        (deleted_forwards, migrated, port_adjusted, nodes, active_ports_to_unblock)
     };
     crate::failover::remove_tunnel_lock(id);
     crate::jobs::remove_entry_probe_cache(id);
 
+    for (fid, nid, port) in active_ports_to_unblock {
+        if let Err(e) = crate::nft_sync::unblock_forward_port_or_queue(&state, fid, nid, port).await
+        {
+            tracing::warn!(forward_id = fid, node_id = nid, port, error = %e, "tunnel delete replace: unblock failed");
+        }
+    }
     for nid in affected_nodes {
         if state.ws.is_node_online(nid).await {
             let _ = sync_node_nft_forwards(&state, nid).await;
@@ -963,7 +1011,7 @@ pub async fn tunnel_batch_delete_with_forwards(
         return err_msg("目标隧道无效或包含在待删除列表中");
     }
 
-    let (success_count, deleted_forwards, migrated_forwards, port_adjusted, affected_nodes) = {
+    let (success_count, deleted_forwards, migrated_forwards, port_adjusted, affected_nodes, active_ports_to_unblock) = {
         let Ok(mut conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
@@ -981,6 +1029,7 @@ pub async fn tunnel_batch_delete_with_forwards(
         let mut port_adjusted = 0i64;
         let mut success_count = 0i64;
         let mut nodes = HashSet::new();
+        let mut active_ports_to_unblock: Vec<(i64, i64, u16)> = Vec::new();
 
         let target_entry_nid = if action == "replace" {
             load_tunnel_hops(&tx, target_id).first().map(|h| h.node_id).unwrap_or(0)
@@ -1010,22 +1059,28 @@ pub async fn tunnel_batch_delete_with_forwards(
                 }
             }
             if action == "replace" {
-                let fwds: Vec<(i64, i64, i64, String)> = tx
+                let fwds: Vec<(i64, i64, i64, String, i32)> = tx
                     .prepare(
-                        "SELECT f.id, COALESCE(fp.node_id, 0), COALESCE(fp.port, 0), COALESCE(fp.in_ip, '')
+                        "SELECT f.id, COALESCE(fp.node_id, 0), COALESCE(fp.port, 0), COALESCE(fp.in_ip, ''), f.status
                          FROM forward f LEFT JOIN forward_port fp ON fp.forward_id = f.id AND fp.hop_index = 0
                          WHERE f.tunnel_id = ?1",
                     )
                     .ok()
                     .and_then(|mut s| {
                         s.query_map(params![id], |r| {
-                            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, i64>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, i32>(4)?,
+                            ))
                         })
                         .ok()
                         .map(|it| it.flatten().collect())
                     })
                     .unwrap_or_default();
-                for (fid, old_entry_nid, cur_port, in_ip) in fwds {
+                for (fid, old_entry_nid, cur_port, in_ip, f_status) in fwds {
                     if tx
                         .execute(
                             "UPDATE forward SET tunnel_id = ?1, updated_time = ?2 WHERE id = ?3",
@@ -1047,6 +1102,11 @@ pub async fn tunnel_batch_delete_with_forwards(
                     }
                     for nid in changed_nodes {
                         nodes.insert(nid);
+                    }
+                    if f_status == 1 {
+                        for (nid, port) in crate::routes::forward::load_agent_forward_ports(&tx, fid) {
+                            active_ports_to_unblock.push((fid, nid, port));
+                        }
                     }
                     migrated += 1;
                 }
@@ -1075,8 +1135,14 @@ pub async fn tunnel_batch_delete_with_forwards(
         if tx.commit().is_err() {
             return err_code(-2, "提交批量删除失败");
         }
-        (success_count, deleted_forwards, migrated, port_adjusted, nodes)
+        (success_count, deleted_forwards, migrated, port_adjusted, nodes, active_ports_to_unblock)
     };
+    for (fid, nid, port) in active_ports_to_unblock {
+        if let Err(e) = crate::nft_sync::unblock_forward_port_or_queue(&state, fid, nid, port).await
+        {
+            tracing::warn!(forward_id = fid, node_id = nid, port, error = %e, "tunnel batch delete replace: unblock failed");
+        }
+    }
 
     for nid in affected_nodes {
         if state.ws.is_node_online(nid).await {

@@ -765,16 +765,8 @@ impl NftForwardManager {
                     let chains_ok = ["incoming", "transit", "outgoing"]
                         .iter()
                         .all(|c| counts.get(*c).is_some_and(|n| *n >= 1));
-                    let elements_text: String = out
-                        .lines()
-                        .filter(|l| l.contains("elements"))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    let elements_ok = blocked_ports.iter().all(|port| {
-                        elements_text
-                            .split(|ch: char| !ch.is_ascii_digit())
-                            .any(|tok| tok.parse::<u16>().ok() == Some(*port))
-                    });
+                    let elements_ok = parse_quota_blocked_ports(&out)
+                        .is_some_and(|actual| actual == blocked_ports);
                     if !out.contains("blocked_ports") || !chains_ok || !elements_ok {
                         needs_heal = true;
                     }
@@ -2228,6 +2220,49 @@ fn friendly_nft_error(raw: &str) -> String {
     raw.to_string()
 }
 
+/// Parse the exact `elements = { ... }` port set inside `set blocked_ports { ... }`
+/// from `nft list table inet flyx_quota`. Returns `None` when the set or elements
+/// block cannot be parsed cleanly (so callers heal conservatively).
+fn parse_quota_blocked_ports(listing: &str) -> Option<BTreeSet<u16>> {
+    let set_pos = listing.find("set blocked_ports")?;
+    let after_name = &listing[set_pos + "set blocked_ports".len()..];
+    let open_rel = after_name.find('{')?;
+    let body_start = open_rel + 1;
+    let bytes = after_name.as_bytes();
+    let mut depth = 1usize;
+    let mut idx = body_start;
+    while idx < bytes.len() && depth > 0 {
+        match bytes[idx] {
+            b'{' => depth += 1,
+            b'}' => depth -= 1,
+            _ => {}
+        }
+        idx += 1;
+    }
+    if depth != 0 {
+        return None;
+    }
+    let set_body = &after_name[body_start..idx - 1];
+    let Some(elem_pos) = set_body.find("elements") else {
+        return Some(BTreeSet::new());
+    };
+    let after_elem = &set_body[elem_pos + "elements".len()..];
+    let after_eq = after_elem.trim_start().strip_prefix('=')?;
+    let elem_open = after_eq.trim_start().strip_prefix('{')?;
+    let elem_close = elem_open.find('}')?;
+    let inner = &elem_open[..elem_close];
+    let mut ports = BTreeSet::new();
+    for tok in inner.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+        let tok = tok.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        let port = tok.parse::<u16>().ok()?;
+        ports.insert(port);
+    }
+    Some(ports)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3217,6 +3252,48 @@ mod tests {
             Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
         let resp = mgr.collect_counters().await;
         assert!(resp.error.contains("policy drop"), "{}", resp.error);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_quota_blocked_ports_handles_multiline_and_rejects_bad_tokens() {
+        let single = "table inet flyx_quota {\n set blocked_ports {\n  type inet_service\n  elements = { 10001, 10002 }\n }\n}";
+        assert_eq!(
+            parse_quota_blocked_ports(single),
+            Some([10001u16, 10002u16].into_iter().collect())
+        );
+        let multi = "table inet flyx_quota {\n set blocked_ports {\n  type inet_service\n  elements = {\n   10001,\n   10003\n  }\n }\n}";
+        assert_eq!(
+            parse_quota_blocked_ports(multi),
+            Some([10001u16, 10003u16].into_iter().collect())
+        );
+        let empty = "table inet flyx_quota {\n set blocked_ports {\n  type inet_service\n }\n}";
+        assert_eq!(parse_quota_blocked_ports(empty), Some(BTreeSet::new()));
+        let bad = "table inet flyx_quota {\n set blocked_ports {\n  type inet_service\n  elements = { 10001, 10002-10005 }\n }\n}";
+        assert_eq!(parse_quota_blocked_ports(bad), None);
+        assert_eq!(parse_quota_blocked_ports("table inet flyx_quota {}"), None);
+    }
+
+    #[tokio::test]
+    async fn heal_cleans_extra_unexpected_element_in_flyx_quota() {
+        let dir = std::env::temp_dir().join(format!("flyx-nft-heal-extra-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let mock = Arc::new(MockExecutor::new());
+        let mgr = NftForwardManager::with_executor(&dir, mock.clone());
+        mgr.apply_plan(test_plan("g1", vec![test_rule(1, 10001, false)]))
+            .await
+            .unwrap();
+        mgr.set_blocked(10001, true).await.unwrap();
+        // Inject an extra unexpected port directly into flyx_quota.
+        mock.blocked_ports.lock().unwrap().push(19999);
+        mgr.mu.lock().await.last_heal_attempt = None;
+        mgr.heal_external_flush_if_needed().await;
+        assert_eq!(
+            *mock.blocked_ports.lock().unwrap(),
+            vec![10001],
+            "heal must remove unexpected extra elements from flyx_quota"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

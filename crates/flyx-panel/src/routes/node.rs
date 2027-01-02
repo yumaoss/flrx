@@ -609,7 +609,7 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
         }
     }
 
-    let (nodes_to_sync, switched_to_external, private_targets_push, addr_changed): (Vec<i64>, bool, Option<bool>, bool) = {
+    let (nodes_to_sync, active_ports_to_unblock, switched_to_external, private_targets_push, addr_changed): (Vec<i64>, Vec<(i64, i64, u16)>, bool, Option<bool>, bool) = {
         let Ok(mut conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
@@ -882,14 +882,15 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
         }
 
         let mut affected = std::collections::HashSet::new();
+        let mut active_ports_to_unblock: Vec<(i64, i64, u16)> = Vec::new();
         if forward_fields_changed {
             // Egress/listen changes only take effect via a fresh plan.
             affected.insert(id);
         }
         if old_server_ip != server_ip || old_v4 != new_v4_cmp || old_v6 != new_v6_cmp {
-            let mh_fwds: Vec<(i64, i64, String)> = tx
+            let mh_fwds: Vec<(i64, i64, String, i32)> = tx
                 .prepare(
-                    "SELECT DISTINCT f.id, f.tunnel_id, COALESCE(fp0.in_ip, '')
+                    "SELECT DISTINCT f.id, f.tunnel_id, COALESCE(fp0.in_ip, ''), f.status
                      FROM forward f
                      JOIN tunnel t ON t.id = f.tunnel_id AND t.type = 2
                      JOIN forward_port fp ON fp.forward_id = f.id AND fp.node_id = ?1
@@ -897,17 +898,24 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
                 )
                 .ok()
                 .and_then(|mut s| {
-                    s.query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                        .ok()
-                        .map(|it| it.flatten().collect())
+                    s.query_map(params![id], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    })
+                    .ok()
+                    .map(|it| it.flatten().collect())
                 })
                 .unwrap_or_default();
-            for (fid, tid, entry_in_ip) in mh_fwds {
+            for (fid, tid, entry_in_ip, f_status) in mh_fwds {
                 if let Ok((_, changed)) =
                     crate::routes::forward::rebuild_forward_ports(&tx, fid, tid, 0, &entry_in_ip)
                 {
                     for nid in changed {
                         affected.insert(nid);
+                    }
+                    if f_status == 1 {
+                        for (nid, port) in crate::routes::forward::load_agent_forward_ports(&tx, fid) {
+                            active_ports_to_unblock.push((fid, nid, port));
+                        }
                     }
                 }
             }
@@ -971,6 +979,7 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
         }
         (
             affected.into_iter().collect(),
+            active_ports_to_unblock,
             new_is_external && old_forward_mode != "external",
             private_targets_push,
             addr_changed,
@@ -1028,6 +1037,12 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
                 _ => {}
             }
             let _ = sync_node_nft_forwards(&state, id).await;
+        }
+    }
+    for (fid, nid, port) in active_ports_to_unblock {
+        if let Err(e) = crate::nft_sync::unblock_forward_port_or_queue(&state, fid, nid, port).await
+        {
+            tracing::warn!(forward_id = fid, node_id = nid, port, error = %e, "node update: unblock failed");
         }
     }
     for nid in nodes_to_sync {
@@ -3647,7 +3662,13 @@ pub async fn node_nftables_reconcile(
 ) -> ApiResult {
     let node_id = i64_field(&req, &["nodeId"], 0);
     match sync_node_nft_forwards(&state, node_id).await {
-        Ok(()) => ok(json!({ "ok": true, "message": "已下发 nftables 规则" })),
+        Ok(()) => {
+            if let Err(e) = crate::nft_sync::drain_pending_forward_unblocks(&state, node_id).await {
+                tracing::warn!(node_id, %e, "reconcile: draining pending forward unblocks failed");
+                return err_msg(format!("已下发 nftables 规则，但补发待解封端口失败: {e}"));
+            }
+            ok(json!({ "ok": true, "message": "已下发 nftables 规则" }))
+        }
         Err(e) => err_msg(format!("下发 nftables 规则失败: {e}")),
     }
 }
@@ -5530,7 +5551,7 @@ mod upgrade_tests {
         let state = delete_test_state();
         let id = 990_302;
         insert_delete_test_node(&state, id, "secret-external-nft", false);
-        crate::nft_sync::seed_retained_node_nft_state_for_test(id);
+        crate::nft_sync::seed_retained_node_nft_state_for_test(&state, id);
         {
             let conn = state.db.get().unwrap();
             conn.execute(
@@ -5547,7 +5568,7 @@ mod upgrade_tests {
             .unwrap();
         }
         assert_eq!(
-            crate::nft_sync::retained_node_nft_state_for_test(id),
+            crate::nft_sync::retained_node_nft_state_for_test(&state, id),
             (true, true, true, 3)
         );
         let resp = node_update(
@@ -5564,7 +5585,7 @@ mod upgrade_tests {
         // All four retained tables, the stored error, and the
         // stale bindings are gone with the agent identity.
         assert_eq!(
-            crate::nft_sync::retained_node_nft_state_for_test(id),
+            crate::nft_sync::retained_node_nft_state_for_test(&state, id),
             (false, false, false, 0)
         );
         let conn = state.db.get().unwrap();
@@ -5592,7 +5613,7 @@ mod upgrade_tests {
         let state = delete_test_state();
         let id = 990_304;
         insert_delete_test_node(&state, id, "secret-rotate-nft", false);
-        crate::nft_sync::seed_retained_node_nft_state_for_test(id);
+        crate::nft_sync::seed_retained_node_nft_state_for_test(&state, id);
         {
             let conn = state.db.get().unwrap();
             conn.execute(
@@ -5609,7 +5630,7 @@ mod upgrade_tests {
             .unwrap();
         }
         assert_eq!(
-            crate::nft_sync::retained_node_nft_state_for_test(id),
+            crate::nft_sync::retained_node_nft_state_for_test(&state, id),
             (true, true, true, 3)
         );
         let resp = node_rotate_secret(
@@ -5627,7 +5648,7 @@ mod upgrade_tests {
         // stale bindings are gone with the old secret; the
         // secret itself actually rotated.
         assert_eq!(
-            crate::nft_sync::retained_node_nft_state_for_test(id),
+            crate::nft_sync::retained_node_nft_state_for_test(&state, id),
             (false, false, false, 0)
         );
         let conn = state.db.get().unwrap();
@@ -5655,7 +5676,7 @@ mod upgrade_tests {
         let state = delete_test_state();
         let id = 990_303;
         insert_delete_test_node(&state, id, "secret-batch-nft", false);
-        crate::nft_sync::seed_retained_node_nft_state_for_test(id);
+        crate::nft_sync::seed_retained_node_nft_state_for_test(&state, id);
         let resp = node_batch_delete(
             State(state.clone()),
             Json(json!({ "ids": [id], "uninstall": false })),
@@ -5664,7 +5685,7 @@ mod upgrade_tests {
         assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
         assert_eq!(resp.0.data.unwrap()["deleted"], 1);
         assert_eq!(
-            crate::nft_sync::retained_node_nft_state_for_test(id),
+            crate::nft_sync::retained_node_nft_state_for_test(&state, id),
             (false, false, false, 0)
         );
     }

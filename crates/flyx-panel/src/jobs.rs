@@ -843,6 +843,7 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
         let remote_sem = Arc::new(Semaphore::new(1));
         let region_sem = Arc::new(Semaphore::new(1));
         let failover_sem = Arc::new(Semaphore::new(1));
+        let drain_sem = Arc::new(Semaphore::new(1));
         let region_state: Arc<Mutex<RegionDetectState>> =
             Arc::new(Mutex::new(RegionDetectState::default()));
         let monitor_last_checked: Arc<Mutex<HashMap<i64, i64>>> =
@@ -931,11 +932,16 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                         crate::notify_events::evaluate_node_offline(&st).await;
                     });
                     // Retry durable forward-port unblocks queued by an
-                    // offline resume/reset or a transient command failure.
-                    let st = state.clone();
-                    tokio::spawn(async move {
-                        crate::nft_sync::drain_all_pending_forward_unblocks(&st).await;
-                    });
+                    // offline resume/reset or a transient command failure,
+                    // plus durable pause resyncs (single-flight).
+                    if let Ok(permit) = drain_sem.clone().try_acquire_owned() {
+                        let st = state.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            crate::nft_sync::drain_all_pending_forward_unblocks(&st).await;
+                            crate::nft_sync::retry_pending_forward_pauses(&st).await;
+                        });
+                    }
                 }
                 _ = tick_15s.tick() => {
                     if let Ok(permit) = monitor_sem.clone().try_acquire_owned() {

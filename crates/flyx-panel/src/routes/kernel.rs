@@ -6044,7 +6044,7 @@ pub async fn inbound_relay_create(
         return err_msg("下一跳端口必须在 1-65535 之间（留空自动分配）");
     }
 
-    let (relay_id, sync_nids) = {
+    let (relay_id, forward_id, created_ports, sync_nids) = {
         let Ok(mut conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
@@ -6141,13 +6141,25 @@ pub async fn inbound_relay_create(
             return err_code(-2, format!("创建入站中转失败: {e}"));
         }
         let rid = tx.last_insert_rowid();
+        let created_ports = if managed == 1 {
+            crate::routes::forward::load_agent_forward_ports(&tx, forward_id)
+        } else {
+            Vec::new()
+        };
         if tx.commit().is_err() {
             return err_code(-2, "提交入站中转失败");
         }
-        (rid, sync_nids)
+        (rid, forward_id, created_ports, sync_nids)
     };
 
     let mut sync_errors: Vec<String> = Vec::new();
+    for (nid, port) in created_ports {
+        if let Err(e) =
+            crate::nft_sync::unblock_forward_port_or_queue(&state, forward_id, nid, port).await
+        {
+            sync_errors.push(format!("节点 {nid} 端口 {port} 解封/入队失败: {e}"));
+        }
+    }
     for nid in sync_nids {
         if nid <= 0 || is_external_node(&state, nid) {
             continue;

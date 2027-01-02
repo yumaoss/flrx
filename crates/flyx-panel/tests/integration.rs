@@ -4364,7 +4364,9 @@ async fn forward_unblock_race_rechecks_db_after_agent_command() {
         if hook_raced.swap(true, Ordering::SeqCst) {
             return;
         }
-        let fid = hook_fid.lock().unwrap().expect("forward id set");
+        let Some(fid) = *hook_fid.lock().unwrap() else {
+            return;
+        };
         let conn = hook_pool.get().unwrap();
         conn.execute(
             "UPDATE forward SET status = 0, paused_reason = 'manual', updated_time = ?1 WHERE id = ?2",
@@ -4878,7 +4880,8 @@ async fn quota_enforce_undo_does_not_unblock_manual_pause() {
     };
     *rig.lock().unwrap() = Some((fid, port, uid));
 
-    // Manual pause first; the port is blocked by the paused plan/block command.
+    // Manual pause first; wait for the debounced paused plan to land so
+    // it cannot rotate dispatched_generations after we snapshot `gen`.
     let pause = api_post(
         &client,
         &host,
@@ -4888,6 +4891,20 @@ async fn quota_enforce_undo_does_not_unblock_manual_pause() {
     )
     .await;
     assert_eq!(pause["code"], 0, "{pause}");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let paused_applied = agent.last_nft_rules().iter().any(|r| {
+            r["forward_id"].as_i64() == Some(fid) && r["paused"].as_bool() == Some(true)
+        });
+        if paused_applied {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "paused plan for forward {fid} did not arrive"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
 
     // User is over quota before enforcement runs.
     {
@@ -4898,6 +4915,7 @@ async fn quota_enforce_undo_does_not_unblock_manual_pause() {
         )
         .unwrap();
     }
+    let cmd_start = agent.commands.lock().unwrap().len();
     armed.store(true, Ordering::SeqCst);
     let gen = agent.last_nft_generation();
     assert!(!gen.is_empty(), "forward pause/sync must have dispatched a plan");
@@ -4938,6 +4956,7 @@ async fn quota_enforce_undo_does_not_unblock_manual_pause() {
         .lock()
         .unwrap()
         .iter()
+        .skip(cmd_start)
         .filter(|c| {
             c.r#type == "NftForwardSetBlocked"
                 && c.data.get("port").and_then(|v| v.as_i64()) == Some(port)
@@ -5287,6 +5306,982 @@ async fn offline_forward_resume_queues_and_replays_unblocks_on_reconnect() {
                 .collect::<Vec<_>>()
         );
     }
+
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn expired_pending_unblock_does_not_unblock_reused_paused_port() {
+    let (host, client, shutdown_tx, pool) = spawn_test_server_with_pool().await;
+    let admin_tok = login_token(&client, &host, "admin_user", "admin_user").await;
+
+    let node = api_post(
+        &client,
+        &host,
+        "/api/v1/node/create",
+        Some(&admin_tok),
+        json!({"name": "p21-exp-node", "serverIp": "203.0.113.131", "port": "30010-30030"}),
+    )
+    .await;
+    assert_eq!(node["code"], 0, "{node}");
+    let nid = node["data"]["id"].as_i64().unwrap();
+    let nodes = api_post(&client, &host, "/api/v1/node/list", Some(&admin_tok), json!({})).await;
+    let secret = nodes["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == nid)
+        .unwrap()["secret"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let tunnel = api_post(
+        &client,
+        &host,
+        "/api/v1/tunnel/create",
+        Some(&admin_tok),
+        json!({"name": "p21-exp-tunnel", "type": 1, "flow": 1, "inNodeId": [{"nodeId": nid}]}),
+    )
+    .await;
+    assert_eq!(tunnel["code"], 0, "{tunnel}");
+    let tid = tunnel["data"]["id"].as_i64().unwrap();
+
+    let f1_res = api_post(
+        &client,
+        &host,
+        "/api/v1/forward/create",
+        Some(&admin_tok),
+        json!({"name": "p21-exp-f1", "tunnelId": tid, "inPort": 30011, "remoteAddr": "198.51.100.31:443"}),
+    )
+    .await;
+    assert_eq!(f1_res["code"], 0, "{f1_res}");
+    let f1: i64 = pool
+        .get()
+        .unwrap()
+        .query_row("SELECT id FROM forward WHERE name = 'p21-exp-f1'", [], |r| r.get(0))
+        .unwrap();
+
+    // Pause f1 then resume while offline -> queues (f1, nid, 30011).
+    assert_eq!(
+        api_post(&client, &host, "/api/v1/forward/pause", Some(&admin_tok), json!({"id": f1}))
+            .await["code"],
+        0
+    );
+    assert_eq!(
+        api_post(&client, &host, "/api/v1/forward/resume", Some(&admin_tok), json!({"id": f1}))
+            .await["code"],
+        0
+    );
+    let pending_count = |fid: i64, port: i64| -> i64 {
+        pool.get()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM forward_unblock_pending WHERE forward_id = ?1 AND node_id = ?2 AND port = ?3",
+                rusqlite::params![fid, nid, port],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(pending_count(f1, 30011), 1);
+
+    // Pausing f1 clears its pending unblock inside the pause transaction.
+    assert_eq!(
+        api_post(&client, &host, "/api/v1/forward/pause", Some(&admin_tok), json!({"id": f1}))
+            .await["code"],
+        0
+    );
+    assert_eq!(pending_count(f1, 30011), 0);
+
+    // Re-resume offline to queue (f1, nid, 30011), then move f1 to 30012.
+    assert_eq!(
+        api_post(&client, &host, "/api/v1/forward/resume", Some(&admin_tok), json!({"id": f1}))
+            .await["code"],
+        0
+    );
+    assert_eq!(pending_count(f1, 30011), 1);
+    let upd = api_post(
+        &client,
+        &host,
+        "/api/v1/forward/update",
+        Some(&admin_tok),
+        json!({"id": f1, "name": "p21-exp-f1", "tunnelId": tid, "inPort": 30012, "remoteAddr": "198.51.100.31:443"}),
+    )
+    .await;
+    assert_eq!(upd["code"], 0, "{upd}");
+    assert_eq!(
+        pending_count(f1, 30011),
+        0,
+        "changing port must clear stale pending unblock for old port"
+    );
+
+    // Create paused f2 reusing 30011 and manually inject a stale pending row
+    // for (f1, nid, 30011) simulating a racing stale row.
+    assert_eq!(
+        api_post(
+            &client,
+            &host,
+            "/api/v1/forward/create",
+            Some(&admin_tok),
+            json!({"name": "p21-exp-f2", "tunnelId": tid, "inPort": 30011, "remoteAddr": "198.51.100.32:443"}),
+        )
+        .await["code"],
+        0
+    );
+    let f2: i64 = pool
+        .get()
+        .unwrap()
+        .query_row("SELECT id FROM forward WHERE name = 'p21-exp-f2'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        api_post(&client, &host, "/api/v1/forward/pause", Some(&admin_tok), json!({"id": f2}))
+            .await["code"],
+        0
+    );
+    {
+        let conn = pool.get().unwrap();
+        conn.execute(
+            "INSERT INTO forward_unblock_pending (forward_id, node_id, port, created_time)
+             VALUES (?1, ?2, 30011, 1)",
+            rusqlite::params![f1, nid],
+        )
+        .unwrap();
+    }
+
+    // Reconnect: stale pending for (f1, 30011) must be dropped without ever
+    // unblocking reused paused port 30011.
+    let agent = connect_mock_agent(&host, &secret).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if pending_count(f1, 30011) == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "stale pending unblock was not cleared on reconnect"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert!(
+        !agent.has_command("NftForwardSetBlocked", |c| {
+            c.data.get("port").and_then(|v| v.as_i64()) == Some(30011)
+                && c.data.get("blocked").and_then(|v| v.as_bool()) == Some(false)
+        }),
+        "stale pending must never unblock reused paused port 30011"
+    );
+    let f2_status: i32 = pool
+        .get()
+        .unwrap()
+        .query_row("SELECT status FROM forward WHERE id = ?1", rusqlite::params![f2], |r| r.get(0))
+        .unwrap();
+    assert_eq!(f2_status, 0);
+
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn enforce_undo_failure_queues_pending_and_replays_on_reconnect() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let (host, client, shutdown_tx, pool) = spawn_test_server_with_pool().await;
+    let admin_tok = login_token(&client, &host, "admin_user", "admin_user").await;
+
+    let node = api_post(
+        &client,
+        &host,
+        "/api/v1/node/create",
+        Some(&admin_tok),
+        json!({"name": "p22-enf-node", "serverIp": "203.0.113.132", "port": "30040-30060"}),
+    )
+    .await;
+    assert_eq!(node["code"], 0, "{node}");
+    let nid = node["data"]["id"].as_i64().unwrap();
+    let nodes = api_post(&client, &host, "/api/v1/node/list", Some(&admin_tok), json!({})).await;
+    let secret = nodes["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == nid)
+        .unwrap()["secret"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Case A: block succeeds while reset lands -> undo unblock fails (agent
+    // disconnects immediately) -> pending row persisted -> reconnect replays.
+    let rig: Arc<Mutex<Option<(i64, i64, i64)>>> = Arc::new(Mutex::new(None));
+    let armed = Arc::new(AtomicBool::new(false));
+    let raced = Arc::new(AtomicBool::new(false));
+    let abort_slot: Arc<Mutex<Option<(tokio::task::AbortHandle, tokio::task::AbortHandle)>>> =
+        Arc::new(Mutex::new(None));
+    let hook_rig = rig.clone();
+    let hook_armed = armed.clone();
+    let hook_raced = raced.clone();
+    let hook_pool = pool.clone();
+    let hook_abort = abort_slot.clone();
+    let hook: MockCommandHook = Arc::new(move |cmd: &WsCommand| {
+        if !hook_armed.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some((_, port, uid)) = *hook_rig.lock().unwrap() else {
+            return;
+        };
+        if cmd.r#type == "NftForwardSetBlocked"
+            && cmd.data.get("port").and_then(|v| v.as_i64()) == Some(port)
+            && cmd.data.get("blocked").and_then(|v| v.as_bool()) == Some(true)
+            && !hook_raced.swap(true, Ordering::SeqCst)
+        {
+            let conn = hook_pool.get().unwrap();
+            conn.execute(
+                "UPDATE \"user\" SET in_flow = 0, out_flow = 0 WHERE id = ?1",
+                rusqlite::params![uid],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE user_tunnel SET in_flow = 0, out_flow = 0 WHERE user_id = ?1",
+                rusqlite::params![uid],
+            )
+            .unwrap();
+            // Drop the mock agent right after the block command lands so the
+            // follow-up undo unblock hits an offline/disconnected node.
+            if let Some((r, w)) = hook_abort.lock().unwrap().take() {
+                r.abort();
+                w.abort();
+            }
+        }
+    });
+    let agent = connect_mock_agent_with_hook(&host, &secret, Some(hook)).await;
+    *abort_slot.lock().unwrap() = Some((
+        agent.reader_task.abort_handle(),
+        agent.writer_task.abort_handle(),
+    ));
+
+    let tunnel = api_post(
+        &client,
+        &host,
+        "/api/v1/tunnel/create",
+        Some(&admin_tok),
+        json!({"name": "p22-enf-tunnel", "type": 1, "flow": 1, "inNodeId": [{"nodeId": nid}]}),
+    )
+    .await;
+    assert_eq!(tunnel["code"], 0, "{tunnel}");
+    let tid = tunnel["data"]["id"].as_i64().unwrap();
+    assert_eq!(
+        api_post(
+            &client,
+            &host,
+            "/api/v1/user/create",
+            Some(&admin_tok),
+            json!({"user": "p22dave", "pwd": "p22_dave_password", "flow": 0, "flowMiB": 0, "num": 10}),
+        )
+        .await["code"],
+        0
+    );
+    let users = api_post(&client, &host, "/api/v1/user/list", Some(&admin_tok), json!({})).await;
+    let uid = users["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["user"] == "p22dave")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        api_post(
+            &client,
+            &host,
+            "/api/v1/tunnel/user/batch-assign",
+            Some(&admin_tok),
+            json!({"userId": uid, "tunnels": [{"tunnelId": tid}]}),
+        )
+        .await["code"],
+        0
+    );
+    let dave_tok = login_token(&client, &host, "p22dave", "p22_dave_password").await;
+    let fwd = api_post(
+        &client,
+        &host,
+        "/api/v1/forward/create",
+        Some(&dave_tok),
+        json!({"name": "p22-enf-fwd", "tunnelId": tid, "inPort": 30041, "remoteAddr": "198.51.100.33:443"}),
+    )
+    .await;
+    assert_eq!(fwd["code"], 0, "{fwd}");
+    let (fid, port): (i64, i64) = pool
+        .get()
+        .unwrap()
+        .query_row(
+            "SELECT f.id, fp.port FROM forward f JOIN forward_port fp ON fp.forward_id = f.id WHERE f.name = 'p22-enf-fwd'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    *rig.lock().unwrap() = Some((fid, port, uid));
+
+    // Wait for initial debounced plan sync so generation is bound.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let gen = loop {
+        let g = agent.last_nft_generation();
+        if !g.is_empty() {
+            break g;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "initial plan did not arrive");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    };
+
+    {
+        let conn = pool.get().unwrap();
+        conn.execute(
+            "UPDATE \"user\" SET flow = 0, flow_mib = 1, in_flow = 2000000, out_flow = 0 WHERE id = ?1",
+            rusqlite::params![uid],
+        )
+        .unwrap();
+    }
+    armed.store(true, Ordering::SeqCst);
+    agent
+        .send_encrypted(&json!({
+            "type": "AgentTelemetry",
+            "nftCounters": {
+                "available": true,
+                "error": "",
+                "samples": [
+                    {"generation": gen, "forward_id": fid, "direction": "to-target", "protocol": "tcp", "bytes": 100, "packets": 1}
+                ]
+            }
+        }))
+        .await;
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let queued: i64 = pool
+            .get()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM forward_unblock_pending WHERE forward_id = ?1 AND node_id = ?2 AND port = ?3",
+                rusqlite::params![fid, nid, port],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if raced.load(Ordering::SeqCst) && queued == 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "enforce Err-while-allowed must queue pending unblock (raced={}, queued={queued})",
+            raced.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    // Reconnect replays the queued unblock and clears pending.
+    let agent2 = connect_mock_agent(&host, &secret).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let queued: i64 = pool
+            .get()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM forward_unblock_pending WHERE forward_id = ?1 AND node_id = ?2 AND port = ?3",
+                rusqlite::params![fid, nid, port],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if queued == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "queued enforce undo unblock was not replayed on reconnect"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(agent2.has_command("NftForwardSetBlocked", |c| {
+        c.data.get("port").and_then(|v| v.as_i64()) == Some(port)
+            && c.data.get("blocked").and_then(|v| v.as_bool()) == Some(false)
+    }));
+
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn enforce_ok_block_undo_failure_queues_and_replays_on_reconnect() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let (host, client, shutdown_tx, pool) = spawn_test_server_with_pool().await;
+    let admin_tok = login_token(&client, &host, "admin_user", "admin_user").await;
+
+    let node = api_post(
+        &client,
+        &host,
+        "/api/v1/node/create",
+        Some(&admin_tok),
+        json!({"name": "p22-ok-node", "serverIp": "203.0.113.135", "port": "30100-30120"}),
+    )
+    .await;
+    assert_eq!(node["code"], 0, "{node}");
+    let nid = node["data"]["id"].as_i64().unwrap();
+    let nodes = api_post(&client, &host, "/api/v1/node/list", Some(&admin_tok), json!({})).await;
+    let secret = nodes["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == nid)
+        .unwrap()["secret"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Block succeeds while reset lands in flight; then the follow-up undo
+    // unblock disconnects before replying -> pending row persisted ->
+    // reconnect replays the unblock.
+    let rig: Arc<Mutex<Option<(i64, i64, i64)>>> = Arc::new(Mutex::new(None));
+    let armed = Arc::new(AtomicBool::new(false));
+    let raced = Arc::new(AtomicBool::new(false));
+    let undo_dropped = Arc::new(AtomicBool::new(false));
+    let abort_slot: Arc<Mutex<Option<(tokio::task::AbortHandle, tokio::task::AbortHandle)>>> =
+        Arc::new(Mutex::new(None));
+    let hook_rig = rig.clone();
+    let hook_armed = armed.clone();
+    let hook_raced = raced.clone();
+    let hook_undo_dropped = undo_dropped.clone();
+    let hook_pool = pool.clone();
+    let hook_abort = abort_slot.clone();
+    let hook: MockCommandHook = Arc::new(move |cmd: &WsCommand| {
+        if !hook_armed.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some((_, port, uid)) = *hook_rig.lock().unwrap() else {
+            return;
+        };
+        if cmd.r#type != "NftForwardSetBlocked"
+            || cmd.data.get("port").and_then(|v| v.as_i64()) != Some(port)
+        {
+            return;
+        }
+        if cmd.data.get("blocked").and_then(|v| v.as_bool()) == Some(true)
+            && !hook_raced.swap(true, Ordering::SeqCst)
+        {
+            let conn = hook_pool.get().unwrap();
+            conn.execute(
+                "UPDATE \"user\" SET in_flow = 0, out_flow = 0 WHERE id = ?1",
+                rusqlite::params![uid],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE user_tunnel SET in_flow = 0, out_flow = 0 WHERE user_id = ?1",
+                rusqlite::params![uid],
+            )
+            .unwrap();
+        } else if cmd.data.get("blocked").and_then(|v| v.as_bool()) == Some(false)
+            && hook_raced.load(Ordering::SeqCst)
+            && !hook_undo_dropped.swap(true, Ordering::SeqCst)
+        {
+            if let Some((r, w)) = hook_abort.lock().unwrap().take() {
+                r.abort();
+                w.abort();
+            }
+        }
+    });
+    let agent = connect_mock_agent_with_hook(&host, &secret, Some(hook)).await;
+    *abort_slot.lock().unwrap() = Some((
+        agent.reader_task.abort_handle(),
+        agent.writer_task.abort_handle(),
+    ));
+
+    let tunnel = api_post(
+        &client,
+        &host,
+        "/api/v1/tunnel/create",
+        Some(&admin_tok),
+        json!({"name": "p22-ok-tunnel", "type": 1, "flow": 1, "inNodeId": [{"nodeId": nid}]}),
+    )
+    .await;
+    assert_eq!(tunnel["code"], 0, "{tunnel}");
+    let tid = tunnel["data"]["id"].as_i64().unwrap();
+    assert_eq!(
+        api_post(
+            &client,
+            &host,
+            "/api/v1/user/create",
+            Some(&admin_tok),
+            json!({"user": "p22eve", "pwd": "p22_eve_password", "flow": 0, "flowMiB": 0, "num": 10}),
+        )
+        .await["code"],
+        0
+    );
+    let users = api_post(&client, &host, "/api/v1/user/list", Some(&admin_tok), json!({})).await;
+    let uid = users["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["user"] == "p22eve")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        api_post(
+            &client,
+            &host,
+            "/api/v1/tunnel/user/batch-assign",
+            Some(&admin_tok),
+            json!({"userId": uid, "tunnels": [{"tunnelId": tid}]}),
+        )
+        .await["code"],
+        0
+    );
+    let eve_tok = login_token(&client, &host, "p22eve", "p22_eve_password").await;
+    let fwd = api_post(
+        &client,
+        &host,
+        "/api/v1/forward/create",
+        Some(&eve_tok),
+        json!({"name": "p22-ok-fwd", "tunnelId": tid, "inPort": 30101, "remoteAddr": "198.51.100.34:443"}),
+    )
+    .await;
+    assert_eq!(fwd["code"], 0, "{fwd}");
+    let (fid, port): (i64, i64) = pool
+        .get()
+        .unwrap()
+        .query_row(
+            "SELECT f.id, fp.port FROM forward f JOIN forward_port fp ON fp.forward_id = f.id WHERE f.name = 'p22-ok-fwd'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    *rig.lock().unwrap() = Some((fid, port, uid));
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let gen = loop {
+        let g = agent.last_nft_generation();
+        if !g.is_empty() {
+            break g;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "initial plan did not arrive");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    };
+
+    {
+        let conn = pool.get().unwrap();
+        conn.execute(
+            "UPDATE \"user\" SET flow = 0, flow_mib = 1, in_flow = 2000000, out_flow = 0 WHERE id = ?1",
+            rusqlite::params![uid],
+        )
+        .unwrap();
+    }
+    armed.store(true, Ordering::SeqCst);
+    agent
+        .send_encrypted(&json!({
+            "type": "AgentTelemetry",
+            "nftCounters": {
+                "available": true,
+                "error": "",
+                "samples": [
+                    {"generation": gen, "forward_id": fid, "direction": "to-target", "protocol": "tcp", "bytes": 100, "packets": 1}
+                ]
+            }
+        }))
+        .await;
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let queued: i64 = pool
+            .get()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM forward_unblock_pending WHERE forward_id = ?1 AND node_id = ?2 AND port = ?3",
+                rusqlite::params![fid, nid, port],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if raced.load(Ordering::SeqCst) && undo_dropped.load(Ordering::SeqCst) && queued == 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "enforce Ok-block undo failure must queue pending unblock (raced={}, dropped={}, queued={queued})",
+            raced.load(Ordering::SeqCst),
+            undo_dropped.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    let agent2 = connect_mock_agent(&host, &secret).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let queued: i64 = pool
+            .get()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM forward_unblock_pending WHERE forward_id = ?1 AND node_id = ?2 AND port = ?3",
+                rusqlite::params![fid, nid, port],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if queued == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "queued enforce undo unblock (Ok-block branch) was not replayed on reconnect"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(agent2.has_command("NftForwardSetBlocked", |c| {
+        c.data.get("port").and_then(|v| v.as_i64()) == Some(port)
+            && c.data.get("blocked").and_then(|v| v.as_bool()) == Some(false)
+    }));
+
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn reuse_quota_blocked_port_on_new_active_forward_unblocks_online_and_offline() {
+    let (host, client, shutdown_tx, pool) = spawn_test_server_with_pool().await;
+    let admin_tok = login_token(&client, &host, "admin_user", "admin_user").await;
+
+    // Narrow 1-port range ensures auto-allocation deterministically reuses 30071.
+    let node = api_post(
+        &client,
+        &host,
+        "/api/v1/node/create",
+        Some(&admin_tok),
+        json!({"name": "p23-reuse-node", "serverIp": "203.0.113.133", "port": "30071-30072"}),
+    )
+    .await;
+    assert_eq!(node["code"], 0, "{node}");
+    let nid = node["data"]["id"].as_i64().unwrap();
+    let nodes = api_post(&client, &host, "/api/v1/node/list", Some(&admin_tok), json!({})).await;
+    let secret = nodes["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == nid)
+        .unwrap()["secret"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let agent = connect_mock_agent(&host, &secret).await;
+    let tunnel = api_post(
+        &client,
+        &host,
+        "/api/v1/tunnel/create",
+        Some(&admin_tok),
+        json!({"name": "p23-reuse-tunnel", "type": 1, "flow": 1, "inNodeId": [{"nodeId": nid}]}),
+    )
+    .await;
+    assert_eq!(tunnel["code"], 0, "{tunnel}");
+    let tid = tunnel["data"]["id"].as_i64().unwrap();
+
+    // Online: create manually on 30071, delete, re-create manually on 30071.
+    assert_eq!(
+        api_post(
+            &client,
+            &host,
+            "/api/v1/forward/create",
+            Some(&admin_tok),
+            json!({"name": "p23-on-1", "tunnelId": tid, "inPort": 30071, "remoteAddr": "198.51.100.41:443"}),
+        )
+        .await["code"],
+        0
+    );
+    let f1: i64 = pool
+        .get()
+        .unwrap()
+        .query_row("SELECT id FROM forward WHERE name = 'p23-on-1'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        api_post(&client, &host, "/api/v1/forward/delete", Some(&admin_tok), json!({"id": f1}))
+            .await["code"],
+        0
+    );
+    let cmd_start = agent.commands.lock().unwrap().len();
+    assert_eq!(
+        api_post(
+            &client,
+            &host,
+            "/api/v1/forward/create",
+            Some(&admin_tok),
+            json!({"name": "p23-on-2", "tunnelId": tid, "inPort": 30071, "remoteAddr": "198.51.100.41:443"}),
+        )
+        .await["code"],
+        0
+    );
+    let saw_unblock = agent
+        .commands
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(cmd_start)
+        .any(|c| {
+            c.r#type == "NftForwardSetBlocked"
+                && c.data.get("port").and_then(|v| v.as_i64()) == Some(30071)
+                && c.data.get("blocked").and_then(|v| v.as_bool()) == Some(false)
+        });
+    assert!(saw_unblock, "online create reusing port 30071 must unblock it");
+
+    // Online auto-allocate + update onto 30071 also unblocks.
+    let f2: i64 = pool
+        .get()
+        .unwrap()
+        .query_row("SELECT id FROM forward WHERE name = 'p23-on-2'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        api_post(&client, &host, "/api/v1/forward/delete", Some(&admin_tok), json!({"id": f2}))
+            .await["code"],
+        0
+    );
+    let cmd_start = agent.commands.lock().unwrap().len();
+    assert_eq!(
+        api_post(
+            &client,
+            &host,
+            "/api/v1/forward/create",
+            Some(&admin_tok),
+            json!({"name": "p23-on-auto", "tunnelId": tid, "remoteAddr": "198.51.100.41:443"}),
+        )
+        .await["code"],
+        0
+    );
+    let (f_auto, p_auto): (i64, i64) = pool
+        .get()
+        .unwrap()
+        .query_row(
+            "SELECT f.id, fp.port FROM forward f JOIN forward_port fp ON fp.forward_id = f.id WHERE f.name = 'p23-on-auto'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(p_auto, 30071);
+    let saw_auto_unblock = agent
+        .commands
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(cmd_start)
+        .any(|c| {
+            c.r#type == "NftForwardSetBlocked"
+                && c.data.get("port").and_then(|v| v.as_i64()) == Some(30071)
+                && c.data.get("blocked").and_then(|v| v.as_bool()) == Some(false)
+        });
+    assert!(saw_auto_unblock, "online auto-allocated create must unblock port 30071");
+
+    // Offline: delete, recreate (manual on 30072 + auto on 30071) -> queued ->
+    // reconnect replays unblock for both.
+    agent.disconnect();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let status: i32 = pool
+            .get()
+            .unwrap()
+            .query_row("SELECT status FROM node WHERE id = ?1", rusqlite::params![nid], |r| r.get(0))
+            .unwrap();
+        if status == 0 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        api_post(&client, &host, "/api/v1/forward/delete", Some(&admin_tok), json!({"id": f_auto}))
+            .await["code"],
+        0
+    );
+    assert_eq!(
+        api_post(
+            &client,
+            &host,
+            "/api/v1/forward/create",
+            Some(&admin_tok),
+            json!({"name": "p23-off-auto", "tunnelId": tid, "remoteAddr": "198.51.100.41:443"}),
+        )
+        .await["code"],
+        0
+    );
+    assert_eq!(
+        api_post(
+            &client,
+            &host,
+            "/api/v1/forward/create",
+            Some(&admin_tok),
+            json!({"name": "p23-off-manual", "tunnelId": tid, "inPort": 30072, "remoteAddr": "198.51.100.41:443"}),
+        )
+        .await["code"],
+        0
+    );
+    let pending_total: i64 = pool
+        .get()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM forward_unblock_pending WHERE node_id = ?1",
+            rusqlite::params![nid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending_total, 2, "offline creates must queue unblocks");
+
+    let agent2 = connect_mock_agent(&host, &secret).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let left: i64 = pool
+            .get()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM forward_unblock_pending WHERE node_id = ?1",
+                rusqlite::params![nid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if left == 0 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "offline create unblocks not replayed");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    for port in [30071, 30072] {
+        assert!(
+            agent2.has_command("NftForwardSetBlocked", |c| {
+                c.data.get("port").and_then(|v| v.as_i64()) == Some(port)
+                    && c.data.get("blocked").and_then(|v| v.as_bool()) == Some(false)
+            }),
+            "reconnect must unblock port {port}"
+        );
+    }
+
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn backup_roundtrip_forward_unblock_pending_and_prunes_stale() {
+    let (host, client, shutdown_tx, pool) = spawn_test_server_with_pool().await;
+    let admin_tok = login_token(&client, &host, "admin_user", "admin_user").await;
+
+    let node = api_post(
+        &client,
+        &host,
+        "/api/v1/node/create",
+        Some(&admin_tok),
+        json!({"name": "p33-node", "serverIp": "203.0.113.134", "port": "30080-30090"}),
+    )
+    .await;
+    assert_eq!(node["code"], 0, "{node}");
+    let nid = node["data"]["id"].as_i64().unwrap();
+    let tunnel = api_post(
+        &client,
+        &host,
+        "/api/v1/tunnel/create",
+        Some(&admin_tok),
+        json!({"name": "p33-tunnel", "type": 1, "flow": 1, "inNodeId": [{"nodeId": nid}]}),
+    )
+    .await;
+    assert_eq!(tunnel["code"], 0, "{tunnel}");
+    let tid = tunnel["data"]["id"].as_i64().unwrap();
+    assert_eq!(
+        api_post(
+            &client,
+            &host,
+            "/api/v1/forward/create",
+            Some(&admin_tok),
+            json!({"name": "p33-open", "tunnelId": tid, "inPort": 30081, "remoteAddr": "198.51.100.51:443"}),
+        )
+        .await["code"],
+        0
+    );
+    assert_eq!(
+        api_post(
+            &client,
+            &host,
+            "/api/v1/forward/create",
+            Some(&admin_tok),
+            json!({"name": "p33-paused", "tunnelId": tid, "inPort": 30082, "remoteAddr": "198.51.100.52:443"}),
+        )
+        .await["code"],
+        0
+    );
+    let (f_open, f_paused): (i64, i64) = {
+        let conn = pool.get().unwrap();
+        let o: i64 = conn.query_row("SELECT id FROM forward WHERE name = 'p33-open'", [], |r| r.get(0)).unwrap();
+        let p: i64 = conn.query_row("SELECT id FROM forward WHERE name = 'p33-paused'", [], |r| r.get(0)).unwrap();
+        conn.execute(
+            "UPDATE forward SET status = 0, paused_reason = 'manual' WHERE id = ?1",
+            rusqlite::params![p],
+        )
+        .unwrap();
+        // Offline forward_create already queued (f_open, nid, 30081).
+        // Inject a mismatched port row for f_open and a paused row for f_paused.
+        let existing_open_pending: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM forward_unblock_pending WHERE forward_id = ?1 AND node_id = ?2 AND port = 30081",
+                rusqlite::params![o, nid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(existing_open_pending, 1);
+        conn.execute(
+            "INSERT OR REPLACE INTO forward_unblock_pending (forward_id, node_id, port, created_time)
+             VALUES (?1, ?2, 30099, 101), (?3, ?2, 30082, 102)",
+            rusqlite::params![o, nid, p],
+        )
+        .unwrap();
+        (o, p)
+    };
+
+    let exported: Value = client
+        .post(format!("http://{host}/api/v1/backup/export"))
+        .header("Authorization", &admin_tok)
+        .json(&json!({"types": ["nodes", "tunnels", "forwards"]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pending_exported = exported["forwardUnblockPending"]
+        .as_array()
+        .expect("backup must include forwardUnblockPending");
+    assert_eq!(pending_exported.len(), 3);
+
+    // Wipe pending, then restore backup with a new node secret (agent node):
+    // valid active pending survives, mismatched port & paused pending are pruned.
+    pool.get()
+        .unwrap()
+        .execute("DELETE FROM forward_unblock_pending", [])
+        .unwrap();
+    let mut payload = exported.clone();
+    payload["confirmSensitive"] = json!(true);
+    payload["types"] = json!(["nodes", "tunnels", "forwards"]);
+    if let Some(arr) = payload["nodes"].as_array_mut() {
+        for n in arr {
+            if n["id"].as_i64() == Some(nid) {
+                n["secret"] = json!("bC4eF6hI8kL0nO2qR4tU6wY8zB2dF4hJ6");
+            }
+        }
+    }
+    let imported = api_post(
+        &client,
+        &host,
+        "/api/v1/backup/import",
+        Some(&admin_tok),
+        payload,
+    )
+    .await;
+    assert_eq!(imported["code"], 0, "{imported}");
+    assert_eq!(imported["data"]["forwardUnblockPendingImported"], 3);
+
+    let rows: Vec<(i64, i64, i64)> = {
+        let conn = pool.get().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT forward_id, node_id, port FROM forward_unblock_pending ORDER BY forward_id, port")
+            .unwrap();
+        let rows: Vec<(i64, i64, i64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .flatten()
+            .collect();
+        rows
+    };
+    assert_eq!(rows, vec![(f_open, nid, 30081)], "only active matching pending survives (paused {f_paused} and stale port pruned)");
 
     let _ = shutdown_tx.send(true);
 }

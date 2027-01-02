@@ -215,12 +215,12 @@ async fn check_forward_batch_rate(state: &AppState, auth: &AuthUser) -> Option<A
 /// and because sync rebuilds from DB state the final state is never lost.
 /// Admin writes sync immediately (and surface errors) as before.
 fn schedule_node_sync(state: &AppState, node_id: i64) {
-    use std::sync::Mutex as StdMutex;
-    static GENERATIONS: std::sync::OnceLock<StdMutex<HashMap<i64, u64>>> =
-        std::sync::OnceLock::new();
-    let registry = GENERATIONS.get_or_init(|| StdMutex::new(HashMap::new()));
     let generation = {
-        let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = state
+            .nft_runtime
+            .node_sync_debounce
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let entry = map.entry(node_id).or_insert(0);
         *entry += 1;
         *entry
@@ -229,7 +229,11 @@ fn schedule_node_sync(state: &AppState, node_id: i64) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let is_latest = {
-            let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = st
+                .nft_runtime
+                .node_sync_debounce
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if map.get(&node_id) == Some(&generation) {
                 map.remove(&node_id);
                 true
@@ -425,6 +429,34 @@ pub(crate) fn rebuild_forward_ports(
     )
 }
 
+pub(crate) fn load_agent_forward_ports(
+    conn: &rusqlite::Connection,
+    forward_id: i64,
+) -> Vec<(i64, u16)> {
+    conn.prepare(
+        "SELECT fp.node_id, fp.port
+         FROM forward_port fp
+         JOIN node n ON n.id = fp.node_id
+         WHERE fp.forward_id = ?1
+           AND COALESCE(n.forward_mode, 'agent') != 'external'
+         ORDER BY fp.hop_index ASC",
+    )
+    .ok()
+    .and_then(|mut s| {
+        s.query_map(params![forward_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })
+        .ok()
+        .map(|it| {
+            it.flatten()
+                .filter(|(nid, p)| *nid > 0 && *p > 0 && *p <= 65535)
+                .map(|(nid, p)| (nid, p as u16))
+                .collect()
+        })
+    })
+    .unwrap_or_default()
+}
+
 pub(crate) fn rebuild_forward_ports_opts(
     tx: &rusqlite::Connection,
     forward_id: i64,
@@ -510,6 +542,19 @@ pub(crate) fn rebuild_forward_ports_opts(
             )
             .map_err(|e| format!("分配转发端口失败: {e}"))?;
 
+            tx.execute(
+                "DELETE FROM forward_unblock_pending
+                 WHERE forward_id = ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM forward_port fp
+                       WHERE fp.forward_id = forward_unblock_pending.forward_id
+                         AND fp.node_id = forward_unblock_pending.node_id
+                         AND fp.port = forward_unblock_pending.port
+                   )",
+                params![forward_id],
+            )
+            .map_err(|e| format!("清理过期解封队列失败: {e}"))?;
+
             let agent_affected: Vec<i64> = affected
                 .into_iter()
                 .filter(|nid| {
@@ -587,6 +632,19 @@ pub(crate) fn rebuild_forward_ports_opts(
             affected.insert(hop.node_id);
         }
     }
+
+    tx.execute(
+        "DELETE FROM forward_unblock_pending
+         WHERE forward_id = ?1
+           AND NOT EXISTS (
+               SELECT 1 FROM forward_port fp
+               WHERE fp.forward_id = forward_unblock_pending.forward_id
+                 AND fp.node_id = forward_unblock_pending.node_id
+                 AND fp.port = forward_unblock_pending.port
+           )",
+        params![forward_id],
+    )
+    .map_err(|e| format!("清理过期解封队列失败: {e}"))?;
 
     // Never return agentless external entry nodes for nft_sync: they have no
     // agent and would otherwise trigger false "节点离线，规则未下发" warnings.
@@ -844,7 +902,7 @@ pub async fn forward_create(
         }
     }
 
-    let affected_nodes: Vec<i64> = {
+    let (fid, created_ports, affected_nodes): (i64, Vec<(i64, u16)>, Vec<i64>) = {
         let Ok(mut conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
@@ -926,17 +984,26 @@ pub async fn forward_create(
             Ok(v) => v,
             Err(e) => return err_msg(e),
         };
+        let created_ports = load_agent_forward_ports(&tx, fid);
         if tx.commit().is_err() {
             return err_code(-2, "提交转发创建失败");
         }
-        nodes
+        (fid, created_ports, nodes)
     };
 
+    let mut errs = Vec::new();
+    for (nid, port) in created_ports {
+        if let Err(e) = crate::nft_sync::unblock_forward_port_or_queue(&state, fid, nid, port).await
+        {
+            errs.push(format!("节点#{nid}: {e}"));
+        }
+    }
     let sync_errs = sync_nodes_after_write(&state, &auth, affected_nodes).await;
-    if !sync_errs.is_empty() {
+    errs.extend(sync_errs);
+    if !errs.is_empty() {
         return err_msg(format!(
             "转发已保存，但下发 Agent nftables 规则失败: {}",
-            sync_errs.join("; ")
+            errs.join("; ")
         ));
     }
 
@@ -1000,7 +1067,7 @@ pub async fn forward_update(
         }
     }
 
-    let affected_nodes: Vec<i64> = {
+    let (active_ports, affected_nodes): (Vec<(i64, u16)>, Vec<i64>) = {
         let Ok(mut conn) = state.db.get() else {
             return err_code(-2, "数据库错误");
         };
@@ -1008,16 +1075,16 @@ pub async fn forward_update(
             Ok(t) => t,
             Err(_) => return err_code(-2, "数据库事务开启失败"),
         };
-        let row: Option<(i64, i64)> = tx
+        let row: Option<(i64, i64, i32)> = tx
             .query_row(
-                "SELECT user_id, tunnel_id FROM forward WHERE id = ?1",
+                "SELECT user_id, tunnel_id, status FROM forward WHERE id = ?1",
                 params![id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .ok()
             .flatten();
-        let Some((owner_id, cur_tid)) = row else {
+        let Some((owner_id, cur_tid, cur_status)) = row else {
             return err_msg("转发不存在");
         };
         if auth.role_id != 0 && owner_id != auth.user_id {
@@ -1135,15 +1202,28 @@ pub async fn forward_update(
             Ok(v) => v,
             Err(e) => return err_msg(e),
         };
+        let active_ports = if cur_status == 1 {
+            load_agent_forward_ports(&tx, id)
+        } else {
+            Vec::new()
+        };
         if tx.commit().is_err() {
             return err_code(-2, "提交转发更新失败");
         }
-        nodes
+        (active_ports, nodes)
     };
 
+    let mut errs = Vec::new();
+    for (nid, port) in active_ports {
+        if let Err(e) = crate::nft_sync::unblock_forward_port_or_queue(&state, id, nid, port).await
+        {
+            errs.push(format!("节点#{nid}: {e}"));
+        }
+    }
     let sync_errs = sync_nodes_after_write(&state, &auth, affected_nodes).await;
-    if !sync_errs.is_empty() {
-        return err_msg(format!("更新规则成功，但下发 Agent 失败: {}", sync_errs.join("; ")));
+    errs.extend(sync_errs);
+    if !errs.is_empty() {
+        return err_msg(format!("更新规则成功，但下发 Agent 失败: {}", errs.join("; ")));
     }
     ok_empty()
 }
@@ -1332,6 +1412,20 @@ async fn toggle_forward_status(
             params![if active { 1 } else { 0 }, pause_reason, now, id],
         ) {
             return err_code(-2, format!("更新转发状态失败: {e}"));
+        }
+        if !active {
+            if let Err(e) = tx.execute(
+                "DELETE FROM forward_unblock_pending WHERE forward_id = ?1",
+                params![id],
+            ) {
+                return err_code(-2, format!("清理待解封记录失败: {e}"));
+            }
+            if let Err(e) = tx.execute(
+                "UPDATE nft_rule_binding SET status = 'pause_pending' WHERE forward_id = ?1",
+                params![id],
+            ) {
+                return err_code(-2, format!("标记暂停待同步失败: {e}"));
+            }
         }
         // Status flip and port snapshot commit atomically with any
         // concurrent forward update, so this pause cannot act on a port
@@ -1995,6 +2089,24 @@ async fn batch_toggle_forwards(
                 fail_cnt += 1;
                 continue;
             }
+            if !active {
+                if tx
+                    .execute(
+                        "DELETE FROM forward_unblock_pending WHERE forward_id = ?1",
+                        params![id],
+                    )
+                    .is_err()
+                    || tx
+                        .execute(
+                            "UPDATE nft_rule_binding SET status = 'pause_pending' WHERE forward_id = ?1",
+                            params![id],
+                        )
+                        .is_err()
+                {
+                    fail_cnt += 1;
+                    continue;
+                }
+            }
             if let Ok(mut stmt) =
                 tx.prepare("SELECT node_id, port FROM forward_port WHERE forward_id = ?1")
             {
@@ -2024,12 +2136,26 @@ async fn batch_toggle_forwards(
     // previously paused via single-pause or quota enforcement are
     // actually unblocked on the agent. Offline nodes get a durable
     // pending unblock replayed on reconnect.
+    let mut unblock_errs = Vec::new();
     for (fid, nid, port) in ports_to_unblock {
         if let Err(e) = crate::nft_sync::unblock_forward_port_or_queue(state, fid, nid, port).await {
             warn!(forward_id = fid, node_id = nid, port, error = %e, "batch resume: forward port unblock failed");
+            unblock_errs.push(format!("转发#{fid}/节点#{nid}: {e}"));
         }
     }
-    let _ = sync_nodes_after_write(state, auth, nodes_to_sync).await;
+    let sync_errs = sync_nodes_after_write(state, auth, nodes_to_sync).await;
+    if !unblock_errs.is_empty() {
+        return err_msg(format!(
+            "状态已保存，但端口解封/入队失败: {}",
+            unblock_errs.join("; ")
+        ));
+    }
+    if !sync_errs.is_empty() {
+        return err_msg(format!(
+            "状态已保存，但下发 Agent 规则失败: {}",
+            sync_errs.join("; ")
+        ));
+    }
     ok(json!({ "successCount": ok_cnt, "failCount": fail_cnt }))
 }
 pub async fn forward_batch_redeploy(
@@ -2119,6 +2245,7 @@ pub async fn forward_batch_change_tunnel(
         return err_msg("目标隧道无效");
     }
     let mut nodes = HashSet::new();
+    let mut active_ports_to_unblock: Vec<(i64, i64, u16)> = Vec::new();
     let mut ok_cnt = 0usize;
     let mut fail_cnt = 0usize;
     {
@@ -2160,16 +2287,16 @@ pub async fn forward_batch_change_tunnel(
             .ok()
             .flatten();
         for fid in fids {
-            let row: Option<(i64, i64)> = tx
+            let row: Option<(i64, i64, i32)> = tx
                 .query_row(
-                    "SELECT user_id, tunnel_id FROM forward WHERE id = ?1",
+                    "SELECT user_id, tunnel_id, status FROM forward WHERE id = ?1",
                     params![fid],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()
                 .ok()
                 .flatten();
-            let Some((owner, cur_tid)) = row else {
+            let Some((owner, cur_tid, cur_status)) = row else {
                 fail_cnt += 1;
                 continue;
             };
@@ -2234,6 +2361,11 @@ pub async fn forward_batch_change_tunnel(
                         for nid in changed_nodes {
                             nodes.insert(nid);
                         }
+                        if cur_status == 1 {
+                            for (nid, port) in load_agent_forward_ports(&tx, fid) {
+                                active_ports_to_unblock.push((fid, nid, port));
+                            }
+                        }
                         ok_cnt += 1;
                     } else {
                         fail_cnt += 1;
@@ -2248,7 +2380,21 @@ pub async fn forward_batch_change_tunnel(
             return err_code(-2, "提交批量切换隧道失败");
         }
     }
+    let mut unblock_errs = Vec::new();
+    for (fid, nid, port) in active_ports_to_unblock {
+        if let Err(e) = crate::nft_sync::unblock_forward_port_or_queue(&state, fid, nid, port).await
+        {
+            warn!(forward_id = fid, node_id = nid, port, error = %e, "batch change tunnel: unblock failed");
+            unblock_errs.push(format!("转发#{fid}/节点#{nid}: {e}"));
+        }
+    }
     let _ = sync_nodes_after_write(&state, &auth, nodes).await;
+    if !unblock_errs.is_empty() {
+        return err_msg(format!(
+            "隧道已切换，但端口解封/入队失败: {}",
+            unblock_errs.join("; ")
+        ));
+    }
     ok(json!({ "successCount": ok_cnt, "failCount": fail_cnt }))
 }
 

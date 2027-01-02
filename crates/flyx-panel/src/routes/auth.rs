@@ -1496,12 +1496,14 @@ pub async fn user_reset_flow(State(state): State<AppState>, Json(req): Json<Valu
         }
     };
     let mut nodes_to_sync = std::collections::HashSet::new();
+    let mut unblock_errs = Vec::new();
     for (fid, nid, port) in to_unblock {
         nodes_to_sync.insert(nid);
         if let Err(e) =
             crate::nft_sync::unblock_forward_port_or_queue(&state, fid, nid, port).await
         {
             warn!(forward_id = fid, node_id = nid, port, error = %e, "flow reset: forward port unblock failed");
+            unblock_errs.push(format!("转发#{fid}/节点#{nid}: {e}"));
         }
     }
     for nid in nodes_to_sync {
@@ -1510,6 +1512,15 @@ pub async fn user_reset_flow(State(state): State<AppState>, Json(req): Json<Valu
                 warn!(node_id = nid, error = %e, "flow reset: nft forward resync failed");
             }
         }
+    }
+    if !unblock_errs.is_empty() {
+        return err_code(
+            -2,
+            format!(
+                "流量已重置，但转发端口解封/入队失败：{}",
+                unblock_errs.join("; ")
+            ),
+        );
     }
     ok_empty()
 }

@@ -48,6 +48,16 @@ impl StatusLiveStore {
     }
 }
 
+#[derive(Default)]
+pub struct NftRuntimeState {
+    pub dispatched_generations: std::sync::Mutex<HashMap<i64, String>>,
+    pub build_warnings_by_node: std::sync::Mutex<HashMap<i64, String>>,
+    pub sync_errors_by_node: std::sync::Mutex<HashMap<i64, String>>,
+    pub identity_gates: std::sync::Mutex<HashMap<i64, Arc<std::sync::Mutex<()>>>>,
+    pub resync_attempts: std::sync::Mutex<HashMap<i64, u32>>,
+    pub node_sync_debounce: std::sync::Mutex<HashMap<i64, u64>>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub cfg: PanelConfig,
@@ -60,6 +70,8 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub live_store: Arc<StatusLiveStore>,
     pub nft_sync_locks: Arc<RwLock<HashMap<i64, Arc<Mutex<()>>>>>,
+    pub nft_runtime: Arc<NftRuntimeState>,
+    pub draining_unblock_nodes: Arc<std::sync::Mutex<HashSet<i64>>>,
     pub latency_cache: Arc<RwLock<HashMap<i64, serde_json::Value>>>,
     pub login_failures: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
     pub rate_limits: RateLimitMap,
@@ -324,6 +336,8 @@ impl AppState {
             http,
             live_store,
             nft_sync_locks: Arc::new(RwLock::new(HashMap::new())),
+            nft_runtime: Arc::new(NftRuntimeState::default()),
+            draining_unblock_nodes: Arc::new(std::sync::Mutex::new(HashSet::new())),
             latency_cache: Arc::new(RwLock::new(HashMap::new())),
             login_failures: Arc::new(Mutex::new(HashMap::new())),
             rate_limits: Arc::new(Mutex::new(HashMap::new())),

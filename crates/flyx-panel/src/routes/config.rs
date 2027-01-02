@@ -2141,6 +2141,14 @@ async fn backup_export_inner(
                 "targetAddr": r.get::<_, String>(6)?,
             }))
         }));
+        payload.insert("forwardUnblockPending".into(), dump_table(&conn, &mut export_error, "SELECT forward_id, node_id, port, created_time FROM forward_unblock_pending", |r| {
+            Ok(json!({
+                "forwardId": r.get::<_, i64>(0)?,
+                "nodeId": r.get::<_, i64>(1)?,
+                "port": r.get::<_, i64>(2)?,
+                "createdTime": r.get::<_, i64>(3)?,
+            }))
+        }));
     }
 
     if has("users") {
@@ -2682,6 +2690,7 @@ pub async fn backup_import(
     let mut chain_tunnels_imported = 0i64;
     let mut forwards_imported = 0i64;
     let mut forward_ports_imported = 0i64;
+    let mut forward_unblock_pending_imported = 0i64;
     let mut user_tunnels_imported = 0i64;
     let mut node_kernels_imported = 0i64;
     let mut node_inbounds_imported = 0i64;
@@ -4049,6 +4058,56 @@ pub async fn backup_import(
                     }
                 }
             }
+            if let Some(pendings) = req.get("forwardUnblockPending").and_then(|v| v.as_array()) {
+                for p in pendings {
+                    let forward_id = p.get("forwardId").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let node_id = p.get("nodeId").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let port = p.get("port").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let created_time = p
+                        .get("createdTime")
+                        .and_then(|v| v.as_i64())
+                        .filter(|&v| v > 0)
+                        .unwrap_or(now);
+                    if forward_id <= 0 || node_id <= 0 || !(1..=65535).contains(&port) {
+                        continue;
+                    }
+                    match tx.execute(
+                        "INSERT INTO forward_unblock_pending (forward_id, node_id, port, created_time)
+                         VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(forward_id, node_id, port) DO UPDATE SET
+                            created_time = excluded.created_time",
+                        params![forward_id, node_id, port, created_time],
+                    ) {
+                        Ok(_) => forward_unblock_pending_imported += 1,
+                        Err(e) => record_import_error(
+                            &mut import_errors,
+                            &mut import_error_total,
+                            "forward_unblock_pending",
+                            &e.to_string(),
+                        ),
+                    }
+                }
+            }
+            // Drop stale/mismatched/paused pending unblock entries after import.
+            if let Err(e) = tx.execute(
+                "DELETE FROM forward_unblock_pending
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM forward_port fp
+                     JOIN forward f ON f.id = fp.forward_id
+                     WHERE fp.forward_id = forward_unblock_pending.forward_id
+                       AND fp.node_id = forward_unblock_pending.node_id
+                       AND fp.port = forward_unblock_pending.port
+                       AND f.status = 1
+                 )",
+                [],
+            ) {
+                record_import_error(
+                    &mut import_errors,
+                    &mut import_error_total,
+                    "forward_unblock_pending_prune",
+                    &e.to_string(),
+                );
+            }
         }
 
         if has("users") || has("tunnels") || has("userTunnels") {
@@ -5174,6 +5233,7 @@ pub async fn backup_import(
         "chainTunnelsImported": chain_tunnels_imported,
         "forwardsImported": forwards_imported,
         "forwardPortsImported": forward_ports_imported,
+        "forwardUnblockPendingImported": forward_unblock_pending_imported,
         "userTunnelsImported": user_tunnels_imported,
         "nodeKernelsImported": node_kernels_imported,
         "nodeInboundsImported": node_inbounds_imported,
@@ -6314,7 +6374,7 @@ mod tests {
         // Retained nft state of the old agent identity, plus its
         // stored error and a binding row.
         let seed_retained = |id: i64| {
-            crate::nft_sync::seed_retained_node_nft_state_for_test(id);
+            crate::nft_sync::seed_retained_node_nft_state_for_test(&state, id);
             let conn = state.db.get().unwrap();
             conn.execute(
                 "UPDATE node SET nft_error = 'retained sync failure' WHERE id = ?1",
@@ -6331,7 +6391,7 @@ mod tests {
         };
         let assert_retained_cleared = |id: i64| {
             assert_eq!(
-                crate::nft_sync::retained_node_nft_state_for_test(id),
+                crate::nft_sync::retained_node_nft_state_for_test(&state, id),
                 (false, false, false, 0)
             );
             let conn = state.db.get().unwrap();
@@ -6379,7 +6439,7 @@ mod tests {
         assert_eq!(stored_mode, "agent");
         // Preview must not forget the retained nft state either.
         assert_eq!(
-            crate::nft_sync::retained_node_nft_state_for_test(21),
+            crate::nft_sync::retained_node_nft_state_for_test(&state, 21),
             (true, true, true, 3)
         );
 
@@ -6467,9 +6527,9 @@ mod tests {
                 params![id],
             )
             .unwrap();
-        crate::nft_sync::seed_retained_node_nft_state_for_test(id);
+        crate::nft_sync::seed_retained_node_nft_state_for_test(&state, id);
         assert_eq!(
-            crate::nft_sync::retained_node_nft_state_for_test(id),
+            crate::nft_sync::retained_node_nft_state_for_test(&state, id),
             (true, true, true, 3)
         );
 
@@ -6481,7 +6541,7 @@ mod tests {
         .await;
         assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
         assert_eq!(
-            crate::nft_sync::retained_node_nft_state_for_test(id),
+            crate::nft_sync::retained_node_nft_state_for_test(&state, id),
             (false, false, false, 0)
         );
 
@@ -6502,7 +6562,7 @@ mod tests {
         assert_eq!(resp.0.code, 0, "{}", resp.0.msg);
         assert_eq!(resp.0.data.unwrap()["nodesImported"], 1);
         assert_eq!(
-            crate::nft_sync::retained_node_nft_state_for_test(id),
+            crate::nft_sync::retained_node_nft_state_for_test(&state, id),
             (false, false, false, 0)
         );
         let nft_error: String = state
