@@ -15,10 +15,17 @@ for one release cannot be replayed under another version or trigger a silent dow
 - Private key: **must be held offline by the designated release owner only**, never committed,
   never placed on CI/build servers, never stored in the panel/agent DB or backups.
 - Key rotation record (2027-01-02): the previous release signing private key was lost before
-  this branch was merged or released (no deployed nodes or user installers trusted the old
+  any signed release was published (no deployed nodes or user installers trusted the old
   key). The old public key was therefore retired and removed immediately without a dual-key
   transition period. The current Ed25519 key pair was generated offline by the project owner,
   and the private key is held exclusively by the project owner.
+
+## First signed release
+
+- v5.0.0 is the first release signed with the current key. Older releases were unsigned
+  and have been removed; installers/agents from v5.0.0 onward reject unsigned or
+  wrongly-signed manifests, and the signed version marker must match the requested
+  version (no replay across versions, no silent downgrade).
 
 ## Custody and backup
 

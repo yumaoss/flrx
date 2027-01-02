@@ -4328,11 +4328,11 @@ pub(crate) async fn upgrade_one_node(
     if is_external {
         return (json!({ "id": id, "success": false, "message": "外部入口（无 Agent）不支持升级" }), None);
     }
-    let needs_v440_migration = current_version
+    let needs_v500_migration = current_version
         .as_deref()
         .and_then(normalize_release_version)
         .is_some_and(|cur| {
-            is_version_downgrade(&cur, "4.4.0") && !is_version_downgrade(version, "4.4.0")
+            is_version_downgrade(&cur, "5.0.0") && !is_version_downgrade(version, "5.0.0")
         });
     // Downgrade needs explicit confirmation; old releases may
     // reintroduce fixed vulnerabilities.
@@ -4430,8 +4430,8 @@ pub(crate) async fn upgrade_one_node(
                 format!("node_id={id} version={version}"),
             );
             let mut message = resp.message;
-            if needs_v440_migration {
-                message.push_str("；如该节点此前未重跑 v4.4.0 安装脚本，升级后请重跑一次安装脚本以更新 systemd unit 与 /etc/flyx-agent、sysctl 调优文件属主（旧 unit 权限过宽，调优持久化写入会被拒绝）");
+            if needs_v500_migration {
+                message.push_str("；如该节点此前未重跑 v5.0.0 安装脚本，升级后请重跑一次安装脚本以更新 systemd unit 与 /etc/flyx-agent、sysctl 调优文件属主（旧 unit 权限过宽，调优持久化写入会被拒绝）");
             }
             (
                 json!({
@@ -4439,7 +4439,7 @@ pub(crate) async fn upgrade_one_node(
                     "success": true,
                     "version": version,
                     "message": message,
-                    "migrationRequired": needs_v440_migration,
+                    "migrationRequired": needs_v500_migration,
                     "staged": resp.data.as_ref().and_then(|d| d.get("staged")).and_then(|v| v.as_bool()).unwrap_or(false),
                 }),
                 Some(waiter),

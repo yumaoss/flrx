@@ -1,7 +1,6 @@
-！！！！！！全程AI！！！！！！！
-不能部署使用！！！！！！！！！！！！
+# FLYX-Rust (flrx)
 
-# FLYX-Rust
+> 本项目大量代码由 AI 辅助编写与审查，并在真实机器上做过多轮实机测试；但仍请在自己的环境先行验证、做好备份后再用于生产。当前版本 **v5.0.0**，仓库只保留 `main` 单线。
 
 基于 [kure29/flyx](https://github.com/kure29/flyx) 使用 **Rust** 完整重构的流量转发与多内核代理节点管理面板。
 
@@ -19,7 +18,7 @@
   - 使用 `systemd` 原生运行 `flyx-panel` 与 `flyx-agent`，内嵌 SQLite 零外部数据库依赖。
 - **完整核心功能保留**：
   - 多用户与流量/规则配额管理
-  - 多内核代理管理（`Xray`、`sing-box`、`Snell`、`Mieru`）、入站、分享链接、外部节点导入、Agent 原生 443 TCP SNI 复用及 `flyx_kernel` 内核态限速/白名单/端口跳跃/流量统计
+  - 多内核代理管理（`Xray`、`sing-box`、`Snell`、`Mieru` 四内核，内核版本有已验证最高线与坏版本门控）、入站协议（VLESS、VMess、Trojan、Shadowsocks/SS2022、Hysteria2、TUIC、AnyTLS、NaïveProxy、ShadowTLS、Snell、Mieru、WireGuard）、分享链接、外部节点导入、Agent 原生 443 TCP SNI 复用及 `flyx_kernel` 内核态限速/白名单/端口跳跃/流量统计
   - Sub-Store 风格订阅分发（Clash/Mihomo、sing-box、Surge、Base64）、节点组筛选/改名/排序、拉取 IP 审计
   - 延迟探测、回程路由探测、服务可用性监控、公开状态页、Telegram / Webhook 通知与 JSON 备份导入导出
   - 节点下载通道：节点默认直连 GitHub 下载 agent 包、内核与 geodata；开启「下载走面板通道」（`download_via_panel`）的节点改经面板拉取——面板先从 GitHub 下载、校验并缓存后直供，适用于封 443 的国内机器，需在系统设置填写「面板直连地址」
@@ -56,7 +55,7 @@ cargo test --workspace
 
 ## 原生部署（systemd，无 Docker）
 
-要求：Linux x86_64（发布包仅 amd64）、systemd、root 权限。安装脚本会从 GitHub Release 下载发布包并强制校验 `checksums.txt` 的 SHA-256，校验失败拒绝安装。
+要求：Linux + systemd、root 权限；面板发布包为 amd64，agent 另有 arm64 包（仅 agent）。安装脚本会从 GitHub Release 下载发布包并强制校验 `checksums.txt` 的 SHA-256 与 Ed25519 签名（`checksums.txt.sig`，公钥指纹 `90604cf1...d07f05f1`），校验失败拒绝安装。
 
 ### 全新安装面板
 
@@ -65,10 +64,9 @@ curl -fsSL https://raw.githubusercontent.com/yumaoss/flrx/main/scripts/install-p
 bash install-panel.sh
 ```
 
-- 默认安装最新正式版；指定版本用 `FLYX_VERSION`（含预发布版，如含拓扑功能的 rc 线）：
+- 默认安装最新正式版；指定版本用 `FLYX_VERSION`（自 v5.0.0 起只有 main 单线正式版，旧版本 Release 已删除、不再提供下载）：
   ```bash
-  FLYX_VERSION=v4.1.7 bash install-panel.sh     # 指定正式版
-  FLYX_VERSION=v4.2.0-rc bash install-panel.sh  # 预发布版（rc 分支，含拓扑）
+  FLYX_VERSION=v5.0.0 bash install-panel.sh     # 指定版本
   ```
 - 默认监听 `127.0.0.1:6365`，避免直接明文暴露公网；建议前置 Caddy/Nginx HTTPS 反向代理或 cloudflared 域名访问。确需直连时首次安装加 `PANEL_BIND=0.0.0.0`（端口可用 `SERVER_PORT` 改，默认 6365）：
   ```bash
@@ -103,7 +101,7 @@ panel.example.com {
    ```bash
    curl -fsSL https://raw.githubusercontent.com/yumaoss/flrx/main/scripts/install-panel.sh -o install-panel.sh
    bash install-panel.sh                  # 升最新正式版
-   FLYX_VERSION=v4.2.0-rc bash install-panel.sh  # 升/切到指定版本（含 rc）
+   FLYX_VERSION=v5.0.0 bash install-panel.sh  # 升/切到指定版本
    ```
 3. **节点 agent 升级**：面板节点列表 → 操作菜单 → 升级，选择目标版本，agent 自行下载校验、原子安装到 `/usr/local/bin` 并重启确认，失败自动回滚，无需手动 `install`；开启面板通道的节点经面板缓存拉取。面板与 agent 建议同批升级到同一版本。**特权组件更新说明**：`persist-release` 会独立复核发布包签名、签名清单与包内 `flyx-agent` 哈希，并运行候选二进制 `--version` 解析实际版本（协议 ≥2 时还核对调用方声明的版本号；低于当前 root daemon 版本的降级必须存在 root 所有的 `/etc/flyx-agent/allow-downgrade` 标记），确认无误后在同一次持久化安装中分别原子刷新主二进制与 root daemon 副本 `/usr/local/lib/flyx/flyx-agent-rootd`；agent 启动及在线升级前会与 root daemon 做协议握手兼容检查（旧协议 daemon 自动进入兼容模式，协议高于 agent 支持版本时明确拒绝）；root daemon 服务声明 `PartOf=flyx-agent.service`，agent 重启时同步加载新 daemon。显式回退仅接受 root 所有的 `/usr/local/bin/flyx-agent.bak` 及 `.sha256` 侧车，以及配对的 `/usr/local/lib/flyx/flyx-agent-rootd.bak`，不会使用 Agent 可写数据目录中的暂存备份。root daemon 的 `persist` 操作码仅允许显式回退模式，任何普通安装/升级都必须经过带签名的 `persist-release` 验签路径。
 
@@ -131,13 +129,27 @@ panel.example.com {
 
 面板保存的凭据（Cloudflare / Turnstile / Telegram / Webhook / GitHub OAuth 等密钥）用主密钥加密后存入数据库。主密钥默认在数据库同目录的 `master.key` 文件（0600），不在数据库内。**备份、迁移、恢复数据库时，必须把 `master.key` 与数据库文件一起备份和还原**（或在新机器设置相同的 `FLYX_MASTER_KEY` 环境变量）；只恢复数据库而换了主密钥，已加密的凭据将无法解密，只能逐个重新填写。JSON 备份导出同理：加密导出包含解密后的凭据、明文导出会掩码，但恢复到另一台面板后仍需该面板的主密钥重新加密保存。
 
-## v4.4.0 升级与回滚注意
+## v5.0.0 升级与回滚注意
 
 - 升级前备份数据库与 `master.key`；先升级面板，再升级各节点 Agent。
 - **存量节点必须逐台重跑一次安装脚本**（面板「安装」或 `scripts/install-agent.sh`）完成权限/unit 迁移：`/etc/flyx-agent` 与 `config.json` 改为 root 只读、`/etc/sysctl.d/99-zz-flyx-tune.conf` 与旧镜像改为 root:root 0644 且写入改由 root daemon 受管 RPC、`flyx-agent.service` / `flyx-agent-rootd.service` 更新 `ReadWritePaths`、创建 `flyx-agent`/`flyx-kernel` 系统用户并移除旧 helper。未重跑前调优持久化写入会明确失败并提示重跑安装脚本，旧 unit 权限也仍过宽。
-- 本版起订阅 `token/uuid/password` 已用主密钥加密落库。**不要只回滚二进制**：恢复 4.3.x 旧二进制前必须同时恢复升级前的数据库与对应 `master.key` 备份；否则旧二进制会把 `enc2:` 密文当明文，所有订阅拉取/渲染都会失效。通过面板自助升级的降级仍受 `allow-downgrade` 本地标记门控。
+- 本版起订阅 `token/uuid/password` 已用主密钥加密落库。**不要只回滚二进制**：恢复 v5.0.0 之前的旧二进制前必须同时恢复升级前的数据库与对应 `master.key` 备份；否则旧二进制会把 `enc2:` 密文当明文，所有订阅拉取/渲染都会失效。通过面板自助升级的降级仍受 `allow-downgrade` 本地标记门控。
 - 仅支持 Linux + systemd（需 root 运行安装脚本）；无 systemd 环境不提供受支持的部署形态。
 - 发布签名私钥治理、轮换与泄露应急流程见 `RELEASE-SIGNING.md`。
+
+## 防火墙（nftables）
+
+- 节点防火墙**默认关闭**，升级不会自动开启；需在面板逐台开启并确认（应用后有确认窗口，超时自动回滚）。开启后 input/forward 默认 drop，自动放行入站/转发/SSH（SSH 任意来源会给出风险警告，密钥登录可自动判定或手动确认，警告可逐条已知悉）。
+- 云厂商安全组/外部入口仍需在云侧自管；ACME HTTP-01 的 80/tcp 在存在公网 ACME 入站时常开任意来源（见已知限制）。
+
+## 全新空库重建（可选）
+
+不想在旧数据上升级时，可重置面板服务器系统后全新安装 v5.0.0、空库重建、节点逐台重新接入：
+
+1. 重装前仍先完整备份旧 DB + `master.key` + cloudflared 凭据 + 面板 env，并导出/记录节点、入站、隧道、用户、订阅、模板清单（订阅链接将全部失效需重新分发）。
+2. 面板机先装：面板仅监听 `127.0.0.1:6365`，经 cloudflared/HTTPS 反代访问；Cloudflare 侧规则需豁免 `/api/v1/open_api/`（agent/订阅/内核分发）与 `/system-info`（agent WS 通道），公开状态页另需豁免 `/status/*` 与 `/api/v1/public/status*`。
+3. 海外节点逐台在面板新建后跑一键安装命令接入；国内受限节点最后接入（先填面板直连地址、开启下载走面板通道再生成安装命令，直连端口防火墙只放行该节点 IP）。
+4. 逐台确认 agent 在线、入站同步、防火墙按需开启、订阅可拉取后再切流量。
 
 ## 已知限制
 
@@ -157,13 +169,13 @@ panel.example.com {
 - 备份导入为两步流程（预览 → 确认敏感项后落库）；SNI mux 路由与 fallback 仅允许 loopback 目标，面板同步时会把后端入站的中转白名单/额外白名单镜像为 mux 的源 IP allow 列表（含 fallbackAllow），并按后端入站 `acceptProxyProtocol` 设置 `proxyProtocol`；后端白名单或 proxy 标志变更会随内核同步重新下发 mux。
 - 外部内核下载镜像需在 agent 本地配置 `download_hosts`（官方 GitHub 直连与面板通道不受影响）。
 - 发布包完整性：面板/Agent/安装脚本除 SHA-256 外强制校验 `checksums.txt.sig`（离线 Ed25519 私钥签名，公钥内置于 `release-public-key.hex` 与脚本中）；未签名或验签失败的发布包一律拒绝安装/升级。发布时用 `scripts/sign-release.sh checksums.txt <离线私钥> <版本号>` 写入并签名 `# flyx-release-version:` 版本标记后上传；安装脚本与面板/Agent 升级会校验签名、版本标记与包内二进制 `--version` 一致，默认拒绝静默降级（需显式 `FLYX_ALLOW_DOWNGRADE=1` / root 本地降级标记）。
-- 无 arm64 发布包；Passkey 需 HTTPS 域名且未在全部认证器上实测；Loon/QX 订阅字段按公开惯例生成，未在真实客户端逐一验证。
+- 发布包含 amd64（面板+agent）与 arm64（仅 agent，面板仅 amd64）；arm64 未在真实 ARM 硬件上验证（仅 qemu 冒烟）；Passkey 需 HTTPS 域名且未在全部认证器上实测；Loon/QX 订阅字段按公开惯例生成，未在真实客户端逐一验证。
 
 ## 致谢
 
 - [kure29/flyx](https://github.com/kure29/flyx)：本项目的上游原项目，面板功能与形态源于此，感谢原作者的开源工作。
-- [Karal23/linkscope](https://github.com/Karal23/linkscope)（MIT）：rc 分支的拓扑功能前端源自该项目（原版前端嵌入，面板侧做数据适配），感谢作者 Karal23 的开源拓扑可视化实现。拓扑功能仅在 rc 分支/预发布版提供，正式版不含。
+- [Karal23/linkscope](https://github.com/Karal23/linkscope)（MIT）：历史 rc 线的拓扑功能前端曾源自该项目，感谢作者 Karal23 的开源拓扑可视化实现。自 v5.0.0 起仓库为 main 单线，不再提供拓扑功能。
 
 ## 许可证
 
-本项目基于 [kure29/flyx](https://github.com/kure29/flyx)（GPL-3.0）重构，以 **GPL-3.0** 协议发布，见 [LICENSE](LICENSE)。rc 分支内嵌的 linkscope 前端遵循其 MIT 许可证，许可证文本随前端一同分发。
+本项目基于 [kure29/flyx](https://github.com/kure29/flyx)（GPL-3.0）重构，以 **GPL-3.0** 协议发布，见 [LICENSE](LICENSE)。

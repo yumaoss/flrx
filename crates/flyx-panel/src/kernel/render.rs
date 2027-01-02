@@ -19705,10 +19705,10 @@ pub async fn sync_node_port_mux(state: &AppState, node_id: i64) -> Result<()> {
                         )
                         .unwrap_or_default();
                     let supported = crate::routes::node::normalize_release_version(&agent_version)
-                        .is_some_and(|v| !crate::routes::node::is_version_downgrade(&v, "4.4.0"));
+                        .is_some_and(|v| !crate::routes::node::is_version_downgrade(&v, "5.0.0"));
                     if !supported {
                         return Err(anyhow!(
-                            "节点 {node_id} agent 版本 {:?} 不支持 SNI mux fallbackAllow（需 ≥ 4.4.0），拒绝静默下发，请先升级 agent",
+                            "节点 {node_id} agent 版本 {:?} 不支持 SNI mux fallbackAllow（需 ≥ 5.0.0），拒绝静默下发，请先升级 agent",
                             agent_version
                         ));
                     }
