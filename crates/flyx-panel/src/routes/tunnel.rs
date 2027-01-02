@@ -999,7 +999,11 @@ pub async fn tunnel_delete_with_forwards(
                 for nid in changed_nodes {
                     nodes.insert(nid);
                 }
-                if f_status == 1 {
+                let restored = match crate::nft_sync::restore_quota_paused_forwards_in_tx(&tx, &[fid], now) {
+                    Ok(v) => v,
+                    Err(e) => return err_code(-2, format!("恢复配额暂停转发失败: {e}")),
+                };
+                if f_status == 1 || !restored.is_empty() {
                     match crate::routes::forward::load_agent_forward_ports(&tx, fid) {
                         Ok(ports) => {
                             for (nid, port) in ports {
@@ -1198,7 +1202,11 @@ pub async fn tunnel_batch_delete_with_forwards(
                     for nid in changed_nodes {
                         nodes.insert(nid);
                     }
-                    if f_status == 1 {
+                    let restored = match crate::nft_sync::restore_quota_paused_forwards_in_tx(&tx, &[fid], now) {
+                        Ok(v) => v,
+                        Err(e) => return err_code(-2, format!("恢复配额暂停转发失败: {e}")),
+                    };
+                    if f_status == 1 || !restored.is_empty() {
                         match crate::routes::forward::load_agent_forward_ports(&tx, fid) {
                             Ok(ports) => {
                                 for (nid, port) in ports {

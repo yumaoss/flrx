@@ -1137,6 +1137,10 @@ pub async fn user_update(
                 }
             }
             for tid in wanted {
+                // Design choice: ON CONFLICT intentionally preserves `user_tunnel.status`
+                // so updating user-level quotas/expiry does not silently re-enable a
+                // per-tunnel disabled grant; use `/api/v1/tunnel/user/batch-assign` to
+                // re-enable `user_tunnel.status`.
                 if let Err(e) = tx.execute(
                     "INSERT INTO user_tunnel (user_id, tunnel_id, num, flow, flow_mib, flow_reset_time, exp_time, status)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)
@@ -1368,61 +1372,50 @@ pub async fn user_reset_flow(State(state): State<AppState>, Json(req): Json<Valu
                 Ok(scope) => scope,
                 Err(e) => return err_code(-2, format!("重置流量失败：{e}")),
             };
-        let collect = || -> Result<Vec<(i64, i64, u16)>, String> {
+        let mut collect = || -> Result<Vec<(i64, i64, u16)>, String> {
             if uid <= 0 {
                 return Ok(Vec::new());
             }
-            let user_row: Option<(i32, i32, i64, i64, i64, i64, i64)> = conn
-                .query_row(
-                    "SELECT role_id, status, flow, flow_mib, in_flow, out_flow, exp_time FROM \"user\" WHERE id = ?1",
-                    params![uid],
-                    |r| {
-                        Ok((
-                            r.get::<_, i32>(0)?,
-                            r.get::<_, i32>(1)?,
-                            r.get::<_, i64>(2)?,
-                            r.get::<_, i64>(3)?,
-                            r.get::<_, i64>(4)?,
-                            r.get::<_, i64>(5)?,
-                            r.get::<_, i64>(6)?,
-                        ))
-                    },
-                )
-                .optional()
-                .map_err(|e| format!("读取用户信息失败: {e}"))?;
-            let (user_ok, is_admin) = match user_row {
-                Some((role, status, fg, fm, inf, outf, exp)) => {
-                    if role == 0 {
-                        (true, true)
-                    } else {
-                        let lim = compute_flow_limit_bytes(fg, fm);
-                        (
-                            status == 1
-                                && (exp == 0 || exp > now)
-                                && (lim == 0 || inf.saturating_add(outf) < lim),
-                            false,
-                        )
-                    }
-                }
-                None => (false, false),
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| format!("数据库事务开启失败: {e}"))?;
+            // Restore all policy-allowed quota-paused forwards (including
+            // portless or external rows) before querying agent ports inside
+            // the same Immediate tx so a port query error rolls back atomically.
+            let quota_fids: Vec<i64> = {
+                let mut s = tx
+                    .prepare(
+                        "SELECT id FROM forward
+                         WHERE user_id = ?1 AND status = 0 AND paused_reason = ?2
+                           AND (?3 IS NULL OR tunnel_id = ?3)
+                         ORDER BY id ASC",
+                    )
+                    .map_err(|e| format!("查询配额暂停转发失败: {e}"))?;
+                let rows = s
+                    .query_map(
+                        params![uid, crate::db::FORWARD_PAUSE_QUOTA, scope_tid],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map_err(|e| format!("查询配额暂停转发失败: {e}"))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| format!("读取配额暂停转发失败: {e}"))?
             };
-            if !user_ok {
-                return Ok(Vec::new());
+            if !quota_fids.is_empty() {
+                crate::nft_sync::restore_quota_paused_forwards_in_tx(&tx, &quota_fids, now)
+                    .map_err(|e| format!("恢复配额暂停转发失败: {e}"))?;
             }
             let mut ports: Vec<(i64, i64, u16)> = Vec::new();
-            let mut quota_paused: HashMap<i64, Vec<(i64, u16)>> = HashMap::new();
             {
-                let mut s = conn
+                let mut s = tx
                     .prepare(
-                        "SELECT f.id, fp.node_id, fp.port,
-                                COALESCE(ut.status, 1), COALESCE(ut.flow, 0), COALESCE(ut.flow_mib, 0),
-                                COALESCE(ut.in_flow, 0), COALESCE(ut.out_flow, 0), COALESCE(ut.exp_time, 0),
-                                (ut.id IS NOT NULL), f.status, COALESCE(f.paused_reason, '')
+                        "SELECT f.id, fp.node_id, fp.port
                          FROM forward f
                          JOIN forward_port fp ON fp.forward_id = f.id
-                         JOIN tunnel t ON t.id = f.tunnel_id
-                         LEFT JOIN user_tunnel ut ON ut.user_id = f.user_id AND ut.tunnel_id = f.tunnel_id
-                         WHERE f.user_id = ?1 AND t.status = 1 AND (?2 IS NULL OR f.tunnel_id = ?2)",
+                         JOIN node n ON n.id = fp.node_id
+                         WHERE f.user_id = ?1 AND f.status = 1
+                           AND (?2 IS NULL OR f.tunnel_id = ?2)
+                           AND COALESCE(n.forward_mode, 'agent') != 'external'
+                         ORDER BY f.id ASC, fp.hop_index ASC",
                     )
                     .map_err(|e| format!("查询转发失败: {e}"))?;
                 let rows = s
@@ -1431,71 +1424,25 @@ pub async fn user_reset_flow(State(state): State<AppState>, Json(req): Json<Valu
                             r.get::<_, i64>(0)?,
                             r.get::<_, i64>(1)?,
                             r.get::<_, i64>(2)?,
-                            r.get::<_, i32>(3)?,
-                            r.get::<_, i64>(4)?,
-                            r.get::<_, i64>(5)?,
-                            r.get::<_, i64>(6)?,
-                            r.get::<_, i64>(7)?,
-                            r.get::<_, i64>(8)?,
-                            r.get::<_, i32>(9)?,
-                            r.get::<_, i32>(10)?,
-                            r.get::<_, String>(11)?,
                         ))
                     })
                     .map_err(|e| format!("查询转发失败: {e}"))?;
                 for row in rows {
-                    let (
-                        fid,
-                        n,
-                        p,
-                        ut_st,
-                        ut_fg,
-                        ut_fm,
-                        ut_in,
-                        ut_out,
-                        ut_exp,
-                        ut_exists,
-                        f_status,
-                        f_reason,
-                    ) = row.map_err(|e| format!("读取转发行失败: {e}"))?;
-                    let ut_lim = compute_flow_limit_bytes(ut_fg, ut_fm);
-                    // Admins bypass tunnel grants everywhere else (plan /
-                    // enforce), so a stale disabled user_tunnel row must not
-                    // block their reset either. A missing row for a normal
-                    // user is a revoked grant, not "no restriction".
-                    let ut_ok = is_admin
-                        || (ut_exists != 0
-                            && ut_st == 1
-                            && (ut_exp == 0 || ut_exp > now)
-                            && (ut_lim == 0 || ut_in.saturating_add(ut_out) < ut_lim));
-                    if !ut_ok || p <= 0 || p > 65535 {
+                    let (fid, n, p) = row.map_err(|e| format!("读取转发行失败: {e}"))?;
+                    if n <= 0 || p <= 0 || p > 65535 {
                         continue;
                     }
-                    if f_status == 1 {
-                        // Active forward: clear any stale quota block, but
-                        // re-verify status right before/after unblocking so
-                        // a concurrent manual pause wins.
-                        ports.push((fid, n, p as u16));
-                    } else if f_reason == crate::db::FORWARD_PAUSE_QUOTA {
-                        // Only quota-suspended forwards are restored;
-                        // manual pauses (and legacy empty reasons)
-                        // stay paused and blocked.
-                        quota_paused.entry(fid).or_default().push((n, p as u16));
+                    let port = p as u16;
+                    if matches!(
+                        crate::nft_sync::forward_port_desired_state(&tx, fid, n, port, now),
+                        Ok(crate::nft_sync::ForwardPortBlockDesired::Open)
+                    ) {
+                        ports.push((fid, n, port));
                     }
                 }
             }
-            for (fid, f_ports) in quota_paused {
-                // The flow reset already committed; a failed status
-                // restore must at least be visible, not swallowed.
-                match conn.execute(
-                    "UPDATE forward SET status = 1, paused_reason = '', updated_time = ?1 WHERE id = ?2 AND status = 0 AND paused_reason = ?3",
-                    params![now, fid, crate::db::FORWARD_PAUSE_QUOTA],
-                ) {
-                    Ok(1) => ports.extend(f_ports.into_iter().map(|(n, p)| (fid, n, p))),
-                    Ok(_) => {}
-                    Err(e) => warn!(forward_id = fid, error = %e, "flow reset: forward status restore failed"),
-                }
-            }
+            tx.commit()
+                .map_err(|e| format!("提交转发状态恢复失败: {e}"))?;
             Ok(ports)
         };
         match collect() {

@@ -1227,7 +1227,16 @@ pub async fn forward_update(
             Ok(v) => v,
             Err(e) => return err_msg(e),
         };
-        let active_ports = if cur_status == 1 {
+        let restored = match crate::nft_sync::restore_quota_paused_forwards_in_tx(&tx, &[id], now) {
+            Ok(v) => v,
+            Err(e) => return err_code(-2, format!("恢复配额暂停转发失败: {e}")),
+        };
+        let effective_status = if cur_status == 1 || !restored.is_empty() {
+            1
+        } else {
+            cur_status
+        };
+        let active_ports = if effective_status == 1 {
             match load_agent_forward_ports(&tx, id) {
                 Ok(v) => v,
                 Err(e) => return err_code(-2, e),
@@ -1238,7 +1247,7 @@ pub async fn forward_update(
         if tx.commit().is_err() {
             return err_code(-2, "提交转发更新失败");
         }
-        (owner_id, cur_status, active_ports, nodes)
+        (owner_id, effective_status, active_ports, nodes)
     };
 
     let mut errs = Vec::new();
@@ -2211,16 +2220,26 @@ pub async fn forward_batch_redeploy(
     let mut fwd_nodes: Vec<Vec<i64>> = Vec::new();
     let mut fwd_agent_ports: Vec<(i64, Vec<(i64, u16)>)> = Vec::new();
     let mut fail_cnt = 0usize;
-    if let Ok(conn) = state.db.get() {
+    {
+        let Ok(mut conn) = state.db.get() else {
+            return err_code(-2, "数据库错误");
+        };
+        let mut tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(t) => t,
+            Err(_) => return err_code(-2, "数据库事务开启失败"),
+        };
+        let now = Utc::now().timestamp_millis();
         for id in &ids {
-            let meta: Option<(i64, i32)> = conn
-                .query_row("SELECT user_id, status FROM forward WHERE id = ?1", params![id], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })
+            let meta: Option<(i64, i32, String)> = tx
+                .query_row(
+                    "SELECT user_id, status, COALESCE(paused_reason, '') FROM forward WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
                 .optional()
                 .ok()
                 .flatten();
-            let Some((owner, f_status)) = meta else {
+            let Some((owner, f_status, paused_reason)) = meta else {
                 fail_cnt += 1;
                 continue;
             };
@@ -2229,7 +2248,7 @@ pub async fn forward_batch_redeploy(
                 continue;
             }
             let mut hop_nids = Vec::new();
-            if let Ok(mut s) = conn.prepare("SELECT DISTINCT node_id FROM forward_port WHERE forward_id = ?1") {
+            if let Ok(mut s) = tx.prepare("SELECT DISTINCT node_id FROM forward_port WHERE forward_id = ?1") {
                 if let Ok(rows) = s.query_map(params![id], |r| r.get::<_, i64>(0)) {
                     for nid in rows.flatten() {
                         if nid > 0 {
@@ -2241,9 +2260,42 @@ pub async fn forward_batch_redeploy(
             }
             if hop_nids.is_empty() {
                 fail_cnt += 1;
+            } else if f_status == 0 && paused_reason == crate::db::FORWARD_PAUSE_QUOTA {
+                let Ok(sp) = tx.savepoint() else {
+                    fail_cnt += 1;
+                    continue;
+                };
+                match crate::nft_sync::restore_quota_paused_forwards_in_tx(&sp, &[*id], now) {
+                    Ok(restored) => {
+                        if !restored.is_empty() {
+                            match load_agent_forward_ports(&sp, *id) {
+                                Ok(ports) => {
+                                    if sp.commit().is_err() {
+                                        fail_cnt += 1;
+                                        continue;
+                                    }
+                                    fwd_agent_ports.push((*id, ports));
+                                }
+                                Err(e) => {
+                                    warn!(forward_id = *id, error = %e, "batch redeploy: failed to load agent forward ports after quota restore");
+                                    fail_cnt += 1;
+                                    continue;
+                                }
+                            }
+                        } else {
+                            let _ = sp.commit();
+                        }
+                        fwd_nodes.push(hop_nids);
+                    }
+                    Err(e) => {
+                        warn!(forward_id = *id, error = %e, "batch redeploy: failed to restore quota-paused forward");
+                        fail_cnt += 1;
+                        continue;
+                    }
+                }
             } else {
                 if f_status == 1 {
-                    match load_agent_forward_ports(&conn, *id) {
+                    match load_agent_forward_ports(&tx, *id) {
                         Ok(ports) => fwd_agent_ports.push((*id, ports)),
                         Err(e) => {
                             warn!(forward_id = *id, error = %e, "batch redeploy: failed to load agent forward ports");
@@ -2254,6 +2306,9 @@ pub async fn forward_batch_redeploy(
                 }
                 fwd_nodes.push(hop_nids);
             }
+        }
+        if tx.commit().is_err() {
+            return err_code(-2, "提交批量重新下发失败");
         }
     }
     if auth.role_id != 0 {
@@ -2430,7 +2485,17 @@ pub async fn forward_batch_change_tunnel(
                 .or_else(|_| rebuild_forward_ports(&sp, fid, target_tid, 0, &in_ip))
             {
                 Ok((_, changed_nodes)) => {
-                    let ports_to_unblock = if cur_status == 1 {
+                    let restored =
+                        match crate::nft_sync::restore_quota_paused_forwards_in_tx(&sp, &[fid], now)
+                        {
+                            Ok(v) => v,
+                            Err(_) => {
+                                fail_cnt += 1;
+                                continue;
+                            }
+                        };
+                    let effective_active = cur_status == 1 || !restored.is_empty();
+                    let ports_to_unblock = if effective_active {
                         match load_agent_forward_ports(&sp, fid) {
                             Ok(ports) => ports,
                             Err(_) => {

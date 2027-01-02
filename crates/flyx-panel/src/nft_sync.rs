@@ -1489,8 +1489,9 @@ fn eval_forward_policy(
 /// Restore forwards paused strictly for quota (`status = 0 AND paused_reason = 'quota'`)
 /// whose tunnel, owner, and `user_tunnel` grant are all currently allowed.
 /// Manual pauses (`'manual'`) and legacy empty-reason pauses (`''`) are NEVER touched.
+/// Callers must hold an `Immediate` transaction or savepoint on `tx`.
 pub(crate) fn restore_quota_paused_forwards_in_tx(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Connection,
     fids: &[i64],
     now: i64,
 ) -> Result<Vec<i64>> {
@@ -1794,7 +1795,17 @@ async fn reconcile_forward_port_block_outcome(
     let should_block = match check_state(state) {
         Some(ForwardPortBlockDesired::NotOwned) => match check_current_owner(state) {
             Some(Some((new_fid, ForwardPortBlockDesired::Open))) => {
-                let _ = queue_forward_port_unblock(state, new_fid, node_id, port);
+                if let Err(q_err) = queue_forward_port_unblock(state, new_fid, node_id, port) {
+                    warn!(
+                        old_forward_id = forward_id,
+                        new_forward_id = new_fid,
+                        node_id,
+                        port,
+                        error = %q_err,
+                        "reconcile non-convergence: failed to queue unblock for new open owner"
+                    );
+                    bail!("转发端口阻断状态未能与数据库收敛，且新活跃端口入队失败: {q_err}");
+                }
                 false
             }
             Some(None) => false,
@@ -2076,7 +2087,7 @@ pub async fn unblock_open_forwards_for_user(state: &AppState, user_id: i64) -> V
         let Ok(mut conn) = state.db.get() else {
             return vec!["数据库不可用，无法查询待解封转发".to_string()];
         };
-        let restore_res: Result<()> = (|| {
+        let collect_res: Result<Vec<(i64, i64, u16)>> = (|| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let quota_fids: Vec<i64> = {
                 let mut stmt = tx.prepare(
@@ -2094,48 +2105,49 @@ pub async fn unblock_open_forwards_for_user(state: &AppState, user_id: i64) -> V
             if !quota_fids.is_empty() {
                 restore_quota_paused_forwards_in_tx(&tx, &quota_fids, now)?;
             }
-            tx.commit()?;
-            Ok(())
-        })();
-        if let Err(e) = restore_res {
-            warn!(user_id, %e, "failed to restore quota-paused forwards during policy recovery");
-            errs.push(format!("恢复配额暂停转发失败: {e}"));
-        }
-        let rows: Vec<(i64, i64, i64)> = match conn.prepare(
-            "SELECT f.id, fp.node_id, fp.port
-             FROM forward f
-             JOIN forward_port fp ON fp.forward_id = f.id
-             JOIN node n ON n.id = fp.node_id
-             WHERE f.user_id = ?1
-               AND f.status = 1
-               AND COALESCE(n.forward_mode, 'agent') != 'external'
-             ORDER BY f.id ASC, fp.hop_index ASC",
-        ) {
-            Ok(mut stmt) => stmt
-                .query_map(params![user_id], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })
-                .ok()
-                .map(|it| it.flatten().collect())
-                .unwrap_or_default(),
-            Err(e) => {
-                errs.push(format!("查询待解封转发失败: {e}"));
-                return errs;
-            }
-        };
-        let mut out = Vec::new();
-        for (fid, nid, p) in rows {
-            if nid > 0 && p > 0 && p <= 65535 {
-                let port = p as u16;
-                if matches!(
-                    forward_port_desired_state(&conn, fid, nid, port, now),
-                    Ok(ForwardPortBlockDesired::Open)
-                ) {
-                    out.push((fid, nid, port));
+            let rows: Vec<(i64, i64, i64)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT f.id, fp.node_id, fp.port
+                     FROM forward f
+                     JOIN forward_port fp ON fp.forward_id = f.id
+                     JOIN node n ON n.id = fp.node_id
+                     WHERE f.user_id = ?1
+                       AND f.status = 1
+                       AND COALESCE(n.forward_mode, 'agent') != 'external'
+                     ORDER BY f.id ASC, fp.hop_index ASC",
+                )?;
+                let rows = stmt
+                    .query_map(params![user_id], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                rows
+            };
+            let mut out = Vec::new();
+            for (fid, nid, p) in rows {
+                if nid > 0 && p > 0 && p <= 65535 {
+                    let port = p as u16;
+                    if matches!(
+                        forward_port_desired_state(&tx, fid, nid, port, now),
+                        Ok(ForwardPortBlockDesired::Open)
+                    ) {
+                        out.push((fid, nid, port));
+                    }
                 }
             }
+            // Commit status restores and port enumeration together so a port
+            // query error never commits status=1 without ports to unblock/queue.
+            tx.commit()?;
+            Ok(out)
+        })();
+        match collect_res {
+            Ok(ports) => ports,
+            Err(e) => {
+                warn!(user_id, %e, "failed to restore quota-paused forwards / query ports during policy recovery");
+                errs.push(format!("恢复配额暂停转发或查询待解封端口失败: {e}"));
+                return errs;
+            }
         }
-        out
     };
     let mut nodes = HashSet::new();
     for (fid, nid, port) in open_ports {
@@ -2154,14 +2166,17 @@ pub async fn unblock_open_forwards_for_user(state: &AppState, user_id: i64) -> V
     errs
 }
 
-/// Unblock-or-queue every currently desired-`Open` port on `node_id`
-/// (e.g. after manual reconcile, batch redeploy, or `external -> agent`).
-/// Never touches paused forwards (`forward.status != 1`).
+/// Restore `paused_reason = 'quota'` forwards on `node_id` whose policy is
+/// now allowed, then unblock-or-queue every currently desired-`Open` port on
+/// `node_id` (plus sibling agent hops of any restored multi-hop forward) and
+/// resync online nodes affected by restorations. Never touches manual or legacy
+/// empty-reason pauses (`paused_reason != 'quota'`).
 pub async fn unblock_open_ports_on_node(state: &AppState, node_id: i64) -> Result<()> {
     let now = Utc::now().timestamp_millis();
-    let open_ports: Vec<(i64, u16)> = {
-        let conn = state.db.get()?;
-        let is_agent: bool = conn
+    let (open_ports, sync_nodes): (Vec<(i64, i64, u16)>, HashSet<i64>) = {
+        let mut conn = state.db.get()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let is_agent: bool = tx
             .query_row(
                 "SELECT COALESCE(forward_mode, 'agent') != 'external' FROM node WHERE id = ?1",
                 params![node_id],
@@ -2173,34 +2188,95 @@ pub async fn unblock_open_ports_on_node(state: &AppState, node_id: i64) -> Resul
         if !is_agent {
             return Ok(());
         }
-        let mut stmt = conn.prepare(
-            "SELECT f.id, fp.port
-             FROM forward f
-             JOIN forward_port fp ON fp.forward_id = f.id
-             WHERE fp.node_id = ?1 AND f.status = 1
-             ORDER BY f.id ASC, fp.hop_index ASC",
-        )?;
-        let rows: Vec<(i64, i64)> = stmt
-            .query_map(params![node_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let mut out = Vec::new();
-        for (fid, p) in rows {
-            if p > 0 && p <= 65535 {
-                let port = p as u16;
-                if matches!(
-                    forward_port_desired_state(&conn, fid, node_id, port, now),
-                    Ok(ForwardPortBlockDesired::Open)
-                ) {
-                    out.push((fid, port));
+        let quota_fids: Vec<i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT f.id
+                 FROM forward f
+                 JOIN forward_port fp ON fp.forward_id = f.id
+                 WHERE fp.node_id = ?1 AND f.status = 0 AND f.paused_reason = ?2
+                 ORDER BY f.id ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![node_id, crate::db::FORWARD_PAUSE_QUOTA], |r| {
+                    r.get::<_, i64>(0)
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        let restored_fids = if quota_fids.is_empty() {
+            Vec::new()
+        } else {
+            restore_quota_paused_forwards_in_tx(&tx, &quota_fids, now)?
+        };
+        let mut out: Vec<(i64, i64, u16)> = Vec::new();
+        let mut seen: HashSet<(i64, i64, u16)> = HashSet::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT f.id, fp.port
+                 FROM forward f
+                 JOIN forward_port fp ON fp.forward_id = f.id
+                 WHERE fp.node_id = ?1 AND f.status = 1
+                 ORDER BY f.id ASC, fp.hop_index ASC",
+            )?;
+            let rows: Vec<(i64, i64)> = stmt
+                .query_map(params![node_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            for (fid, p) in rows {
+                if p > 0 && p <= 65535 {
+                    let port = p as u16;
+                    if matches!(
+                        forward_port_desired_state(&tx, fid, node_id, port, now),
+                        Ok(ForwardPortBlockDesired::Open)
+                    ) && seen.insert((fid, node_id, port))
+                    {
+                        out.push((fid, node_id, port));
+                    }
                 }
             }
         }
-        out
+        let mut nodes_to_sync: HashSet<i64> = HashSet::new();
+        if !restored_fids.is_empty() {
+            nodes_to_sync.insert(node_id);
+            let mut stmt = tx.prepare(
+                "SELECT fp.node_id, fp.port
+                 FROM forward_port fp
+                 JOIN node n ON n.id = fp.node_id
+                 WHERE fp.forward_id = ?1
+                   AND COALESCE(n.forward_mode, 'agent') != 'external'
+                 ORDER BY fp.hop_index ASC",
+            )?;
+            for fid in &restored_fids {
+                let hop_rows: Vec<(i64, i64)> = stmt
+                    .query_map(params![fid], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                for (hop_nid, p) in hop_rows {
+                    if hop_nid > 0 && p > 0 && p <= 65535 {
+                        let port = p as u16;
+                        nodes_to_sync.insert(hop_nid);
+                        if seen.insert((*fid, hop_nid, port)) {
+                            out.push((*fid, hop_nid, port));
+                        }
+                    }
+                }
+            }
+        }
+        // Commit status restores and port queries atomically so a query error
+        // rolls back status=1 instead of leaving restored rows without unblocks.
+        tx.commit()?;
+        (out, nodes_to_sync)
     };
     let mut errs = Vec::new();
-    for (fid, port) in open_ports {
-        if let Err(e) = unblock_forward_port_or_queue(state, fid, node_id, port).await {
-            errs.push(format!("转发#{fid}: {e}"));
+    for (fid, nid, port) in open_ports {
+        if let Err(e) = unblock_forward_port_or_queue(state, fid, nid, port).await {
+            errs.push(format!("转发#{fid}/节点#{nid}: {e}"));
+        }
+    }
+    for nid in sync_nodes {
+        if state.ws.is_node_online(nid).await {
+            if let Err(e) = sync_node_nft_forwards(state, nid).await {
+                warn!(node_id = nid, %e, "resync after node quota-pause restoration failed");
+                errs.push(format!("节点#{nid} 规则同步失败: {e}"));
+            }
         }
     }
     if !errs.is_empty() {

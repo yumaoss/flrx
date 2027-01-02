@@ -929,6 +929,33 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
         let switched_to_agent = !new_is_external && old_forward_mode == "external";
         if switched_to_agent {
             affected.insert(id);
+            let restore_now = Utc::now().timestamp_millis();
+            let quota_fids: Vec<i64> = match tx.prepare(
+                "SELECT DISTINCT f.id
+                 FROM forward f
+                 JOIN forward_port fp ON fp.forward_id = f.id
+                 WHERE fp.node_id = ?1 AND f.status = 0 AND f.paused_reason = ?2
+                 ORDER BY f.id ASC",
+            ) {
+                Ok(mut s) => match s.query_map(
+                    params![id, crate::db::FORWARD_PAUSE_QUOTA],
+                    |r| r.get::<_, i64>(0),
+                ) {
+                    Ok(rows) => match rows.collect::<std::result::Result<Vec<_>, _>>() {
+                        Ok(v) => v,
+                        Err(e) => return err_code(-2, format!("查询节点配额暂停转发失败: {e}")),
+                    },
+                    Err(e) => return err_code(-2, format!("查询节点配额暂停转发失败: {e}")),
+                },
+                Err(e) => return err_code(-2, format!("查询节点配额暂停转发失败: {e}")),
+            };
+            if !quota_fids.is_empty() {
+                if let Err(e) =
+                    crate::nft_sync::restore_quota_paused_forwards_in_tx(&tx, &quota_fids, restore_now)
+                {
+                    return err_code(-2, format!("恢复配额暂停转发失败: {e}"));
+                }
+            }
             let fids: Vec<i64> = match tx.prepare(
                 "SELECT DISTINCT f.id
                  FROM forward f
@@ -948,6 +975,7 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
                 match crate::routes::forward::load_agent_forward_ports(&tx, fid) {
                     Ok(ports) => {
                         for (nid, port) in ports {
+                            affected.insert(nid);
                             active_ports_to_unblock.push((fid, nid, port));
                         }
                     }
@@ -3713,7 +3741,7 @@ pub async fn node_nftables_reconcile(
         }
         (Err(sync_err), Ok(())) => {
             err_msg(format!(
-                "下发 nftables 规则失败（已为活跃端口排队待重连解封）: {sync_err}"
+                "下发 nftables 规则失败（已完成活跃端口解封/入队处理）: {sync_err}"
             ))
         }
         (Err(sync_err), Err(unblock_err)) => {
