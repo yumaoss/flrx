@@ -2288,7 +2288,7 @@ pub async fn forward_batch_redeploy(
                             fail_cnt += 1;
                             continue;
                         }
-                        if hop_nids.is_empty() {
+                        if hop_nids.is_empty() && restored.is_empty() {
                             fail_cnt += 1;
                         } else {
                             fwd_nodes.push((*id, hop_nids));

@@ -277,4 +277,85 @@ mod tests {
         let bytes = parse_public_key_hex(pinned_public_key_hex()).unwrap();
         assert!(VerifyingKey::from_bytes(&bytes).is_ok());
     }
+
+    #[test]
+    fn pinned_hex_and_embedded_script_pems_match() {
+        use base64::Engine as _;
+
+        const ED25519_SPKI_PREFIX: [u8; 12] = [
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ];
+
+        let mut expected: Vec<[u8; 32]> = pinned_public_keys_hex()
+            .into_iter()
+            .map(|k| {
+                let raw = parse_public_key_hex(k).expect("pinned hex key must be valid");
+                VerifyingKey::from_bytes(&raw).expect("pinned key must be valid Ed25519");
+                raw
+            })
+            .collect();
+        assert_eq!(expected.len(), 1, "expected exactly one active pinned release key");
+        expected.sort();
+
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for rel in [
+            "../../scripts/install-agent.sh",
+            "../../scripts/install-panel.sh",
+            "../../crates/flyx-panel/src/routes/node.rs",
+        ] {
+            let path = manifest_dir.join(rel);
+            let content = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            let marker = "RELEASE_PUBKEYS_PEM='";
+            let start = content
+                .find(marker)
+                .unwrap_or_else(|| panic!("missing RELEASE_PUBKEYS_PEM in {rel}"))
+                + marker.len();
+            let rest = &content[start..];
+            let end = rest
+                .find('\'')
+                .unwrap_or_else(|| panic!("unterminated RELEASE_PUBKEYS_PEM in {rel}"));
+            let pem_bundle = &rest[..end];
+
+            let mut parsed: Vec<[u8; 32]> = Vec::new();
+            let mut cursor = pem_bundle;
+            const BEGIN: &str = "-----BEGIN PUBLIC KEY-----";
+            const END: &str = "-----END PUBLIC KEY-----";
+            while let Some(bpos) = cursor.find(BEGIN) {
+                let after_begin = &cursor[bpos + BEGIN.len()..];
+                let epos = after_begin
+                    .find(END)
+                    .unwrap_or_else(|| panic!("unterminated PEM block in {rel}"));
+                let b64: String = after_begin[..epos]
+                    .chars()
+                    .filter(|c| !c.is_ascii_whitespace())
+                    .collect();
+                let der = base64::engine::general_purpose::STANDARD
+                    .decode(&b64)
+                    .unwrap_or_else(|e| panic!("invalid base64 PEM in {rel}: {e}"));
+                assert_eq!(
+                    der.len(),
+                    ED25519_SPKI_PREFIX.len() + 32,
+                    "unexpected Ed25519 SPKI DER length in {rel}"
+                );
+                assert_eq!(
+                    &der[..ED25519_SPKI_PREFIX.len()],
+                    &ED25519_SPKI_PREFIX,
+                    "unexpected Ed25519 SPKI prefix in {rel}"
+                );
+                let mut raw = [0u8; 32];
+                raw.copy_from_slice(&der[ED25519_SPKI_PREFIX.len()..]);
+                VerifyingKey::from_bytes(&raw)
+                    .unwrap_or_else(|e| panic!("invalid Ed25519 key in {rel}: {e}"));
+                parsed.push(raw);
+                cursor = &after_begin[epos + END.len()..];
+            }
+            assert!(!parsed.is_empty(), "no PEM blocks parsed from {rel}");
+            parsed.sort();
+            assert_eq!(
+                parsed, expected,
+                "embedded RELEASE_PUBKEYS_PEM in {rel} does not match release-public-key.hex"
+            );
+        }
+    }
 }

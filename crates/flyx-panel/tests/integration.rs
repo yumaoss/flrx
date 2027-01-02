@@ -8081,6 +8081,8 @@ async fn manual_recovery_restores_external_direct_inbound_and_portless_quota_for
     )
     .await;
     assert_eq!(fre_user["code"], 0, "owned portless batch-redeploy must not 403: {fre_user}");
+    assert_eq!(fre_user["data"]["successCount"], 1, "{fre_user}");
+    assert_eq!(fre_user["data"]["failCount"], 2, "{fre_user}");
     assert_eq!(status_of(f_portless_quota), (1, "".to_string()));
     assert_eq!(status_of(f_portless_manual), (0, "manual".to_string()));
     assert_eq!(status_of(f_portless_legacy), (0, "".to_string()));
@@ -8101,7 +8103,33 @@ async fn manual_recovery_restores_external_direct_inbound_and_portless_quota_for
     )
     .await;
     assert_eq!(fre_admin["code"], 0, "{fre_admin}");
+    assert_eq!(fre_admin["data"]["successCount"], 1, "{fre_admin}");
+    assert_eq!(fre_admin["data"]["failCount"], 2, "{fre_admin}");
     assert_eq!(status_of(f_portless_quota), (1, "".to_string()));
+    assert_eq!(status_of(f_portless_manual), (0, "manual".to_string()));
+    assert_eq!(status_of(f_portless_legacy), (0, "".to_string()));
+
+    // 2b. node/update address change restores single-hop external/portless quota forward (never manual/legacy).
+    pool.get()
+        .unwrap()
+        .execute(
+            "UPDATE forward SET status = 0, paused_reason = 'quota' WHERE id IN (?1, ?2)",
+            rusqlite::params![f_ext_rec, f_portless_quota],
+        )
+        .unwrap();
+    let addr_upd = api_post(
+        &client,
+        &host,
+        "/api/v1/node/update",
+        Some(&admin_tok),
+        json!({"id": n_ext, "name": "r5-ext", "serverIp": "203.0.113.175", "forwardMode": "external"}),
+    )
+    .await;
+    assert_eq!(addr_upd["code"], 0, "{addr_upd}");
+    assert_eq!(status_of(f_ext_rec), (1, "".to_string()));
+    assert_eq!(status_of(f_portless_quota), (1, "".to_string()));
+    assert_eq!(status_of(f_ext_manual), (0, "manual".to_string()));
+    assert_eq!(status_of(f_ext_legacy), (0, "".to_string()));
     assert_eq!(status_of(f_portless_manual), (0, "manual".to_string()));
     assert_eq!(status_of(f_portless_legacy), (0, "".to_string()));
 
@@ -8118,7 +8146,7 @@ async fn manual_recovery_restores_external_direct_inbound_and_portless_quota_for
         &host,
         "/api/v1/node/update",
         Some(&admin_tok),
-        json!({"id": n_ext, "name": "r5-ext", "serverIp": "203.0.113.171", "forwardMode": "agent"}),
+        json!({"id": n_ext, "name": "r5-ext", "serverIp": "203.0.113.175", "forwardMode": "agent"}),
     )
     .await;
     assert_eq!(e2a["code"], 0, "{e2a}");

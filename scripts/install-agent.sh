@@ -155,7 +155,7 @@ fi
 # One or more stacked PEM blocks (rotation transition: keep old + new
 # while publishing a release accepted by old installers).
 RELEASE_PUBKEYS_PEM='-----BEGIN PUBLIC KEY-----
-MCowBQYDK2VwAyEA06BUt34Z8y7NycVOXcH/1bXr43+L/kVm/HGsbau0i+A=
+MCowBQYDK2VwAyEAkGBM8SnhN/niynjTPy7v0+5ji8JVCPxqeZ6z7dB/BfE=
 -----END PUBLIC KEY-----'
 verify_signed_release() {
   local sums="$1"

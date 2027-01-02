@@ -8,15 +8,17 @@ for one release cannot be replayed under another version or trigger a silent dow
 ## Current key
 
 - Public key file: `release-public-key.hex` (64 hex chars; Ed25519 raw public key).
+- Current public key fingerprint (first/last 8 hex): `90604cf1...d07f05f1`.
 - Embedded copies in installers: `scripts/install-agent.sh`, `scripts/install-panel.sh`, and
   the panel one-click script template in `crates/flyx-panel/src/routes/node.rs`
   (`RELEASE_PUBKEYS_PEM`, supports multiple stacked PEM blocks).
 - Private key: **must be held offline by the designated release owner only**, never committed,
   never placed on CI/build servers, never stored in the panel/agent DB or backups.
-- Ownership confirmation (required before a public production release): the project owner must
-  confirm in writing who holds the private key and that no other person/system has a copy. If
-  the current key's custody cannot be proven, rotate to a new offline-generated key before
-  publishing (see Rotation) and treat the old key as retired.
+- Key rotation record (2027-01-02): the previous release signing private key was lost before
+  this branch was merged or released (no deployed nodes or user installers trusted the old
+  key). The old public key was therefore retired and removed immediately without a dual-key
+  transition period. The current Ed25519 key pair was generated offline by the project owner,
+  and the private key is held exclusively by the project owner.
 
 ## Custody and backup
 
@@ -29,6 +31,9 @@ for one release cannot be replayed under another version or trigger a silent dow
 - Release steps: build everything -> generate `checksums.txt` with asset hashes -> add the
   version marker via `scripts/sign-release.sh checksums.txt <key.pem> <version>` -> upload
   `checksums.txt`, `checksums.txt.sig` and archive assets together.
+- Tooling note: **macOS built-in LibreSSL does not support Ed25519** (`genpkey -algorithm ED25519`
+  or `pkeyutl -rawin`). Key generation and release signing require **OpenSSL 3** (e.g. Linux
+  OpenSSL 3 or Homebrew `openssl@3` on macOS).
 
 ## Rotation (planned)
 
@@ -56,7 +61,9 @@ for one release cannot be replayed under another version or trigger a silent dow
 
 ## Operational checks before a production release
 
-- Confirm `release-public-key.hex` matches the embedded PEM blocks and the offline owner's key.
+- Confirm `release-public-key.hex` matches the embedded PEM blocks and the offline owner's key
+  (`cargo test -p flyx-common release::` automatically checks exact hex ↔ PEM equality across
+  all three embedded `RELEASE_PUBKEYS_PEM` copies).
 - Confirm the signed `checksums.txt` contains exactly one matching version marker and matches
   the `Cargo.toml`/`vite-frontend/.env.production` version being released.
 - Confirm all release assets fail verification when tampered and an old signed manifest is

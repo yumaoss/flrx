@@ -933,6 +933,53 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
                     }
                 }
             }
+            // Also restore single-hop / external / portless quota-paused forwards
+            // linked to this node whose policy is now allowed (never manual/legacy).
+            let extra_quota_fids: Vec<i64> = match tx.prepare(
+                "SELECT DISTINCT f.id
+                 FROM forward f
+                 WHERE f.status = 0 AND f.paused_reason = ?2
+                   AND (
+                       EXISTS (SELECT 1 FROM forward_port fp WHERE fp.forward_id = f.id AND fp.node_id = ?1)
+                       OR EXISTS (SELECT 1 FROM chain_tunnel ct WHERE ct.tunnel_id = f.tunnel_id AND ct.node_id = ?1)
+                   )
+                 ORDER BY f.id ASC",
+            ) {
+                Ok(mut s) => match s.query_map(
+                    params![id, crate::db::FORWARD_PAUSE_QUOTA],
+                    |r| r.get::<_, i64>(0),
+                ) {
+                    Ok(rows) => match rows.collect::<std::result::Result<Vec<_>, _>>() {
+                        Ok(v) => v,
+                        Err(e) => return err_code(-2, format!("查询节点配额暂停转发失败: {e}")),
+                    },
+                    Err(e) => return err_code(-2, format!("查询节点配额暂停转发失败: {e}")),
+                },
+                Err(e) => return err_code(-2, format!("查询节点配额暂停转发失败: {e}")),
+            };
+            if !extra_quota_fids.is_empty() {
+                let restored_extra = match crate::nft_sync::restore_quota_paused_forwards_in_tx(
+                    &tx,
+                    &extra_quota_fids,
+                    addr_now,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return err_code(-2, format!("恢复配额暂停转发失败: {e}")),
+                };
+                for fid in restored_extra {
+                    match crate::routes::forward::load_agent_forward_ports(&tx, fid) {
+                        Ok(ports) => {
+                            for (nid, port) in ports {
+                                affected.insert(nid);
+                                if !active_ports_to_unblock.contains(&(fid, nid, port)) {
+                                    active_ports_to_unblock.push((fid, nid, port));
+                                }
+                            }
+                        }
+                        Err(e) => return err_code(-2, e),
+                    }
+                }
+            }
         }
 
         let switched_to_agent = !new_is_external && old_forward_mode == "external";
@@ -2240,7 +2287,7 @@ PANEL_ADDR='{panel_host}'
 PANEL_SCHEME='{scheme}'
 NODE_SECRET='{secret}'
 RELEASE_PUBKEYS_PEM='-----BEGIN PUBLIC KEY-----
-MCowBQYDK2VwAyEA06BUt34Z8y7NycVOXcH/1bXr43+L/kVm/HGsbau0i+A=
+MCowBQYDK2VwAyEAkGBM8SnhN/niynjTPy7v0+5ji8JVCPxqeZ6z7dB/BfE=
 -----END PUBLIC KEY-----'
 verify_signed_release() {{
   local sums="$1"
