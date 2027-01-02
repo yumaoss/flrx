@@ -1433,10 +1433,9 @@ pub async fn user_reset_flow(State(state): State<AppState>, Json(req): Json<Valu
                         continue;
                     }
                     let port = p as u16;
-                    if matches!(
-                        crate::nft_sync::forward_port_desired_state(&tx, fid, n, port, now),
-                        Ok(crate::nft_sync::ForwardPortBlockDesired::Open)
-                    ) {
+                    let desired = crate::nft_sync::forward_port_desired_state(&tx, fid, n, port, now)
+                        .map_err(|e| format!("校验转发状态失败: {e}"))?;
+                    if desired == crate::nft_sync::ForwardPortBlockDesired::Open {
                         ports.push((fid, n, port));
                     }
                 }

@@ -2127,10 +2127,9 @@ pub async fn unblock_open_forwards_for_user(state: &AppState, user_id: i64) -> V
             for (fid, nid, p) in rows {
                 if nid > 0 && p > 0 && p <= 65535 {
                     let port = p as u16;
-                    if matches!(
-                        forward_port_desired_state(&tx, fid, nid, port, now),
-                        Ok(ForwardPortBlockDesired::Open)
-                    ) {
+                    if forward_port_desired_state(&tx, fid, nid, port, now)?
+                        == ForwardPortBlockDesired::Open
+                    {
                         out.push((fid, nid, port));
                     }
                 }
@@ -2166,34 +2165,41 @@ pub async fn unblock_open_forwards_for_user(state: &AppState, user_id: i64) -> V
     errs
 }
 
-/// Restore `paused_reason = 'quota'` forwards on `node_id` whose policy is
-/// now allowed, then unblock-or-queue every currently desired-`Open` port on
-/// `node_id` (plus sibling agent hops of any restored multi-hop forward) and
-/// resync online nodes affected by restorations. Never touches manual or legacy
-/// empty-reason pauses (`paused_reason != 'quota'`).
+/// Restore `paused_reason = 'quota'` forwards linked to `node_id` (via
+/// `forward_port` OR `chain_tunnel`, including external-only / direct-inbound
+/// / portless forwards) whose policy is now allowed, then unblock-or-queue
+/// every currently desired-`Open` agent port on `node_id` (plus sibling agent
+/// hops of any restored multi-hop forward) and resync online nodes affected by
+/// restorations. Never touches manual or legacy empty-reason pauses
+/// (`paused_reason != 'quota'`).
 pub async fn unblock_open_ports_on_node(state: &AppState, node_id: i64) -> Result<()> {
     let now = Utc::now().timestamp_millis();
     let (open_ports, sync_nodes): (Vec<(i64, i64, u16)>, HashSet<i64>) = {
         let mut conn = state.db.get()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let is_agent: bool = tx
+        let node_mode: Option<String> = tx
             .query_row(
-                "SELECT COALESCE(forward_mode, 'agent') != 'external' FROM node WHERE id = ?1",
+                "SELECT COALESCE(forward_mode, 'agent') FROM node WHERE id = ?1",
                 params![node_id],
-                |r| r.get::<_, i64>(0),
+                |r| r.get(0),
             )
-            .optional()?
-            .unwrap_or(0)
-            != 0;
-        if !is_agent {
+            .optional()?;
+        let Some(mode) = node_mode else {
             return Ok(());
-        }
+        };
+        let is_agent = mode != "external";
+        // Match via BOTH forward_port and chain_tunnel so external-only,
+        // direct-inbound (landing agent without fp row), and portless
+        // quota-paused forwards all restore consistently with admin reset.
         let quota_fids: Vec<i64> = {
             let mut stmt = tx.prepare(
                 "SELECT DISTINCT f.id
                  FROM forward f
-                 JOIN forward_port fp ON fp.forward_id = f.id
-                 WHERE fp.node_id = ?1 AND f.status = 0 AND f.paused_reason = ?2
+                 WHERE f.status = 0 AND f.paused_reason = ?2
+                   AND (
+                       EXISTS (SELECT 1 FROM forward_port fp WHERE fp.forward_id = f.id AND fp.node_id = ?1)
+                       OR EXISTS (SELECT 1 FROM chain_tunnel ct WHERE ct.tunnel_id = f.tunnel_id AND ct.node_id = ?1)
+                   )
                  ORDER BY f.id ASC",
             )?;
             let rows = stmt
@@ -2210,7 +2216,7 @@ pub async fn unblock_open_ports_on_node(state: &AppState, node_id: i64) -> Resul
         };
         let mut out: Vec<(i64, i64, u16)> = Vec::new();
         let mut seen: HashSet<(i64, i64, u16)> = HashSet::new();
-        {
+        if is_agent {
             let mut stmt = tx.prepare(
                 "SELECT f.id, fp.port
                  FROM forward f
@@ -2224,10 +2230,9 @@ pub async fn unblock_open_ports_on_node(state: &AppState, node_id: i64) -> Resul
             for (fid, p) in rows {
                 if p > 0 && p <= 65535 {
                     let port = p as u16;
-                    if matches!(
-                        forward_port_desired_state(&tx, fid, node_id, port, now),
-                        Ok(ForwardPortBlockDesired::Open)
-                    ) && seen.insert((fid, node_id, port))
+                    if forward_port_desired_state(&tx, fid, node_id, port, now)?
+                        == ForwardPortBlockDesired::Open
+                        && seen.insert((fid, node_id, port))
                     {
                         out.push((fid, node_id, port));
                     }
@@ -2236,7 +2241,9 @@ pub async fn unblock_open_ports_on_node(state: &AppState, node_id: i64) -> Resul
         }
         let mut nodes_to_sync: HashSet<i64> = HashSet::new();
         if !restored_fids.is_empty() {
-            nodes_to_sync.insert(node_id);
+            if is_agent {
+                nodes_to_sync.insert(node_id);
+            }
             let mut stmt = tx.prepare(
                 "SELECT fp.node_id, fp.port
                  FROM forward_port fp

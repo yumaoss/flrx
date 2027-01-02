@@ -888,6 +888,7 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
             affected.insert(id);
         }
         if old_server_ip != server_ip || old_v4 != new_v4_cmp || old_v6 != new_v6_cmp {
+            let addr_now = Utc::now().timestamp_millis();
             let mh_fwds: Vec<(i64, i64, String, i32)> = tx
                 .prepare(
                     "SELECT DISTINCT f.id, f.tunnel_id, COALESCE(fp0.in_ip, ''), f.status
@@ -912,7 +913,15 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
                     for nid in changed {
                         affected.insert(nid);
                     }
-                    if f_status == 1 {
+                    let restored = match crate::nft_sync::restore_quota_paused_forwards_in_tx(
+                        &tx,
+                        &[fid],
+                        addr_now,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => return err_code(-2, format!("恢复配额暂停转发失败: {e}")),
+                    };
+                    if f_status == 1 || !restored.is_empty() {
                         match crate::routes::forward::load_agent_forward_ports(&tx, fid) {
                             Ok(ports) => {
                                 for (nid, port) in ports {
@@ -930,11 +939,16 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
         if switched_to_agent {
             affected.insert(id);
             let restore_now = Utc::now().timestamp_millis();
+            // Match via BOTH forward_port and chain_tunnel so external-only,
+            // direct-inbound, and portless quota-paused forwards also restore.
             let quota_fids: Vec<i64> = match tx.prepare(
                 "SELECT DISTINCT f.id
                  FROM forward f
-                 JOIN forward_port fp ON fp.forward_id = f.id
-                 WHERE fp.node_id = ?1 AND f.status = 0 AND f.paused_reason = ?2
+                 WHERE f.status = 0 AND f.paused_reason = ?2
+                   AND (
+                       EXISTS (SELECT 1 FROM forward_port fp WHERE fp.forward_id = f.id AND fp.node_id = ?1)
+                       OR EXISTS (SELECT 1 FROM chain_tunnel ct WHERE ct.tunnel_id = f.tunnel_id AND ct.node_id = ?1)
+                   )
                  ORDER BY f.id ASC",
             ) {
                 Ok(mut s) => match s.query_map(
@@ -959,8 +973,11 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
             let fids: Vec<i64> = match tx.prepare(
                 "SELECT DISTINCT f.id
                  FROM forward f
-                 JOIN forward_port fp ON fp.forward_id = f.id
-                 WHERE fp.node_id = ?1 AND f.status = 1",
+                 WHERE f.status = 1
+                   AND (
+                       EXISTS (SELECT 1 FROM forward_port fp WHERE fp.forward_id = f.id AND fp.node_id = ?1)
+                       OR EXISTS (SELECT 1 FROM chain_tunnel ct WHERE ct.tunnel_id = f.tunnel_id AND ct.node_id = ?1)
+                   )",
             ) {
                 Ok(mut s) => match s.query_map(params![id], |r| r.get::<_, i64>(0)) {
                     Ok(rows) => match rows.collect::<std::result::Result<Vec<_>, _>>() {

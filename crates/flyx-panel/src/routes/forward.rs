@@ -2217,8 +2217,9 @@ pub async fn forward_batch_redeploy(
         Err(resp) => return resp,
     };
     let mut nodes = HashSet::new();
-    let mut fwd_nodes: Vec<Vec<i64>> = Vec::new();
+    let mut fwd_nodes: Vec<(i64, Vec<i64>)> = Vec::new();
     let mut fwd_agent_ports: Vec<(i64, Vec<(i64, u16)>)> = Vec::new();
+    let mut owned_cnt = 0usize;
     let mut fail_cnt = 0usize;
     {
         let Ok(mut conn) = state.db.get() else {
@@ -2247,6 +2248,7 @@ pub async fn forward_batch_redeploy(
                 fail_cnt += 1;
                 continue;
             }
+            owned_cnt += 1;
             let mut hop_nids = Vec::new();
             if let Ok(mut s) = tx.prepare("SELECT DISTINCT node_id FROM forward_port WHERE forward_id = ?1") {
                 if let Ok(rows) = s.query_map(params![id], |r| r.get::<_, i64>(0)) {
@@ -2258,16 +2260,16 @@ pub async fn forward_batch_redeploy(
                     }
                 }
             }
-            if hop_nids.is_empty() {
-                fail_cnt += 1;
-            } else if f_status == 0 && paused_reason == crate::db::FORWARD_PAUSE_QUOTA {
+            // Restore policy-allowed quota-paused forwards even when they have
+            // no forward_port rows (consistent with admin reset).
+            if f_status == 0 && paused_reason == crate::db::FORWARD_PAUSE_QUOTA {
                 let Ok(sp) = tx.savepoint() else {
                     fail_cnt += 1;
                     continue;
                 };
                 match crate::nft_sync::restore_quota_paused_forwards_in_tx(&sp, &[*id], now) {
                     Ok(restored) => {
-                        if !restored.is_empty() {
+                        if !restored.is_empty() && !hop_nids.is_empty() {
                             match load_agent_forward_ports(&sp, *id) {
                                 Ok(ports) => {
                                     if sp.commit().is_err() {
@@ -2282,10 +2284,15 @@ pub async fn forward_batch_redeploy(
                                     continue;
                                 }
                             }
-                        } else {
-                            let _ = sp.commit();
+                        } else if sp.commit().is_err() {
+                            fail_cnt += 1;
+                            continue;
                         }
-                        fwd_nodes.push(hop_nids);
+                        if hop_nids.is_empty() {
+                            fail_cnt += 1;
+                        } else {
+                            fwd_nodes.push((*id, hop_nids));
+                        }
                     }
                     Err(e) => {
                         warn!(forward_id = *id, error = %e, "batch redeploy: failed to restore quota-paused forward");
@@ -2293,6 +2300,8 @@ pub async fn forward_batch_redeploy(
                         continue;
                     }
                 }
+            } else if hop_nids.is_empty() {
+                fail_cnt += 1;
             } else {
                 if f_status == 1 {
                     match load_agent_forward_ports(&tx, *id) {
@@ -2304,7 +2313,7 @@ pub async fn forward_batch_redeploy(
                         }
                     }
                 }
-                fwd_nodes.push(hop_nids);
+                fwd_nodes.push((*id, hop_nids));
             }
         }
         if tx.commit().is_err() {
@@ -2312,22 +2321,32 @@ pub async fn forward_batch_redeploy(
         }
     }
     if auth.role_id != 0 {
-        if fwd_nodes.is_empty() && fail_cnt > 0 {
+        if owned_cnt == 0 && fail_cnt > 0 {
             return err_code(403, "无权操作所选转发或转发不存在");
         }
+        let mut failed_fids = HashSet::new();
         for (fid, ports) in fwd_agent_ports {
             for (nid, port) in ports {
                 if let Err(e) =
                     crate::nft_sync::unblock_forward_port_or_queue(&state, fid, nid, port).await
                 {
                     warn!(forward_id = fid, node_id = nid, port, error = %e, "batch redeploy: unblock failed");
+                    failed_fids.insert(fid);
                 }
             }
         }
         // Non-admin redeploy goes through per-node sync debouncing
         // so tenants cannot trigger repeated full-table nft rebuilds.
         let _ = sync_nodes_after_write(&state, &auth, nodes).await;
-        return ok(json!({ "successCount": fwd_nodes.len(), "failCount": fail_cnt }));
+        let mut ok_cnt = 0usize;
+        for (fid, _) in &fwd_nodes {
+            if failed_fids.contains(fid) {
+                fail_cnt += 1;
+            } else {
+                ok_cnt += 1;
+            }
+        }
+        return ok(json!({ "successCount": ok_cnt, "failCount": fail_cnt }));
     }
     let mut failed_nodes = HashSet::new();
     for nid in &nodes {
@@ -2346,7 +2365,7 @@ pub async fn forward_batch_redeploy(
         }
     }
     let mut ok_cnt = 0usize;
-    for hop_nids in fwd_nodes {
+    for (_, hop_nids) in fwd_nodes {
         if hop_nids.iter().any(|nid| failed_nodes.contains(nid)) {
             fail_cnt += 1;
         } else {

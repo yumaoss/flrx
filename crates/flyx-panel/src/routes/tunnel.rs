@@ -1283,27 +1283,58 @@ pub async fn tunnel_batch_redeploy(
     let mut success_count = 0;
     let mut fail_count = 0;
     for tid in ids {
+        let now = Utc::now().timestamp_millis();
         let nids_res: Result<Vec<i64>, String> = state
             .db
             .get()
             .map_err(|e| e.to_string())
-            .and_then(|conn| {
-                let mut s = conn
-                    .prepare(
-                        "SELECT DISTINCT node_id FROM (
-                             SELECT node_id FROM chain_tunnel WHERE tunnel_id = ?1
-                             UNION
-                             SELECT fp.node_id FROM forward_port fp
-                             JOIN forward f ON f.id = fp.forward_id
-                             WHERE f.tunnel_id = ?1
-                         ) WHERE node_id > 0",
-                    )
+            .and_then(|mut conn| {
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                     .map_err(|e| e.to_string())?;
-                let rows = s
-                    .query_map(params![tid], |r| r.get::<_, i64>(0))
-                    .map_err(|e| e.to_string())?;
-                rows.collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(|e| e.to_string())
+                // Restore policy-allowed quota-paused forwards directly by tunnel_id
+                // so external-only, direct-inbound, and portless rows match admin reset.
+                let quota_fids: Vec<i64> = {
+                    let mut s = tx
+                        .prepare(
+                            "SELECT id FROM forward
+                             WHERE tunnel_id = ?1 AND status = 0 AND paused_reason = ?2
+                             ORDER BY id ASC",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let rows = s
+                        .query_map(
+                            params![tid, crate::db::FORWARD_PAUSE_QUOTA],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    rows.collect::<std::result::Result<Vec<_>, _>>()
+                        .map_err(|e| e.to_string())?
+                };
+                if !quota_fids.is_empty() {
+                    crate::nft_sync::restore_quota_paused_forwards_in_tx(&tx, &quota_fids, now)
+                        .map_err(|e| e.to_string())?;
+                }
+                let nids: Vec<i64> = {
+                    let mut s = tx
+                        .prepare(
+                            "SELECT DISTINCT node_id FROM (
+                                 SELECT node_id FROM chain_tunnel WHERE tunnel_id = ?1
+                                 UNION
+                                 SELECT fp.node_id FROM forward_port fp
+                                 JOIN forward f ON f.id = fp.forward_id
+                                 WHERE f.tunnel_id = ?1
+                             ) WHERE node_id > 0",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let rows = s
+                        .query_map(params![tid], |r| r.get::<_, i64>(0))
+                        .map_err(|e| e.to_string())?;
+                    rows.collect::<std::result::Result<Vec<_>, _>>()
+                        .map_err(|e| e.to_string())?
+                };
+                tx.commit().map_err(|e| e.to_string())?;
+                Ok(nids)
             });
         let nids = match nids_res {
             Ok(v) => v,

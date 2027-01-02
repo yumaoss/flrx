@@ -7837,3 +7837,294 @@ async fn tunnel_chain_ip_pref_update_and_offline_user_update_recover_quota_pause
 
     let _ = shutdown_tx.send(true);
 }
+
+#[tokio::test]
+async fn manual_recovery_restores_external_direct_inbound_and_portless_quota_forwards() {
+    let (host, client, shutdown_tx, pool) = spawn_test_server_with_pool().await;
+    let admin_tok = login_token(&client, &host, "admin_user", "admin_user").await;
+
+    let n_ext = api_post(
+        &client,
+        &host,
+        "/api/v1/node/create",
+        Some(&admin_tok),
+        json!({"name": "r5-ext", "serverIp": "203.0.113.171", "port": "30500-30520"}),
+    )
+    .await["data"]["id"]
+        .as_i64()
+        .unwrap();
+    let n_land = api_post(
+        &client,
+        &host,
+        "/api/v1/node/create",
+        Some(&admin_tok),
+        json!({"name": "r5-land", "serverIp": "203.0.113.172", "port": "30521-30540"}),
+    )
+    .await["data"]["id"]
+        .as_i64()
+        .unwrap();
+    let land_secret: String = pool
+        .get()
+        .unwrap()
+        .query_row(
+            "SELECT secret FROM node WHERE id = ?1",
+            rusqlite::params![n_land],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let _land_agent = connect_mock_agent(&host, &land_secret).await;
+
+    let t_ext_res = api_post(
+        &client,
+        &host,
+        "/api/v1/tunnel/create",
+        Some(&admin_tok),
+        json!({"name": "r5-t-ext", "type": 1, "flow": 1, "inNodeId": [{"nodeId": n_ext}]}),
+    )
+    .await;
+    assert_eq!(t_ext_res["code"], 0, "t_ext create failed: {t_ext_res}");
+    let t_ext = t_ext_res["data"]["id"].as_i64().unwrap();
+    let t_dir_res = api_post(
+        &client,
+        &host,
+        "/api/v1/tunnel/create",
+        Some(&admin_tok),
+        json!({"name": "r5-t-dir", "type": 2, "flow": 1, "inNodeId": [{"nodeId": n_ext}], "outNodeId": [{"nodeId": n_land}]}),
+    )
+    .await;
+    assert_eq!(t_dir_res["code"], 0, "t_dir create failed: {t_dir_res}");
+    let t_dir = t_dir_res["data"]["id"].as_i64().unwrap();
+    // Switch n_ext to external after tunnel creation to simulate legacy/imported external-only tunnel.
+    pool.get()
+        .unwrap()
+        .execute(
+            "UPDATE node SET forward_mode = 'external' WHERE id = ?1",
+            rusqlite::params![n_ext],
+        )
+        .unwrap();
+
+    assert_eq!(
+        api_post(
+            &client,
+            &host,
+            "/api/v1/user/create",
+            Some(&admin_tok),
+            json!({"user": "r5user", "pwd": "r5_user_password", "flow": 100, "flowMiB": 0, "num": 20}),
+        )
+        .await["code"],
+        0
+    );
+    let users = api_post(&client, &host, "/api/v1/user/list", Some(&admin_tok), json!({})).await;
+    let uid = users["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["user"] == "r5user")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        api_post(
+            &client,
+            &host,
+            "/api/v1/tunnel/user/batch-assign",
+            Some(&admin_tok),
+            json!({"userId": uid, "tunnels": [{"tunnelId": t_ext}, {"tunnelId": t_dir}]}),
+        )
+        .await["code"],
+        0
+    );
+    let user_tok = login_token(&client, &host, "r5user", "r5_user_password").await;
+
+    let seed_fwd = |name: &str, tid: i64, status: i32, reason: &str, fp_node_port: Option<(i64, i64)>| -> i64 {
+        let conn = pool.get().unwrap();
+        conn.execute(
+            "INSERT INTO forward (user_id, user_name, name, tunnel_id, remote_addr, created_time, updated_time, status, paused_reason)
+             VALUES (?1, 'r5user', ?2, ?3, '198.51.100.95:443', 0, 0, ?4, ?5)",
+            rusqlite::params![uid, name, tid, status, reason],
+        )
+        .unwrap();
+        let fid = conn.last_insert_rowid();
+        if let Some((nid, port)) = fp_node_port {
+            conn.execute(
+                "INSERT INTO forward_port (forward_id, node_id, port, hop_index, target_addr)
+                 VALUES (?1, ?2, ?3, 0, '198.51.100.95:443')",
+                rusqlite::params![fid, nid, port],
+            )
+            .unwrap();
+        }
+        fid
+    };
+    let status_of = |fid: i64| -> (i32, String) {
+        pool.get()
+            .unwrap()
+            .query_row(
+                "SELECT status, paused_reason FROM forward WHERE id = ?1",
+                rusqlite::params![fid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    };
+
+    let f_ext_rec = seed_fwd("r5-ext-rec", t_ext, 0, "quota", Some((n_ext, 30501)));
+    let f_ext_tun = seed_fwd("r5-ext-tun", t_ext, 0, "quota", Some((n_ext, 30502)));
+    let f_ext_manual = seed_fwd("r5-ext-manual", t_ext, 0, "manual", Some((n_ext, 30503)));
+    let f_ext_legacy = seed_fwd("r5-ext-legacy", t_ext, 0, "", Some((n_ext, 30504)));
+    // Direct-inbound style: tunnel t_dir contains n_land (agent), but forward only has fp on n_ext.
+    let f_dir_quota = seed_fwd("r5-dir-quota", t_dir, 0, "quota", Some((n_ext, 30505)));
+    let f_portless_quota = seed_fwd("r5-portless-quota", t_ext, 0, "quota", None);
+    let f_portless_manual = seed_fwd("r5-portless-manual", t_ext, 0, "manual", None);
+    let f_portless_legacy = seed_fwd("r5-portless-legacy", t_ext, 0, "", None);
+
+    // Backup export -> wipe forwards -> backup import (H6: keeps quota rows paused until manual recovery).
+    let exported: Value = client
+        .post(format!("http://{host}/api/v1/backup/export"))
+        .header("Authorization", &admin_tok)
+        .json(&json!({"types": ["nodes", "tunnels", "users", "userTunnels", "forwards"]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    {
+        let conn = pool.get().unwrap();
+        conn.execute("DELETE FROM forward_port", []).unwrap();
+        conn.execute("DELETE FROM forward", []).unwrap();
+    }
+    let mut payload = exported;
+    payload["confirmSensitive"] = json!(true);
+    payload["types"] = json!(["nodes", "tunnels", "users", "userTunnels", "forwards"]);
+    let imported = api_post(
+        &client,
+        &host,
+        "/api/v1/backup/import",
+        Some(&admin_tok),
+        payload,
+    )
+    .await;
+    assert_eq!(imported["code"], 0, "{imported}");
+    assert_eq!(status_of(f_ext_rec), (0, "quota".to_string()));
+    assert_eq!(status_of(f_dir_quota), (0, "quota".to_string()));
+    assert_eq!(status_of(f_portless_quota), (0, "quota".to_string()));
+
+    // 1a. Reconcile on landing agent n_land (no fp row for f_dir_quota) restores f_dir_quota.
+    let rec_land = api_post(
+        &client,
+        &host,
+        "/api/v1/node/nftables/reconcile",
+        Some(&admin_tok),
+        json!({"nodeId": n_land}),
+    )
+    .await;
+    assert_eq!(rec_land["code"], 0, "{rec_land}");
+    assert_eq!(status_of(f_dir_quota), (1, "".to_string()));
+    assert_eq!(status_of(f_ext_manual), (0, "manual".to_string()));
+    assert_eq!(status_of(f_ext_legacy), (0, "".to_string()));
+
+    // 1b. Reconcile on external node n_ext restores external-only & portless quota rows on t_ext.
+    let rec_ext = api_post(
+        &client,
+        &host,
+        "/api/v1/node/nftables/reconcile",
+        Some(&admin_tok),
+        json!({"nodeId": n_ext}),
+    )
+    .await;
+    assert_eq!(rec_ext["code"], 0, "{rec_ext}");
+    assert_eq!(status_of(f_ext_rec), (1, "".to_string()));
+    assert_eq!(status_of(f_ext_tun), (1, "".to_string()));
+    assert_eq!(status_of(f_portless_quota), (1, "".to_string()));
+    assert_eq!(status_of(f_ext_manual), (0, "manual".to_string()));
+    assert_eq!(status_of(f_ext_legacy), (0, "".to_string()));
+    assert_eq!(status_of(f_portless_manual), (0, "manual".to_string()));
+    assert_eq!(status_of(f_portless_legacy), (0, "".to_string()));
+
+    // 1c. tunnel/batch-redeploy on external-only tunnel t_ext restores quota rows (including portless).
+    pool.get()
+        .unwrap()
+        .execute(
+            "UPDATE forward SET status = 0, paused_reason = 'quota' WHERE id IN (?1, ?2)",
+            rusqlite::params![f_ext_tun, f_portless_quota],
+        )
+        .unwrap();
+    let tre = api_post(
+        &client,
+        &host,
+        "/api/v1/tunnel/batch-redeploy",
+        Some(&admin_tok),
+        json!({"ids": [t_ext]}),
+    )
+    .await;
+    assert_eq!(tre["code"], 0, "{tre}");
+    assert_eq!(status_of(f_ext_tun), (1, "".to_string()));
+    assert_eq!(status_of(f_portless_quota), (1, "".to_string()));
+    assert_eq!(status_of(f_ext_manual), (0, "manual".to_string()));
+    assert_eq!(status_of(f_ext_legacy), (0, "".to_string()));
+    assert_eq!(status_of(f_portless_manual), (0, "manual".to_string()));
+    assert_eq!(status_of(f_portless_legacy), (0, "".to_string()));
+
+    // 2. forward/batch-redeploy on portless quota forward restores status (admin & non-admin without 403).
+    pool.get()
+        .unwrap()
+        .execute(
+            "UPDATE forward SET status = 0, paused_reason = 'quota' WHERE id = ?1",
+            rusqlite::params![f_portless_quota],
+        )
+        .unwrap();
+    let fre_user = api_post(
+        &client,
+        &host,
+        "/api/v1/forward/batch-redeploy",
+        Some(&user_tok),
+        json!({"ids": [f_portless_quota, f_portless_manual, f_portless_legacy]}),
+    )
+    .await;
+    assert_eq!(fre_user["code"], 0, "owned portless batch-redeploy must not 403: {fre_user}");
+    assert_eq!(status_of(f_portless_quota), (1, "".to_string()));
+    assert_eq!(status_of(f_portless_manual), (0, "manual".to_string()));
+    assert_eq!(status_of(f_portless_legacy), (0, "".to_string()));
+
+    pool.get()
+        .unwrap()
+        .execute(
+            "UPDATE forward SET status = 0, paused_reason = 'quota' WHERE id = ?1",
+            rusqlite::params![f_portless_quota],
+        )
+        .unwrap();
+    let fre_admin = api_post(
+        &client,
+        &host,
+        "/api/v1/forward/batch-redeploy",
+        Some(&admin_tok),
+        json!({"ids": [f_portless_quota, f_portless_manual, f_portless_legacy]}),
+    )
+    .await;
+    assert_eq!(fre_admin["code"], 0, "{fre_admin}");
+    assert_eq!(status_of(f_portless_quota), (1, "".to_string()));
+    assert_eq!(status_of(f_portless_manual), (0, "manual".to_string()));
+    assert_eq!(status_of(f_portless_legacy), (0, "".to_string()));
+
+    // 3. external -> agent switch on n_ext restores portless quota forward on t_ext (not manual/legacy).
+    pool.get()
+        .unwrap()
+        .execute(
+            "UPDATE forward SET status = 0, paused_reason = 'quota' WHERE id = ?1",
+            rusqlite::params![f_portless_quota],
+        )
+        .unwrap();
+    let e2a = api_post(
+        &client,
+        &host,
+        "/api/v1/node/update",
+        Some(&admin_tok),
+        json!({"id": n_ext, "name": "r5-ext", "serverIp": "203.0.113.171", "forwardMode": "agent"}),
+    )
+    .await;
+    assert_eq!(e2a["code"], 0, "{e2a}");
+    assert_eq!(status_of(f_portless_quota), (1, "".to_string()));
+    assert_eq!(status_of(f_portless_manual), (0, "manual".to_string()));
+    assert_eq!(status_of(f_portless_legacy), (0, "".to_string()));
+
+    let _ = shutdown_tx.send(true);
+}
