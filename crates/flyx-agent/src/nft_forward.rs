@@ -2224,29 +2224,44 @@ fn friendly_nft_error(raw: &str) -> String {
 /// from `nft list table inet flyx_quota`. Returns `None` when the set or elements
 /// block cannot be parsed cleanly (so callers heal conservatively).
 fn parse_quota_blocked_ports(listing: &str) -> Option<BTreeSet<u16>> {
-    let set_pos = listing.find("set blocked_ports")?;
-    let after_name = &listing[set_pos + "set blocked_ports".len()..];
-    let open_rel = after_name.find('{')?;
-    let body_start = open_rel + 1;
-    let bytes = after_name.as_bytes();
-    let mut depth = 1usize;
-    let mut idx = body_start;
-    while idx < bytes.len() && depth > 0 {
-        match bytes[idx] {
-            b'{' => depth += 1,
-            b'}' => depth -= 1,
-            _ => {}
+    let mut set_body: Option<&str> = None;
+    let mut offset = 0usize;
+    for line in listing.split_inclusive('\n') {
+        let trimmed_start = line.trim_start();
+        if let Some(after_prefix) = trimmed_start.strip_prefix("set blocked_ports") {
+            if after_prefix.starts_with('{')
+                || after_prefix.starts_with(|c: char| c.is_ascii_whitespace())
+            {
+                let leading = line.len() - trimmed_start.len();
+                let pos = offset + leading + "set blocked_ports".len();
+                let after_name = &listing[pos..];
+                let open_rel = after_name.find('{')?;
+                let body_start = open_rel + 1;
+                let bytes = after_name.as_bytes();
+                let mut depth = 1usize;
+                let mut idx = body_start;
+                while idx < bytes.len() && depth > 0 {
+                    match bytes[idx] {
+                        b'{' => depth += 1,
+                        b'}' => depth -= 1,
+                        _ => {}
+                    }
+                    idx += 1;
+                }
+                if depth != 0 {
+                    return None;
+                }
+                set_body = Some(&after_name[body_start..idx - 1]);
+                break;
+            }
         }
-        idx += 1;
+        offset += line.len();
     }
-    if depth != 0 {
-        return None;
-    }
-    let set_body = &after_name[body_start..idx - 1];
-    let Some(elem_pos) = set_body.find("elements") else {
+    let set_body = set_body?;
+    let elem_kw = find_elements_keyword(set_body);
+    let Some(after_elem) = elem_kw else {
         return Some(BTreeSet::new());
     };
-    let after_elem = &set_body[elem_pos + "elements".len()..];
     let after_eq = after_elem.trim_start().strip_prefix('=')?;
     let elem_open = after_eq.trim_start().strip_prefix('{')?;
     let elem_close = elem_open.find('}')?;
@@ -2257,10 +2272,54 @@ fn parse_quota_blocked_ports(listing: &str) -> Option<BTreeSet<u16>> {
         if tok.is_empty() {
             continue;
         }
-        let port = tok.parse::<u16>().ok()?;
+        let port = match tok.parse::<u16>() {
+            Ok(p) => p,
+            Err(_) => resolve_service_port(tok)?,
+        };
         ports.insert(port);
     }
     Some(ports)
+}
+
+fn find_elements_keyword(body: &str) -> Option<&str> {
+    let bytes = body.as_bytes();
+    let kw = b"elements";
+    let mut i = 0usize;
+    while i + kw.len() <= bytes.len() {
+        if &bytes[i..i + kw.len()] == kw {
+            let before_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
+            let after_idx = i + kw.len();
+            let after_ok = after_idx < bytes.len()
+                && (bytes[after_idx].is_ascii_whitespace() || bytes[after_idx] == b'=');
+            if before_ok && after_ok {
+                return Some(&body[after_idx..]);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn resolve_service_port(name: &str) -> Option<u16> {
+    if name.is_empty()
+        || name.len() > 32
+        || !name.bytes().any(|b| b.is_ascii_alphabetic())
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    let cname = std::ffi::CString::new(name).ok()?;
+    for proto in ["tcp", "udp"] {
+        let cproto = std::ffi::CString::new(proto).ok()?;
+        let ent = unsafe { libc::getservbyname(cname.as_ptr(), cproto.as_ptr()) };
+        if !ent.is_null() {
+            let raw = unsafe { (*ent).s_port };
+            return Some(u16::from_be(raw as u16));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -3272,6 +3331,13 @@ mod tests {
         let bad = "table inet flyx_quota {\n set blocked_ports {\n  type inet_service\n  elements = { 10001, 10002-10005 }\n }\n}";
         assert_eq!(parse_quota_blocked_ports(bad), None);
         assert_eq!(parse_quota_blocked_ports("table inet flyx_quota {}"), None);
+        let prefix_collision = "table inet flyx_quota {\n set blocked_ports_extra {\n  type inet_service\n  elements = { 10001 }\n }\n}";
+        assert_eq!(parse_quota_blocked_ports(prefix_collision), None);
+        let service_names = "table inet flyx_quota {\n set blocked_ports {\n  type inet_service\n  elements = { http, https, 10001 }\n }\n}";
+        assert_eq!(
+            parse_quota_blocked_ports(service_names),
+            Some([80u16, 443u16, 10001u16].into_iter().collect())
+        );
     }
 
     #[tokio::test]

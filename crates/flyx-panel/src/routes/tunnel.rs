@@ -668,8 +668,13 @@ pub async fn tunnel_update(State(state): State<AppState>, Json(req): Json<Value>
                     nodes.insert(nid);
                 }
                 if f_status == 1 {
-                    for (nid, port) in crate::routes::forward::load_agent_forward_ports(&tx, fid) {
-                        active_ports_to_unblock.push((fid, nid, port));
+                    match crate::routes::forward::load_agent_forward_ports(&tx, fid) {
+                        Ok(ports) => {
+                            for (nid, port) in ports {
+                                active_ports_to_unblock.push((fid, nid, port));
+                            }
+                        }
+                        Err(e) => return err_code(-2, e),
                     }
                 }
             }
@@ -707,9 +712,37 @@ pub async fn tunnel_update(State(state): State<AppState>, Json(req): Json<Value>
                     nodes.insert(nid);
                 }
                 if f_status == 1 {
-                    for (nid, port) in crate::routes::forward::load_agent_forward_ports(&tx, fid) {
-                        active_ports_to_unblock.push((fid, nid, port));
+                    match crate::routes::forward::load_agent_forward_ports(&tx, fid) {
+                        Ok(ports) => {
+                            for (nid, port) in ports {
+                                active_ports_to_unblock.push((fid, nid, port));
+                            }
+                        }
+                        Err(e) => return err_code(-2, e),
                     }
+                }
+            }
+        } else if status == 1 && cur_status != 1 {
+            // Status-only tunnel re-enable: unblock-or-queue active forwards
+            // (policy-blocked pending rows survive drain until now).
+            let fids: Vec<i64> = match tx.prepare("SELECT id FROM forward WHERE tunnel_id = ?1 AND status = 1") {
+                Ok(mut s) => match s.query_map(params![id], |r| r.get::<_, i64>(0)) {
+                    Ok(rows) => match rows.collect::<std::result::Result<Vec<_>, _>>() {
+                        Ok(v) => v,
+                        Err(e) => return err_code(-2, format!("查询隧道活跃转发失败: {e}")),
+                    },
+                    Err(e) => return err_code(-2, format!("查询隧道活跃转发失败: {e}")),
+                },
+                Err(e) => return err_code(-2, format!("查询隧道活跃转发失败: {e}")),
+            };
+            for fid in fids {
+                match crate::routes::forward::load_agent_forward_ports(&tx, fid) {
+                    Ok(ports) => {
+                        for (nid, port) in ports {
+                            active_ports_to_unblock.push((fid, nid, port));
+                        }
+                    }
+                    Err(e) => return err_code(-2, e),
                 }
             }
         }
@@ -719,16 +752,24 @@ pub async fn tunnel_update(State(state): State<AppState>, Json(req): Json<Value>
         nodes
     };
 
+    let mut unblock_errs = Vec::new();
     for (fid, nid, port) in active_ports_to_unblock {
         if let Err(e) = crate::nft_sync::unblock_forward_port_or_queue(&state, fid, nid, port).await
         {
             tracing::warn!(forward_id = fid, node_id = nid, port, error = %e, "tunnel update: unblock failed");
+            unblock_errs.push(format!("转发#{fid}/节点#{nid}: {e}"));
         }
     }
     for nid in affected_nodes {
         if state.ws.is_node_online(nid).await {
             let _ = sync_node_nft_forwards(&state, nid).await;
         }
+    }
+    if !unblock_errs.is_empty() {
+        return err_msg(format!(
+            "隧道已保存，但端口解封/入队失败: {}",
+            unblock_errs.join("; ")
+        ));
     }
     ok_empty()
 }
@@ -918,8 +959,13 @@ pub async fn tunnel_delete_with_forwards(
                     nodes.insert(nid);
                 }
                 if f_status == 1 {
-                    for (nid, port) in crate::routes::forward::load_agent_forward_ports(&tx, fid) {
-                        active_ports_to_unblock.push((fid, nid, port));
+                    match crate::routes::forward::load_agent_forward_ports(&tx, fid) {
+                        Ok(ports) => {
+                            for (nid, port) in ports {
+                                active_ports_to_unblock.push((fid, nid, port));
+                            }
+                        }
+                        Err(e) => return err_code(-2, e),
                     }
                 }
                 migrated += 1;
@@ -952,16 +998,24 @@ pub async fn tunnel_delete_with_forwards(
     crate::failover::remove_tunnel_lock(id);
     crate::jobs::remove_entry_probe_cache(id);
 
+    let mut unblock_errs = Vec::new();
     for (fid, nid, port) in active_ports_to_unblock {
         if let Err(e) = crate::nft_sync::unblock_forward_port_or_queue(&state, fid, nid, port).await
         {
             tracing::warn!(forward_id = fid, node_id = nid, port, error = %e, "tunnel delete replace: unblock failed");
+            unblock_errs.push(format!("转发#{fid}/节点#{nid}: {e}"));
         }
     }
     for nid in affected_nodes {
         if state.ws.is_node_online(nid).await {
             let _ = sync_node_nft_forwards(&state, nid).await;
         }
+    }
+    if !unblock_errs.is_empty() {
+        return err_msg(format!(
+            "隧道操作已保存，但端口解封/入队失败: {}",
+            unblock_errs.join("; ")
+        ));
     }
 
     ok(json!({
@@ -1104,8 +1158,13 @@ pub async fn tunnel_batch_delete_with_forwards(
                         nodes.insert(nid);
                     }
                     if f_status == 1 {
-                        for (nid, port) in crate::routes::forward::load_agent_forward_ports(&tx, fid) {
-                            active_ports_to_unblock.push((fid, nid, port));
+                        match crate::routes::forward::load_agent_forward_ports(&tx, fid) {
+                            Ok(ports) => {
+                                for (nid, port) in ports {
+                                    active_ports_to_unblock.push((fid, nid, port));
+                                }
+                            }
+                            Err(e) => return err_code(-2, e),
                         }
                     }
                     migrated += 1;
@@ -1137,10 +1196,12 @@ pub async fn tunnel_batch_delete_with_forwards(
         }
         (success_count, deleted_forwards, migrated, port_adjusted, nodes, active_ports_to_unblock)
     };
+    let mut unblock_errs = Vec::new();
     for (fid, nid, port) in active_ports_to_unblock {
         if let Err(e) = crate::nft_sync::unblock_forward_port_or_queue(&state, fid, nid, port).await
         {
             tracing::warn!(forward_id = fid, node_id = nid, port, error = %e, "tunnel batch delete replace: unblock failed");
+            unblock_errs.push(format!("转发#{fid}/节点#{nid}: {e}"));
         }
     }
 
@@ -1148,6 +1209,12 @@ pub async fn tunnel_batch_delete_with_forwards(
         if state.ws.is_node_online(nid).await {
             let _ = sync_node_nft_forwards(&state, nid).await;
         }
+    }
+    if !unblock_errs.is_empty() {
+        return err_msg(format!(
+            "隧道批量操作已保存，但端口解封/入队失败: {}",
+            unblock_errs.join("; ")
+        ));
     }
 
     ok(json!({
@@ -1180,6 +1247,9 @@ pub async fn tunnel_batch_redeploy(
         let mut ok_flag = true;
         for nid in nids {
             if sync_node_nft_forwards(&state, nid).await.is_err() {
+                ok_flag = false;
+            } else if let Err(e) = crate::nft_sync::unblock_open_ports_on_node(&state, nid).await {
+                tracing::warn!(tunnel_id = tid, node_id = nid, error = %e, "tunnel batch redeploy: unblock failed");
                 ok_flag = false;
             }
         }
@@ -1934,6 +2004,13 @@ pub async fn batch_assign_user_tunnel(
     }
 
     crate::nft_sync::enforce_user_forward_quota(&state, user_id).await;
+    let unblock_errs = crate::nft_sync::unblock_open_forwards_for_user(&state, user_id).await;
+    if !unblock_errs.is_empty() {
+        return err_msg(format!(
+            "隧道权限已保存，但端口解封/入队失败: {}",
+            unblock_errs.join("; ")
+        ));
+    }
     ok_empty()
 }
 

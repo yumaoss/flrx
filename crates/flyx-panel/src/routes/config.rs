@@ -4058,6 +4058,7 @@ pub async fn backup_import(
                     }
                 }
             }
+            let mut imported_pending_keys: Vec<(i64, i64, i64)> = Vec::new();
             if let Some(pendings) = req.get("forwardUnblockPending").and_then(|v| v.as_array()) {
                 for p in pendings {
                     let forward_id = p.get("forwardId").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -4078,7 +4079,7 @@ pub async fn backup_import(
                             created_time = excluded.created_time",
                         params![forward_id, node_id, port, created_time],
                     ) {
-                        Ok(_) => forward_unblock_pending_imported += 1,
+                        Ok(_) => imported_pending_keys.push((forward_id, node_id, port)),
                         Err(e) => record_import_error(
                             &mut import_errors,
                             &mut import_error_total,
@@ -4088,16 +4089,18 @@ pub async fn backup_import(
                     }
                 }
             }
-            // Drop stale/mismatched/paused pending unblock entries after import.
+            // Drop stale/mismatched/paused/external pending unblock entries after import.
             if let Err(e) = tx.execute(
                 "DELETE FROM forward_unblock_pending
                  WHERE NOT EXISTS (
                      SELECT 1 FROM forward_port fp
                      JOIN forward f ON f.id = fp.forward_id
+                     JOIN node n ON n.id = fp.node_id
                      WHERE fp.forward_id = forward_unblock_pending.forward_id
                        AND fp.node_id = forward_unblock_pending.node_id
                        AND fp.port = forward_unblock_pending.port
                        AND f.status = 1
+                       AND COALESCE(n.forward_mode, 'agent') != 'external'
                  )",
                 [],
             ) {
@@ -4107,6 +4110,19 @@ pub async fn backup_import(
                     "forward_unblock_pending_prune",
                     &e.to_string(),
                 );
+            }
+            // Count only imported rows that survived pruning.
+            for (fid, nid, port) in imported_pending_keys {
+                let exists: i64 = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM forward_unblock_pending WHERE forward_id = ?1 AND node_id = ?2 AND port = ?3)",
+                        params![fid, nid, port],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                if exists != 0 {
+                    forward_unblock_pending_imported += 1;
+                }
             }
         }
 

@@ -56,6 +56,7 @@ pub struct NftRuntimeState {
     pub identity_gates: std::sync::Mutex<HashMap<i64, Arc<std::sync::Mutex<()>>>>,
     pub resync_attempts: std::sync::Mutex<HashMap<i64, u32>>,
     pub node_sync_debounce: std::sync::Mutex<HashMap<i64, u64>>,
+    pub pause_retry_backoff: std::sync::Mutex<HashMap<i64, (u32, Instant)>>,
 }
 
 #[derive(Clone)]
@@ -71,7 +72,8 @@ pub struct AppState {
     pub live_store: Arc<StatusLiveStore>,
     pub nft_sync_locks: Arc<RwLock<HashMap<i64, Arc<Mutex<()>>>>>,
     pub nft_runtime: Arc<NftRuntimeState>,
-    pub draining_unblock_nodes: Arc<std::sync::Mutex<HashSet<i64>>>,
+    pub draining_unblock_locks: Arc<RwLock<HashMap<i64, Arc<Mutex<()>>>>>,
+    pub retrying_pause_nodes: Arc<std::sync::Mutex<HashSet<i64>>>,
     pub latency_cache: Arc<RwLock<HashMap<i64, serde_json::Value>>>,
     pub login_failures: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
     pub rate_limits: RateLimitMap,
@@ -337,7 +339,8 @@ impl AppState {
             live_store,
             nft_sync_locks: Arc::new(RwLock::new(HashMap::new())),
             nft_runtime: Arc::new(NftRuntimeState::default()),
-            draining_unblock_nodes: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            draining_unblock_locks: Arc::new(RwLock::new(HashMap::new())),
+            retrying_pause_nodes: Arc::new(std::sync::Mutex::new(HashSet::new())),
             latency_cache: Arc::new(RwLock::new(HashMap::new())),
             login_failures: Arc::new(Mutex::new(HashMap::new())),
             rate_limits: Arc::new(Mutex::new(HashMap::new())),
@@ -616,6 +619,16 @@ impl AppState {
             return lock;
         }
         let mut g = self.nft_sync_locks.write().await;
+        g.entry(node_id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    pub async fn node_unblock_drain_lock(&self, node_id: i64) -> Arc<Mutex<()>> {
+        if let Some(lock) = self.draining_unblock_locks.read().await.get(&node_id).cloned() {
+            return lock;
+        }
+        let mut g = self.draining_unblock_locks.write().await;
         g.entry(node_id)
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()

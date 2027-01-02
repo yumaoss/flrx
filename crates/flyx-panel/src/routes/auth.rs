@@ -1185,7 +1185,15 @@ pub async fn user_update(
         }
     }
     enforce_user_forward_quota(&state, id).await;
-    let sync_error = access_sync_error(&state).await;
+    let unblock_errs = crate::nft_sync::unblock_open_forwards_for_user(&state, id).await;
+    let mut sync_error = access_sync_error(&state).await;
+    if !unblock_errs.is_empty() {
+        let joined = format!("转发端口解封/入队失败: {}", unblock_errs.join("; "));
+        sync_error = Some(match sync_error {
+            Some(prev) => format!("{prev}; {joined}"),
+            None => joined,
+        });
+    }
     if let Ok(conn) = state.db.get() {
         record_audit(
             &conn,

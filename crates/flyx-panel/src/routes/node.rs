@@ -913,10 +913,45 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
                         affected.insert(nid);
                     }
                     if f_status == 1 {
-                        for (nid, port) in crate::routes::forward::load_agent_forward_ports(&tx, fid) {
+                        match crate::routes::forward::load_agent_forward_ports(&tx, fid) {
+                            Ok(ports) => {
+                                for (nid, port) in ports {
+                                    active_ports_to_unblock.push((fid, nid, port));
+                                }
+                            }
+                            Err(e) => return err_code(-2, e),
+                        }
+                    }
+                }
+            }
+        }
+
+        let switched_to_agent = !new_is_external && old_forward_mode == "external";
+        if switched_to_agent {
+            affected.insert(id);
+            let fids: Vec<i64> = match tx.prepare(
+                "SELECT DISTINCT f.id
+                 FROM forward f
+                 JOIN forward_port fp ON fp.forward_id = f.id
+                 WHERE fp.node_id = ?1 AND f.status = 1",
+            ) {
+                Ok(mut s) => match s.query_map(params![id], |r| r.get::<_, i64>(0)) {
+                    Ok(rows) => match rows.collect::<std::result::Result<Vec<_>, _>>() {
+                        Ok(v) => v,
+                        Err(e) => return err_code(-2, format!("查询节点活跃转发失败: {e}")),
+                    },
+                    Err(e) => return err_code(-2, format!("查询节点活跃转发失败: {e}")),
+                },
+                Err(e) => return err_code(-2, format!("查询节点活跃转发失败: {e}")),
+            };
+            for fid in fids {
+                match crate::routes::forward::load_agent_forward_ports(&tx, fid) {
+                    Ok(ports) => {
+                        for (nid, port) in ports {
                             active_ports_to_unblock.push((fid, nid, port));
                         }
                     }
+                    Err(e) => return err_code(-2, e),
                 }
             }
         }
@@ -1043,6 +1078,7 @@ pub async fn node_update(State(state): State<AppState>, Json(req): Json<Value>) 
         if let Err(e) = crate::nft_sync::unblock_forward_port_or_queue(&state, fid, nid, port).await
         {
             tracing::warn!(forward_id = fid, node_id = nid, port, error = %e, "node update: unblock failed");
+            teardown_warnings.push(format!("转发#{fid}/节点#{nid} 端口#{port} 解封/入队失败: {e}"));
         }
     }
     for nid in nodes_to_sync {
@@ -3663,6 +3699,10 @@ pub async fn node_nftables_reconcile(
     let node_id = i64_field(&req, &["nodeId"], 0);
     match sync_node_nft_forwards(&state, node_id).await {
         Ok(()) => {
+            if let Err(e) = crate::nft_sync::unblock_open_ports_on_node(&state, node_id).await {
+                tracing::warn!(node_id, %e, "reconcile: unblocking desired-open ports failed");
+                return err_msg(format!("已下发 nftables 规则，但解封活跃端口失败: {e}"));
+            }
             if let Err(e) = crate::nft_sync::drain_pending_forward_unblocks(&state, node_id).await {
                 tracing::warn!(node_id, %e, "reconcile: draining pending forward unblocks failed");
                 return err_msg(format!("已下发 nftables 规则，但补发待解封端口失败: {e}"));

@@ -7884,8 +7884,16 @@ mod tests {
             // the AsAgent path is what this exercises.
             return;
         }
-        // Unprivileged test runners have no root daemon socket, so
-        // explicitly opt in to the AsAgent path this test exercises.
+        // Unprivileged test runners should not hit a live host root daemon
+        // socket (which would chown the temp dir and fail with EPERM).
+        struct DisableRootdGuard;
+        impl Drop for DisableRootdGuard {
+            fn drop(&mut self) {
+                crate::root_daemon::set_disable_socket_for_test(false);
+            }
+        }
+        crate::root_daemon::set_disable_socket_for_test(true);
+        let _disable_rootd = DisableRootdGuard;
         std::env::set_var("FLYX_ALLOW_KERNEL_AS_AGENT", "1");
         let data = staged_test_dir("apply");
         let kdir = data.join("kernels").join("xray");

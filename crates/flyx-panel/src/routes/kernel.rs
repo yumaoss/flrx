@@ -6142,7 +6142,10 @@ pub async fn inbound_relay_create(
         }
         let rid = tx.last_insert_rowid();
         let created_ports = if managed == 1 {
-            crate::routes::forward::load_agent_forward_ports(&tx, forward_id)
+            match crate::routes::forward::load_agent_forward_ports(&tx, forward_id) {
+                Ok(v) => v,
+                Err(e) => return err_code(-2, e),
+            }
         } else {
             Vec::new()
         };

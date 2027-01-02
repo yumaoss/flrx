@@ -1294,16 +1294,28 @@ pub(crate) enum ForwardPortBlockDesired {
     /// `tunnel.status == 1`, and owner/`user_tunnel` authorization & quota allow traffic.
     Open,
     /// `(forward_id, node_id, port)` is still in `forward_port`,
-    /// but forward/tunnel is paused/disabled or owner/`user_tunnel` is unauthorized/expired/over-quota.
-    Blocked,
+    /// but the forward itself is paused (`status != 1`, manual or quota pause).
+    /// Pending unblock requests are obsolete and must be cleared.
+    Paused,
+    /// `(forward_id, node_id, port)` is still in `forward_port` with `forward.status == 1`,
+    /// but currently blocked by a reversible policy condition (tunnel disabled/missing,
+    /// user missing/disabled/expired/over-quota, or `user_tunnel` missing/disabled/expired/over-quota).
+    /// Must NOT unblock now, and MUST KEEP pending so recovery unblocks it later.
+    PolicyBlocked,
     /// `(forward_id, node_id, port)` is no longer in `forward_port`
     /// (forward deleted, port changed, or migrated to another node).
     NotOwned,
 }
 
-/// Evaluate whether `(forward_id, node_id, port)` should be open, blocked,
-/// or is no longer owned by `forward_id`. Mirrors `build_node_nft_plan` /
-/// `enforce_user_forward_quota` / `user_reset_flow` semantics.
+impl ForwardPortBlockDesired {
+    pub(crate) fn is_blocked(self) -> bool {
+        matches!(self, Self::Paused | Self::PolicyBlocked)
+    }
+}
+
+/// Evaluate whether `(forward_id, node_id, port)` should be open, paused,
+/// policy-blocked, or is no longer owned by `forward_id`. Mirrors
+/// `build_node_nft_plan` / `enforce_user_forward_quota` / `user_reset_flow` semantics.
 pub(crate) fn forward_port_desired_state(
     conn: &Connection,
     forward_id: i64,
@@ -1401,14 +1413,17 @@ pub(crate) fn forward_port_desired_state(
     else {
         return Ok(ForwardPortBlockDesired::NotOwned);
     };
-    if f_status != 1 || t_exists == 0 || t_status != 1 {
-        return Ok(ForwardPortBlockDesired::Blocked);
+    if f_status != 1 {
+        return Ok(ForwardPortBlockDesired::Paused);
+    }
+    if t_exists == 0 || t_status != 1 {
+        return Ok(ForwardPortBlockDesired::PolicyBlocked);
     }
     if user_id == 0 {
         return Ok(ForwardPortBlockDesired::Open);
     }
     if u_exists == 0 {
-        return Ok(ForwardPortBlockDesired::Blocked);
+        return Ok(ForwardPortBlockDesired::PolicyBlocked);
     }
     if u_role_id == 0 {
         return Ok(ForwardPortBlockDesired::Open);
@@ -1418,7 +1433,7 @@ pub(crate) fn forward_port_desired_state(
         || (u_exp > 0 && u_exp <= now)
         || (u_limit > 0 && u_in.saturating_add(u_out) >= u_limit);
     if user_blocked {
-        return Ok(ForwardPortBlockDesired::Blocked);
+        return Ok(ForwardPortBlockDesired::PolicyBlocked);
     }
     let ut_limit = crate::routes::helpers::compute_flow_limit_bytes(ut_flow_gb, ut_flow_mib);
     let tunnel_blocked = ut_exists == 0
@@ -1426,7 +1441,7 @@ pub(crate) fn forward_port_desired_state(
         || (ut_exp > 0 && ut_exp <= now)
         || (ut_limit > 0 && ut_in.saturating_add(ut_out) >= ut_limit);
     if tunnel_blocked {
-        return Ok(ForwardPortBlockDesired::Blocked);
+        return Ok(ForwardPortBlockDesired::PolicyBlocked);
     }
     Ok(ForwardPortBlockDesired::Open)
 }
@@ -1478,6 +1493,13 @@ fn forward_owns_port_now(
 /// forward is open and authorized; if the DB cannot be read during an
 /// unblock, the port is left (or put back) blocked. Failures are returned
 /// to the caller; terminal non-convergence leaves an owned port blocked.
+enum ReconcileOutcome {
+    ConvergedOpen,
+    ConvergedBlockedClearPending,
+    ConvergedBlockedKeepPending,
+    ClearedNotOwned,
+}
+
 pub async fn reconcile_forward_port_block(
     state: &AppState,
     forward_id: i64,
@@ -1485,6 +1507,18 @@ pub async fn reconcile_forward_port_block(
     port: u16,
     initial_unblock: bool,
 ) -> Result<()> {
+    let _ = reconcile_forward_port_block_outcome(state, forward_id, node_id, port, initial_unblock)
+        .await?;
+    Ok(())
+}
+
+async fn reconcile_forward_port_block_outcome(
+    state: &AppState,
+    forward_id: i64,
+    node_id: i64,
+    port: u16,
+    initial_unblock: bool,
+) -> Result<ReconcileOutcome> {
     let check_state = |state: &AppState| -> Option<ForwardPortBlockDesired> {
         let conn = state.db.get().ok()?;
         let now = Utc::now().timestamp_millis();
@@ -1499,17 +1533,22 @@ pub async fn reconcile_forward_port_block(
     match check_state(state) {
         Some(ForwardPortBlockDesired::NotOwned) => {
             clear_pending_forward_unblock(state, forward_id, node_id, port);
-            return Ok(());
+            return Ok(ReconcileOutcome::ClearedNotOwned);
         }
         Some(ForwardPortBlockDesired::Open) => {
             if !unblock {
-                return Ok(());
+                return Ok(ReconcileOutcome::ConvergedOpen);
             }
         }
-        Some(ForwardPortBlockDesired::Blocked) => {
+        Some(ForwardPortBlockDesired::Paused) => {
             if unblock {
                 clear_pending_forward_unblock(state, forward_id, node_id, port);
-                return Ok(());
+                return Ok(ReconcileOutcome::ConvergedBlockedClearPending);
+            }
+        }
+        Some(ForwardPortBlockDesired::PolicyBlocked) => {
+            if unblock {
+                return Ok(ReconcileOutcome::ConvergedBlockedKeepPending);
             }
         }
         None => {
@@ -1524,14 +1563,20 @@ pub async fn reconcile_forward_port_block(
         match check_state(state) {
             Some(ForwardPortBlockDesired::Open) => {
                 if unblock {
-                    return Ok(());
+                    return Ok(ReconcileOutcome::ConvergedOpen);
                 }
                 unblock = true;
             }
-            Some(ForwardPortBlockDesired::Blocked) => {
+            Some(ForwardPortBlockDesired::Paused) => {
                 if !unblock {
                     clear_pending_forward_unblock(state, forward_id, node_id, port);
-                    return Ok(());
+                    return Ok(ReconcileOutcome::ConvergedBlockedClearPending);
+                }
+                unblock = false;
+            }
+            Some(ForwardPortBlockDesired::PolicyBlocked) => {
+                if !unblock {
+                    return Ok(ReconcileOutcome::ConvergedBlockedKeepPending);
                 }
                 unblock = false;
             }
@@ -1539,9 +1584,9 @@ pub async fn reconcile_forward_port_block(
                 clear_pending_forward_unblock(state, forward_id, node_id, port);
                 let owner_state = check_current_owner(state);
                 match (unblock, owner_state) {
-                    (true, Some(Some((_, ForwardPortBlockDesired::Blocked)))) => {
+                    (true, Some(Some((_, d)))) if d.is_blocked() => {
                         set_forward_port_blocked(state, node_id, port, true).await?;
-                        return Ok(());
+                        return Ok(ReconcileOutcome::ClearedNotOwned);
                     }
                     (false, Some(Some((new_fid, ForwardPortBlockDesired::Open)))) => {
                         if let Err(e) = set_forward_port_blocked(state, node_id, port, false).await
@@ -1549,7 +1594,7 @@ pub async fn reconcile_forward_port_block(
                             let _ = queue_forward_port_unblock(state, new_fid, node_id, port);
                             return Err(e);
                         }
-                        return Ok(());
+                        return Ok(ReconcileOutcome::ClearedNotOwned);
                     }
                     (true, None) => {
                         if let Err(e) = set_forward_port_blocked(state, node_id, port, true).await {
@@ -1563,7 +1608,7 @@ pub async fn reconcile_forward_port_block(
                         }
                         bail!("转发端口归属变更且新归属不可读，已恢复端口阻断");
                     }
-                    _ => return Ok(()),
+                    _ => return Ok(ReconcileOutcome::ClearedNotOwned),
                 }
             }
             None => {
@@ -1579,13 +1624,20 @@ pub async fn reconcile_forward_port_block(
                     }
                     bail!("转发状态复检失败，已恢复端口阻断");
                 }
-                return Ok(());
+                return Ok(ReconcileOutcome::ConvergedBlockedKeepPending);
             }
         }
     }
     // Concurrent state changes kept overtaking the command: fail closed
-    // unless the port is no longer owned by this forward.
-    if check_state(state) != Some(ForwardPortBlockDesired::NotOwned) {
+    // unless the port is now unowned or owned by an Open forward.
+    let should_block = match check_state(state) {
+        Some(ForwardPortBlockDesired::NotOwned) => match check_current_owner(state) {
+            Some(Some((_, ForwardPortBlockDesired::Open))) | Some(None) => false,
+            _ => true,
+        },
+        _ => true,
+    };
+    if should_block {
         let _ = set_forward_port_blocked(state, node_id, port, true).await;
     }
     bail!("转发端口阻断状态未能与数据库收敛")
@@ -1664,8 +1716,15 @@ pub async fn unblock_forward_port_or_queue(
         let conn = state.db.get()?;
         let now = Utc::now().timestamp_millis();
         match forward_port_desired_state(&conn, forward_id, node_id, port, now)? {
-            ForwardPortBlockDesired::NotOwned | ForwardPortBlockDesired::Blocked => {
+            ForwardPortBlockDesired::NotOwned | ForwardPortBlockDesired::Paused => {
                 clear_pending_forward_unblock(state, forward_id, node_id, port);
+                return Ok(());
+            }
+            ForwardPortBlockDesired::PolicyBlocked => {
+                // Keep/persist pending so lifting the policy condition
+                // (monthly reset, quota raise, grant restore, tunnel enable)
+                // converges via drain or recovery without unblocking now.
+                queue_forward_port_unblock(state, forward_id, node_id, port)?;
                 return Ok(());
             }
             ForwardPortBlockDesired::Open => {}
@@ -1675,8 +1734,16 @@ pub async fn unblock_forward_port_or_queue(
         queue_forward_port_unblock(state, forward_id, node_id, port)?;
         return Ok(());
     }
-    match reconcile_forward_port_block(state, forward_id, node_id, port, true).await {
-        Ok(()) => {
+    match reconcile_forward_port_block_outcome(state, forward_id, node_id, port, true).await {
+        Ok(ReconcileOutcome::ConvergedBlockedKeepPending) => {
+            let _ = queue_forward_port_unblock(state, forward_id, node_id, port);
+            Ok(())
+        }
+        Ok(
+            ReconcileOutcome::ConvergedOpen
+            | ReconcileOutcome::ConvergedBlockedClearPending
+            | ReconcileOutcome::ClearedNotOwned,
+        ) => {
             clear_pending_forward_unblock(state, forward_id, node_id, port);
             Ok(())
         }
@@ -1685,7 +1752,7 @@ pub async fn unblock_forward_port_or_queue(
                 let now = Utc::now().timestamp_millis();
                 if matches!(
                     forward_port_desired_state(&conn, forward_id, node_id, port, now),
-                    Ok(ForwardPortBlockDesired::Blocked | ForwardPortBlockDesired::NotOwned)
+                    Ok(ForwardPortBlockDesired::Paused | ForwardPortBlockDesired::NotOwned)
                 ) {
                     clear_pending_forward_unblock(state, forward_id, node_id, port);
                     return Ok(());
@@ -1702,18 +1769,39 @@ pub async fn unblock_forward_port_or_queue(
 /// Replay durable port-unblock requests for one (re)connected node.
 /// Re-checks live port ownership, forward/tunnel status, and quota/auth
 /// before every command so a stale/reused/paused/unauthorized forward is
-/// never opened. Single-flight per node.
+/// never opened. Serializes per node on an async mutex so explicit callers
+/// wait for completion instead of returning a false `Ok`.
 pub async fn drain_pending_forward_unblocks(state: &AppState, node_id: i64) -> Result<()> {
+    drain_pending_forward_unblocks_inner(state, node_id, true).await
+}
+
+async fn drain_pending_forward_unblocks_inner(
+    state: &AppState,
+    node_id: i64,
+    wait_for_lock: bool,
+) -> Result<()> {
     if !state.ws.is_node_online(node_id).await {
         return Ok(());
     }
-    let Some(_drain_guard) =
-        ActiveIdGuard::try_acquire(state.draining_unblock_nodes.clone(), node_id)
-    else {
-        return Ok(());
+    let lock = state.node_unblock_drain_lock(node_id).await;
+    let _drain_guard = if wait_for_lock {
+        lock.lock().await
+    } else {
+        match lock.try_lock() {
+            Ok(g) => g,
+            Err(_) => return Ok(()),
+        }
     };
     let pending: Vec<(i64, u16)> = {
         let conn = state.db.get()?;
+        // Purge corrupt/illegal rows so they never spin forever.
+        if let Err(e) = conn.execute(
+            "DELETE FROM forward_unblock_pending
+             WHERE node_id = ?1 AND (forward_id <= 0 OR port <= 0 OR port > 65535)",
+            params![node_id],
+        ) {
+            warn!(node_id, %e, "failed to purge malformed pending unblock rows");
+        }
         let mut stmt = conn.prepare(
             "SELECT forward_id, port FROM forward_unblock_pending
              WHERE node_id = ?1 ORDER BY created_time ASC, forward_id ASC, port ASC",
@@ -1722,7 +1810,7 @@ pub async fn drain_pending_forward_unblocks(state: &AppState, node_id: i64) -> R
             Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
         })?;
         rows.flatten()
-            .filter(|(_, port)| *port > 0 && *port <= 65535)
+            .filter(|(fid, port)| *fid > 0 && *port > 0 && *port <= 65535)
             .map(|(forward_id, port)| (forward_id, port as u16))
             .collect()
     };
@@ -1747,16 +1835,27 @@ pub async fn drain_pending_forward_unblocks(state: &AppState, node_id: i64) -> R
             }
         };
         match desired {
-            ForwardPortBlockDesired::NotOwned | ForwardPortBlockDesired::Blocked => {
-                // Forward deleted, port changed/reassigned, paused, or
-                // owner/tunnel unauthorized/over-quota: drop request.
+            ForwardPortBlockDesired::NotOwned | ForwardPortBlockDesired::Paused => {
+                // Forward deleted, port changed/reassigned, or paused:
+                // drop the obsolete request.
                 clear_pending_forward_unblock(state, forward_id, node_id, port);
+                continue;
+            }
+            ForwardPortBlockDesired::PolicyBlocked => {
+                // Reversible policy block (tunnel disabled, user/grant
+                // expired/disabled/over-quota): do not unblock now, keep
+                // pending so lifting the policy allows recovery to drain.
                 continue;
             }
             ForwardPortBlockDesired::Open => {}
         }
-        match reconcile_forward_port_block(state, forward_id, node_id, port, true).await {
-            Ok(()) => clear_pending_forward_unblock(state, forward_id, node_id, port),
+        match reconcile_forward_port_block_outcome(state, forward_id, node_id, port, true).await {
+            Ok(ReconcileOutcome::ConvergedBlockedKeepPending) => {}
+            Ok(
+                ReconcileOutcome::ConvergedOpen
+                | ReconcileOutcome::ConvergedBlockedClearPending
+                | ReconcileOutcome::ClearedNotOwned,
+            ) => clear_pending_forward_unblock(state, forward_id, node_id, port),
             Err(e) => warn!(
                 forward_id,
                 node_id,
@@ -1773,28 +1872,153 @@ pub async fn drain_pending_forward_unblocks(state: &AppState, node_id: i64) -> R
 /// through a transient command failure (reconnect also replays them).
 pub async fn drain_all_pending_forward_unblocks(state: &AppState) {
     let nodes: Vec<i64> = match state.db.get() {
-        Ok(conn) => conn
-            .prepare("SELECT DISTINCT node_id FROM forward_unblock_pending")
-            .ok()
-            .and_then(|mut stmt| {
-                stmt.query_map([], |r| r.get::<_, i64>(0))
-                    .ok()
-                    .map(|rows| rows.flatten().collect())
-            })
-            .unwrap_or_default(),
+        Ok(conn) => {
+            if let Err(e) = conn.execute(
+                "DELETE FROM forward_unblock_pending
+                 WHERE node_id <= 0 OR forward_id <= 0 OR port <= 0 OR port > 65535",
+                [],
+            ) {
+                warn!(%e, "failed to purge global malformed pending unblock rows");
+            }
+            conn.prepare("SELECT DISTINCT node_id FROM forward_unblock_pending")
+                .ok()
+                .and_then(|mut stmt| {
+                    stmt.query_map([], |r| r.get::<_, i64>(0))
+                        .ok()
+                        .map(|rows| rows.flatten().collect())
+                })
+                .unwrap_or_default()
+        }
         Err(_) => return,
     };
     for node_id in nodes {
         if state.ws.is_node_online(node_id).await {
-            if let Err(e) = drain_pending_forward_unblocks(state, node_id).await {
+            if let Err(e) = drain_pending_forward_unblocks_inner(state, node_id, false).await {
                 warn!(node_id, %e, "draining pending forward unblocks failed");
             }
         }
     }
 }
 
+/// Unblock-or-queue every currently desired-`Open` agent forward port
+/// belonging to `user_id`, then resync online affected nodes. Never
+/// touches paused forwards (`forward.status != 1`).
+pub async fn unblock_open_forwards_for_user(state: &AppState, user_id: i64) -> Vec<String> {
+    let now = Utc::now().timestamp_millis();
+    let open_ports: Vec<(i64, i64, u16)> = {
+        let Ok(conn) = state.db.get() else {
+            return vec!["数据库不可用，无法查询待解封转发".to_string()];
+        };
+        let rows: Vec<(i64, i64, i64)> = match conn.prepare(
+            "SELECT f.id, fp.node_id, fp.port
+             FROM forward f
+             JOIN forward_port fp ON fp.forward_id = f.id
+             JOIN node n ON n.id = fp.node_id
+             WHERE f.user_id = ?1
+               AND f.status = 1
+               AND COALESCE(n.forward_mode, 'agent') != 'external'
+             ORDER BY f.id ASC, fp.hop_index ASC",
+        ) {
+            Ok(mut stmt) => stmt
+                .query_map(params![user_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .ok()
+                .map(|it| it.flatten().collect())
+                .unwrap_or_default(),
+            Err(e) => return vec![format!("查询待解封转发失败: {e}")],
+        };
+        let mut out = Vec::new();
+        for (fid, nid, p) in rows {
+            if nid > 0 && p > 0 && p <= 65535 {
+                let port = p as u16;
+                if matches!(
+                    forward_port_desired_state(&conn, fid, nid, port, now),
+                    Ok(ForwardPortBlockDesired::Open)
+                ) {
+                    out.push((fid, nid, port));
+                }
+            }
+        }
+        out
+    };
+    let mut errs = Vec::new();
+    let mut nodes = HashSet::new();
+    for (fid, nid, port) in open_ports {
+        nodes.insert(nid);
+        if let Err(e) = unblock_forward_port_or_queue(state, fid, nid, port).await {
+            errs.push(format!("转发#{fid}/节点#{nid}: {e}"));
+        }
+    }
+    for nid in nodes {
+        if state.ws.is_node_online(nid).await {
+            if let Err(e) = sync_node_nft_forwards(state, nid).await {
+                warn!(node_id = nid, user_id, %e, "resync after user unblock recovery failed");
+            }
+        }
+    }
+    errs
+}
+
+/// Unblock-or-queue every currently desired-`Open` port on `node_id`
+/// (e.g. after manual reconcile, batch redeploy, or `external -> agent`).
+/// Never touches paused forwards (`forward.status != 1`).
+pub async fn unblock_open_ports_on_node(state: &AppState, node_id: i64) -> Result<()> {
+    let now = Utc::now().timestamp_millis();
+    let open_ports: Vec<(i64, u16)> = {
+        let conn = state.db.get()?;
+        let is_agent: bool = conn
+            .query_row(
+                "SELECT COALESCE(forward_mode, 'agent') != 'external' FROM node WHERE id = ?1",
+                params![node_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or(0)
+            != 0;
+        if !is_agent {
+            return Ok(());
+        }
+        let mut stmt = conn.prepare(
+            "SELECT f.id, fp.port
+             FROM forward f
+             JOIN forward_port fp ON fp.forward_id = f.id
+             WHERE fp.node_id = ?1 AND f.status = 1
+             ORDER BY f.id ASC, fp.hop_index ASC",
+        )?;
+        let rows: Vec<(i64, i64)> = stmt
+            .query_map(params![node_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut out = Vec::new();
+        for (fid, p) in rows {
+            if p > 0 && p <= 65535 {
+                let port = p as u16;
+                if matches!(
+                    forward_port_desired_state(&conn, fid, node_id, port, now),
+                    Ok(ForwardPortBlockDesired::Open)
+                ) {
+                    out.push((fid, port));
+                }
+            }
+        }
+        out
+    };
+    let mut errs = Vec::new();
+    for (fid, port) in open_ports {
+        if let Err(e) = unblock_forward_port_or_queue(state, fid, node_id, port).await {
+            errs.push(format!("转发#{fid}: {e}"));
+        }
+    }
+    if !errs.is_empty() {
+        bail!("{}", errs.join("; "));
+    }
+    Ok(())
+}
+
 /// Retry durable pause syncs marked `pause_pending` in `nft_rule_binding`
 /// when a single/batch pause could not immediately apply its paused plan.
+/// Uses its own guard (`retrying_pause_nodes`) so reconnect `on_online`
+/// is never skipped, plus exponential backoff per node.
 pub async fn retry_pending_forward_pauses(state: &AppState) {
     let nodes: Vec<i64> = match state.db.get() {
         Ok(conn) => conn
@@ -1820,12 +2044,41 @@ pub async fn retry_pending_forward_pauses(state: &AppState) {
         if !state.ws.is_node_online(node_id).await {
             continue;
         }
-        let Some(_sync_guard) = ActiveIdGuard::try_acquire(state.syncing_nodes.clone(), node_id)
+        let due = state
+            .nft_runtime
+            .pause_retry_backoff
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&node_id).map(|(_, next)| std::time::Instant::now() >= *next))
+            .unwrap_or(true);
+        if !due {
+            continue;
+        }
+        let Some(_retry_guard) =
+            ActiveIdGuard::try_acquire(state.retrying_pause_nodes.clone(), node_id)
         else {
             continue;
         };
-        if let Err(e) = sync_node_nft_forwards(state, node_id).await {
-            warn!(node_id, %e, "retrying pending forward pause sync failed");
+        match sync_node_nft_forwards(state, node_id).await {
+            Ok(()) => {
+                if let Ok(mut map) = state.nft_runtime.pause_retry_backoff.lock() {
+                    map.remove(&node_id);
+                }
+            }
+            Err(e) => {
+                let delay = if let Ok(mut map) = state.nft_runtime.pause_retry_backoff.lock() {
+                    let entry = map
+                        .entry(node_id)
+                        .or_insert((0, std::time::Instant::now()));
+                    entry.0 = entry.0.saturating_add(1);
+                    let secs = (30u64 << (entry.0 - 1).min(4)).min(300);
+                    entry.1 = std::time::Instant::now() + Duration::from_secs(secs);
+                    secs
+                } else {
+                    30
+                };
+                warn!(node_id, delay_secs = delay, %e, "retrying pending forward pause sync failed");
+            }
         }
     }
 }
@@ -2617,30 +2870,49 @@ pub async fn enforce_user_forward_quota(state: &AppState, user_id: i64) {
         return;
     }
 
+    let mut paused_in_round: HashMap<i64, i64> = HashMap::new();
     for (fid, nid, port, f_status) in to_pause {
         let mut paused_at = 0i64;
         if f_status == 1 {
-            // Pause in DB first so any sync that acquires the node lock
-            // after us builds a paused plan. The blocked-state check and
-            // status update run in one Immediate transaction so a flow
-            // reset committed after our snapshot wins; guard on status=1
-            // so a concurrent resume is not silently clobbered.
-            let pause_now = Utc::now().timestamp_millis();
-            match state.db.get() {
-                Ok(mut c) => {
-                    match pause_forward_if_still_blocked(&mut c, user_id, fid, nid, port, pause_now)
-                    {
-                        Ok(true) => paused_at = pause_now,
-                        Ok(false) => continue,
-                        Err(err) => {
-                            warn!(forward_id = fid, %err, "failed to pause forward on quota enforcement");
-                            continue;
+            if let Some(&prev_ts) = paused_in_round.get(&fid) {
+                // Multi-hop forward already paused earlier in this round:
+                // block the remaining hops in the same round instead of
+                // leaving them reachable until the next enforce tick.
+                let check_now = Utc::now().timestamp_millis();
+                let still_paused = state.db.get().ok().is_some_and(|mut c| {
+                    paused_forward_still_blocked(&mut c, user_id, fid, nid, port, check_now)
+                });
+                if !still_paused {
+                    continue;
+                }
+                paused_at = prev_ts;
+            } else {
+                // Pause in DB first so any sync that acquires the node lock
+                // after us builds a paused plan. The blocked-state check and
+                // status update run in one Immediate transaction so a flow
+                // reset committed after our snapshot wins; guard on status=1
+                // so a concurrent resume is not silently clobbered.
+                let pause_now = Utc::now().timestamp_millis();
+                match state.db.get() {
+                    Ok(mut c) => {
+                        match pause_forward_if_still_blocked(
+                            &mut c, user_id, fid, nid, port, pause_now,
+                        ) {
+                            Ok(true) => {
+                                paused_at = pause_now;
+                                paused_in_round.insert(fid, pause_now);
+                            }
+                            Ok(false) => continue,
+                            Err(err) => {
+                                warn!(forward_id = fid, %err, "failed to pause forward on quota enforcement");
+                                continue;
+                            }
                         }
                     }
-                }
-                Err(err) => {
-                    warn!(forward_id = fid, %err, "db unavailable on quota enforcement");
-                    continue;
+                    Err(err) => {
+                        warn!(forward_id = fid, %err, "db unavailable on quota enforcement");
+                        continue;
+                    }
                 }
             }
         } else {
@@ -4011,7 +4283,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn drain_skips_and_clears_unauthorized_or_over_quota_pending() {
+    async fn drain_keeps_policy_blocked_pending_and_clears_paused_or_not_owned() {
         let node_id = 990_402;
         let state = sync_test_state(node_id);
         let now = Utc::now().timestamp_millis();
@@ -4019,7 +4291,7 @@ mod tests {
             let conn = state.db.get().unwrap();
             conn.execute(
                 "INSERT INTO tunnel (id, name, type, created_time, updated_time, status, flow)
-                 VALUES (1, 't', 1, 0, 0, 1, 1)",
+                 VALUES (1, 't', 1, 0, 0, 1, 1), (2, 't-off', 1, 0, 0, 0, 1)",
                 [],
             )
             .unwrap();
@@ -4028,25 +4300,36 @@ mod tests {
                  VALUES (10, 'over', 'x', 1, 0, 1, 2000000, 0, 0, 0, 1),
                         (11, 'exp', 'x', 1, 0, 0, 0, 0, ?1, 0, 1),
                         (12, 'nogrant', 'x', 1, 0, 0, 0, 0, 0, 0, 1),
-                        (13, 'disabled', 'x', 1, 0, 0, 0, 0, 0, 0, 0)",
+                        (13, 'disabled', 'x', 1, 0, 0, 0, 0, 0, 0, 0),
+                        (14, 'paused-user', 'x', 1, 0, 0, 0, 0, 0, 0, 1)",
                 params![now - 10_000],
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO user_tunnel (user_id, tunnel_id, status) VALUES (10, 1, 1), (11, 1, 1), (13, 1, 1)",
+                "INSERT INTO user_tunnel (user_id, tunnel_id, status)
+                 VALUES (10, 1, 1), (11, 1, 1), (13, 1, 1), (14, 1, 1), (14, 2, 1)",
                 [],
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO forward (id, user_id, user_name, name, tunnel_id, remote_addr, created_time, updated_time, status)
-                 VALUES (100, 10, 'over', 'f100', 1, '198.51.100.1:443', 0, 0, 1),
-                        (101, 11, 'exp', 'f101', 1, '198.51.100.1:443', 0, 0, 1),
-                        (102, 12, 'nogrant', 'f102', 1, '198.51.100.1:443', 0, 0, 1),
-                        (103, 13, 'disabled', 'f103', 1, '198.51.100.1:443', 0, 0, 1)",
+                "INSERT INTO forward (id, user_id, user_name, name, tunnel_id, remote_addr, created_time, updated_time, status, paused_reason)
+                 VALUES (100, 10, 'over', 'f100', 1, '198.51.100.1:443', 0, 0, 1, ''),
+                        (101, 11, 'exp', 'f101', 1, '198.51.100.1:443', 0, 0, 1, ''),
+                        (102, 12, 'nogrant', 'f102', 1, '198.51.100.1:443', 0, 0, 1, ''),
+                        (103, 13, 'disabled', 'f103', 1, '198.51.100.1:443', 0, 0, 1, ''),
+                        (104, 14, 'paused-user', 'f104', 2, '198.51.100.1:443', 0, 0, 1, ''),
+                        (105, 14, 'paused-user', 'f105', 1, '198.51.100.1:443', 0, 0, 0, 'manual')",
                 [],
             )
             .unwrap();
-            for (fid, port) in [(100, 22000), (101, 22001), (102, 22002), (103, 22003)] {
+            for (fid, port) in [
+                (100, 22000),
+                (101, 22001),
+                (102, 22002),
+                (103, 22003),
+                (104, 22004),
+                (105, 22005),
+            ] {
                 conn.execute(
                     "INSERT INTO forward_port (forward_id, node_id, port, hop_index, target_addr)
                      VALUES (?1, ?2, ?3, 0, '')",
@@ -4060,13 +4343,30 @@ mod tests {
                 )
                 .unwrap();
             }
-            for (fid, port) in [(100, 22000u16), (101, 22001), (102, 22002), (103, 22003)] {
+            // Illegal port row must be purged by drain.
+            conn.execute(
+                "INSERT INTO forward_unblock_pending (forward_id, node_id, port, created_time)
+                 VALUES (100, ?1, 0, 0)",
+                params![node_id],
+            )
+            .unwrap();
+            for (fid, port) in [
+                (100, 22000u16),
+                (101, 22001),
+                (102, 22002),
+                (103, 22003),
+                (104, 22004),
+            ] {
                 assert_eq!(
                     forward_port_desired_state(&conn, fid, node_id, port, now).unwrap(),
-                    ForwardPortBlockDesired::Blocked,
-                    "forward {fid} must be blocked"
+                    ForwardPortBlockDesired::PolicyBlocked,
+                    "forward {fid} must be PolicyBlocked"
                 );
             }
+            assert_eq!(
+                forward_port_desired_state(&conn, 105, node_id, 22005, now).unwrap(),
+                ForwardPortBlockDesired::Paused
+            );
             assert_eq!(
                 forward_port_desired_state(&conn, 100, node_id, 29999, now).unwrap(),
                 ForwardPortBlockDesired::NotOwned
@@ -4076,18 +4376,114 @@ mod tests {
         drain_pending_forward_unblocks(&state, node_id)
             .await
             .unwrap();
-        assert!(rx.try_recv().is_err(), "drain must not send unblock for blocked/unauthorized forwards");
-        let left: i64 = state
+        assert!(
+            rx.try_recv().is_err(),
+            "drain must not send unblock for blocked/paused/unauthorized forwards"
+        );
+        let kept: Vec<i64> = {
+            let conn = state.db.get().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT forward_id FROM forward_unblock_pending WHERE node_id = ?1 ORDER BY forward_id")
+                .unwrap();
+            let rows: Vec<i64> = stmt.query_map(params![node_id], |r| r.get(0)).unwrap().flatten().collect();
+            rows
+        };
+        assert_eq!(
+            kept,
+            vec![100, 101, 102, 103, 104],
+            "PolicyBlocked rows must survive drain; Paused(105) and illegal port must be removed"
+        );
+
+        // Once policy lifts for f100 (quota reset), next drain unblocks and clears it.
+        state
+            .db
+            .get()
+            .unwrap()
+            .execute("UPDATE \"user\" SET in_flow = 0 WHERE id = 10", [])
+            .unwrap();
+        let st = state.clone();
+        let task = tokio::spawn(async move { drain_pending_forward_unblocks(&st, node_id).await });
+        let _msg = rx.recv().await.expect("unblock dispatched for recovered f100");
+        answer_command(&state, node_id, true, "").await;
+        task.await.unwrap().unwrap();
+        let left_100: i64 = state
             .db
             .get()
             .unwrap()
             .query_row(
-                "SELECT COUNT(*) FROM forward_unblock_pending WHERE node_id = ?1",
-                params![node_id],
+                "SELECT COUNT(*) FROM forward_unblock_pending WHERE forward_id = 100",
+                [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(left, 0);
+        assert_eq!(left_100, 0);
+    }
+
+    #[tokio::test]
+    async fn enforce_multihop_blocks_all_hops_in_first_round() {
+        let node1 = 990_406;
+        let node2 = 990_407;
+        let state = sync_test_state(node1);
+        {
+            let conn = state.db.get().unwrap();
+            conn.execute(
+                "INSERT INTO node (id, name, secret, server_ip, created_time)
+                 VALUES (?1, 'n2', 'secret-n2', '192.0.2.2', 0)",
+                params![node2],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tunnel (id, name, type, created_time, updated_time, status, flow)
+                 VALUES (1, 'mh', 2, 0, 0, 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO \"user\" (id, user, pwd, role_id, flow, flow_mib, in_flow, out_flow, created_time, status)
+                 VALUES (77, 'u', 'x', 1, 0, 1, 2000000, 0, 0, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO user_tunnel (user_id, tunnel_id, status) VALUES (77, 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO forward (id, user_id, user_name, name, tunnel_id, remote_addr, created_time, updated_time, status)
+                 VALUES (777, 77, 'u', 'f', 1, '198.51.100.1:443', 0, 0, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO forward_port (forward_id, node_id, port, hop_index, target_addr)
+                 VALUES (777, ?1, 26001, 0, '192.0.2.2:26002'), (777, ?2, 26002, 1, '')",
+                params![node1, node2],
+            )
+            .unwrap();
+        }
+        let mut rx1 = state.ws.insert_test_session(node1, "secret-nft-sync").await;
+        let mut rx2 = state.ws.insert_test_session(node2, "secret-n2").await;
+        let st = state.clone();
+        let task = tokio::spawn(async move {
+            enforce_user_forward_quota(&st, 77).await;
+        });
+        let _ = rx1.recv().await.expect("hop 0 block sent");
+        answer_command(&state, node1, true, "").await;
+        let _ = rx2.recv().await.expect("hop 1 block sent in SAME enforce round");
+        answer_command(&state, node2, true, "").await;
+        task.await.unwrap();
+        let blocked_cnt: i64 = state
+            .db
+            .get()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM nft_rule_binding WHERE forward_id = 777 AND status = 'blocked'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(blocked_cnt, 2, "both hops must be confirmed blocked in first round");
     }
 
     #[tokio::test]

@@ -6267,7 +6267,10 @@ async fn backup_roundtrip_forward_unblock_pending_and_prunes_stale() {
     )
     .await;
     assert_eq!(imported["code"], 0, "{imported}");
-    assert_eq!(imported["data"]["forwardUnblockPendingImported"], 3);
+    assert_eq!(
+        imported["data"]["forwardUnblockPendingImported"], 1,
+        "only the surviving active agent pending row should be counted as imported"
+    );
 
     let rows: Vec<(i64, i64, i64)> = {
         let conn = pool.get().unwrap();
@@ -6282,6 +6285,514 @@ async fn backup_roundtrip_forward_unblock_pending_and_prunes_stale() {
         rows
     };
     assert_eq!(rows, vec![(f_open, nid, 30081)], "only active matching pending survives (paused {f_paused} and stale port pruned)");
+
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn policy_blocked_pending_survives_drain_and_unblocks_on_tunnel_reenable_and_quota_recovery() {
+    let (host, client, shutdown_tx, pool) = spawn_test_server_with_pool().await;
+    let admin_tok = login_token(&client, &host, "admin_user", "admin_user").await;
+
+    let node = api_post(
+        &client,
+        &host,
+        "/api/v1/node/create",
+        Some(&admin_tok),
+        json!({"name": "pb-node", "serverIp": "203.0.113.141", "port": "30200-30220"}),
+    )
+    .await;
+    assert_eq!(node["code"], 0, "{node}");
+    let nid = node["data"]["id"].as_i64().unwrap();
+    let nodes = api_post(&client, &host, "/api/v1/node/list", Some(&admin_tok), json!({})).await;
+    let secret = nodes["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == nid)
+        .unwrap()["secret"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let t1 = api_post(
+        &client,
+        &host,
+        "/api/v1/tunnel/create",
+        Some(&admin_tok),
+        json!({"name": "pb-t1", "type": 1, "flow": 1, "inNodeId": [{"nodeId": nid}]}),
+    )
+    .await["data"]["id"]
+        .as_i64()
+        .unwrap();
+    let t2 = api_post(
+        &client,
+        &host,
+        "/api/v1/tunnel/create",
+        Some(&admin_tok),
+        json!({"name": "pb-t2", "type": 1, "flow": 1, "inNodeId": [{"nodeId": nid}]}),
+    )
+    .await["data"]["id"]
+        .as_i64()
+        .unwrap();
+
+    assert_eq!(
+        api_post(
+            &client,
+            &host,
+            "/api/v1/user/create",
+            Some(&admin_tok),
+            json!({"user": "pbuser", "pwd": "pb_user_password", "flow": 0, "flowMiB": 0, "num": 10}),
+        )
+        .await["code"],
+        0
+    );
+    let users = api_post(&client, &host, "/api/v1/user/list", Some(&admin_tok), json!({})).await;
+    let uid = users["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["user"] == "pbuser")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        api_post(
+            &client,
+            &host,
+            "/api/v1/tunnel/user/batch-assign",
+            Some(&admin_tok),
+            json!({"userId": uid, "tunnels": [{"tunnelId": t1}, {"tunnelId": t2}]}),
+        )
+        .await["code"],
+        0
+    );
+    let user_tok = login_token(&client, &host, "pbuser", "pb_user_password").await;
+
+    // Create forwards while node is offline (all queue pending unblocks).
+    for (name, tid, port, tok) in [
+        ("pb-f-tunnel", t2, 30201, &admin_tok),
+        ("pb-f-quota", t1, 30202, &user_tok),
+        ("pb-f-grant", t1, 30203, &user_tok),
+        ("pb-f-manual", t1, 30204, &user_tok),
+    ] {
+        let res = api_post(
+            &client,
+            &host,
+            "/api/v1/forward/create",
+            Some(tok),
+            json!({"name": name, "tunnelId": tid, "inPort": port, "remoteAddr": "198.51.100.61:443"}),
+        )
+        .await;
+        assert_eq!(res["code"], 0, "{res}");
+    }
+    let fid_of = |name: &str| -> i64 {
+        pool.get()
+            .unwrap()
+            .query_row("SELECT id FROM forward WHERE name = ?1", rusqlite::params![name], |r| r.get(0))
+            .unwrap()
+    };
+    let f_tunnel = fid_of("pb-f-tunnel");
+    let f_quota = fid_of("pb-f-quota");
+    let f_grant = fid_of("pb-f-grant");
+    let f_manual = fid_of("pb-f-manual");
+    let pending_of = |fid: i64| -> i64 {
+        pool.get()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM forward_unblock_pending WHERE forward_id = ?1 AND node_id = ?2",
+                rusqlite::params![fid, nid],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+
+    // Disable tunnel t2 (status-only), make pbuser over quota, and manually pause f_manual.
+    {
+        let conn = pool.get().unwrap();
+        conn.execute("UPDATE tunnel SET status = 0 WHERE id = ?1", rusqlite::params![t2])
+            .unwrap();
+        conn.execute(
+            "UPDATE \"user\" SET flow = 0, flow_mib = 1, in_flow = 2000000, out_flow = 0 WHERE id = ?1",
+            rusqlite::params![uid],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE forward SET status = 0, paused_reason = 'manual' WHERE id = ?1",
+            rusqlite::params![f_manual],
+        )
+        .unwrap();
+    }
+
+    // Reconnect: drain runs; f_manual pending must be cleared, while PolicyBlocked rows survive.
+    let agent = connect_mock_agent(&host, &secret).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if pending_of(f_manual) == 0 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "manual-paused pending was not cleared on drain");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert_eq!(pending_of(f_tunnel), 1, "tunnel-disabled pending must survive drain");
+    assert_eq!(pending_of(f_quota), 1, "over-quota pending must survive drain");
+    assert_eq!(pending_of(f_grant), 1, "grant-blocked pending must survive drain");
+    for port in [30201, 30202, 30203, 30204] {
+        assert!(
+            !agent.has_command("NftForwardSetBlocked", |c| {
+                c.data.get("port").and_then(|v| v.as_i64()) == Some(port)
+                    && c.data.get("blocked").and_then(|v| v.as_bool()) == Some(false)
+            }),
+            "drain must not unblock port {port} while blocked"
+        );
+    }
+
+    // 1. Status-only tunnel update re-enables t2 -> unblocks f_tunnel (30201).
+    let upd_t2 = api_post(
+        &client,
+        &host,
+        "/api/v1/tunnel/update",
+        Some(&admin_tok),
+        json!({"id": t2, "name": "pb-t2", "status": 1}),
+    )
+    .await;
+    assert_eq!(upd_t2["code"], 0, "{upd_t2}");
+    assert!(agent.has_command("NftForwardSetBlocked", |c| {
+        c.data.get("port").and_then(|v| v.as_i64()) == Some(30201)
+            && c.data.get("blocked").and_then(|v| v.as_bool()) == Some(false)
+    }));
+    assert_eq!(pending_of(f_tunnel), 0);
+
+    // 2. Raise user quota via /user/update while t1 grant is valid -> unblocks f_quota (30202) & f_grant (30203).
+    let upd_user = api_post(
+        &client,
+        &host,
+        "/api/v1/user/update",
+        Some(&admin_tok),
+        json!({"id": uid, "user": "pbuser", "flow": 100, "flowMiB": 0, "num": 10, "status": 1}),
+    )
+    .await;
+    assert_eq!(upd_user["code"], 0, "{upd_user}");
+    for port in [30202, 30203] {
+        assert!(
+            agent.has_command("NftForwardSetBlocked", |c| {
+                c.data.get("port").and_then(|v| v.as_i64()) == Some(port)
+                    && c.data.get("blocked").and_then(|v| v.as_bool()) == Some(false)
+            }),
+            "user/update raising quota must unblock port {port}"
+        );
+    }
+    assert_eq!(pending_of(f_quota), 0);
+    assert_eq!(pending_of(f_grant), 0);
+
+    // 3. Simulate revoked t1 grant with a queued pending row for f_grant (status=1):
+    // batch-assign restoring t1 grant unblocks f_grant (30203) and clears pending.
+    {
+        let conn = pool.get().unwrap();
+        conn.execute(
+            "DELETE FROM user_tunnel WHERE user_id = ?1 AND tunnel_id = ?2",
+            rusqlite::params![uid, t1],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO forward_unblock_pending (forward_id, node_id, port, created_time)
+             VALUES (?1, ?2, 30203, 1)",
+            rusqlite::params![f_grant, nid],
+        )
+        .unwrap();
+    }
+    let cmd_before_assign = agent.commands.lock().unwrap().len();
+    let assign = api_post(
+        &client,
+        &host,
+        "/api/v1/tunnel/user/batch-assign",
+        Some(&admin_tok),
+        json!({"userId": uid, "tunnels": [{"tunnelId": t1}, {"tunnelId": t2}]}),
+    )
+    .await;
+    assert_eq!(assign["code"], 0, "{assign}");
+    assert!(
+        agent
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(cmd_before_assign)
+            .any(|c| {
+                c.r#type == "NftForwardSetBlocked"
+                    && c.data.get("port").and_then(|v| v.as_i64()) == Some(30203)
+                    && c.data.get("blocked").and_then(|v| v.as_bool()) == Some(false)
+            }),
+        "batch-assign restoring grant must unblock port 30203"
+    );
+    assert_eq!(pending_of(f_grant), 0);
+    assert!(
+        !agent.has_command("NftForwardSetBlocked", |c| {
+            c.data.get("port").and_then(|v| v.as_i64()) == Some(30204)
+                && c.data.get("blocked").and_then(|v| v.as_bool()) == Some(false)
+        }),
+        "manual pause port 30204 must never be unblocked by recovery"
+    );
+    let (m_status, m_reason): (i32, String) = pool
+        .get()
+        .unwrap()
+        .query_row(
+            "SELECT status, paused_reason FROM forward WHERE id = ?1",
+            rusqlite::params![f_manual],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((m_status, m_reason), (0, "manual".to_string()));
+
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn old_backup_without_pending_reusing_blocked_port_unblocks_on_manual_reconcile() {
+    let (host, client, shutdown_tx, pool) = spawn_test_server_with_pool().await;
+    let admin_tok = login_token(&client, &host, "admin_user", "admin_user").await;
+
+    let node = api_post(
+        &client,
+        &host,
+        "/api/v1/node/create",
+        Some(&admin_tok),
+        json!({"name": "oldbk-node", "serverIp": "203.0.113.142", "port": "30230-30240"}),
+    )
+    .await;
+    assert_eq!(node["code"], 0, "{node}");
+    let nid = node["data"]["id"].as_i64().unwrap();
+    let nodes = api_post(&client, &host, "/api/v1/node/list", Some(&admin_tok), json!({})).await;
+    let secret = nodes["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == nid)
+        .unwrap()["secret"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let agent = connect_mock_agent(&host, &secret).await;
+    let tid = api_post(
+        &client,
+        &host,
+        "/api/v1/tunnel/create",
+        Some(&admin_tok),
+        json!({"name": "oldbk-tunnel", "type": 1, "flow": 1, "inNodeId": [{"nodeId": nid}]}),
+    )
+    .await["data"]["id"]
+        .as_i64()
+        .unwrap();
+
+    // Import an old backup (NO forwardUnblockPending field) with one active and one manually paused forward.
+    let cmd_before_import = agent.commands.lock().unwrap().len();
+    let imported = api_post(
+        &client,
+        &host,
+        "/api/v1/backup/import",
+        Some(&admin_tok),
+        json!({
+            "confirmSensitive": true,
+            "types": ["forwards"],
+            "forwards": [
+                {"id": 9101, "userId": 1, "userName": "admin_user", "name": "old-open", "tunnelId": tid, "remoteAddr": "198.51.100.71:443", "status": 1, "pausedReason": ""},
+                {"id": 9102, "userId": 1, "userName": "admin_user", "name": "old-paused", "tunnelId": tid, "remoteAddr": "198.51.100.72:443", "status": 0, "pausedReason": "manual"}
+            ],
+            "forwardPorts": [
+                {"forwardId": 9101, "nodeId": nid, "port": 30231, "hopIndex": 0, "targetAddr": ""},
+                {"forwardId": 9102, "nodeId": nid, "port": 30232, "hopIndex": 0, "targetAddr": ""}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(imported["code"], 0, "{imported}");
+    assert_eq!(imported["data"]["autoSync"], false);
+    // H6: no automatic agent commands during import, no pending seeded.
+    assert_eq!(agent.commands.lock().unwrap().len(), cmd_before_import);
+    let pending_cnt: i64 = pool
+        .get()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM forward_unblock_pending WHERE node_id = ?1",
+            rusqlite::params![nid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending_cnt, 0);
+
+    // Manual reconcile applies the plan AND unblocks desired-Open port 30231 while leaving paused 30232 blocked.
+    let rec = api_post(
+        &client,
+        &host,
+        "/api/v1/node/nftables/reconcile",
+        Some(&admin_tok),
+        json!({"nodeId": nid}),
+    )
+    .await;
+    assert_eq!(rec["code"], 0, "{rec}");
+    assert!(agent.has_command("NftForwardApply", |_| true));
+    assert!(agent.has_command("NftForwardSetBlocked", |c| {
+        c.data.get("port").and_then(|v| v.as_i64()) == Some(30231)
+            && c.data.get("blocked").and_then(|v| v.as_bool()) == Some(false)
+    }));
+    assert!(!agent.has_command("NftForwardSetBlocked", |c| {
+        c.data.get("port").and_then(|v| v.as_i64()) == Some(30232)
+            && c.data.get("blocked").and_then(|v| v.as_bool()) == Some(false)
+    }));
+
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn external_to_agent_switch_and_batch_redeploy_unblock_open_ports() {
+    let (host, client, shutdown_tx, pool) = spawn_test_server_with_pool().await;
+    let admin_tok = login_token(&client, &host, "admin_user", "admin_user").await;
+
+    let node = api_post(
+        &client,
+        &host,
+        "/api/v1/node/create",
+        Some(&admin_tok),
+        json!({"name": "ext2ag-node", "serverIp": "203.0.113.143", "port": "30250-30260"}),
+    )
+    .await;
+    assert_eq!(node["code"], 0, "{node}");
+    let nid = node["data"]["id"].as_i64().unwrap();
+    let nodes = api_post(&client, &host, "/api/v1/node/list", Some(&admin_tok), json!({})).await;
+    let secret = nodes["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == nid)
+        .unwrap()["secret"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let agent = connect_mock_agent(&host, &secret).await;
+    let tid = api_post(
+        &client,
+        &host,
+        "/api/v1/tunnel/create",
+        Some(&admin_tok),
+        json!({"name": "ext2ag-tunnel", "type": 1, "flow": 1, "inNodeId": [{"nodeId": nid}]}),
+    )
+    .await["data"]["id"]
+        .as_i64()
+        .unwrap();
+
+    for (name, port) in [("e2a-open", 30251), ("e2a-paused", 30252)] {
+        assert_eq!(
+            api_post(
+                &client,
+                &host,
+                "/api/v1/forward/create",
+                Some(&admin_tok),
+                json!({"name": name, "tunnelId": tid, "inPort": port, "remoteAddr": "198.51.100.81:443"}),
+            )
+            .await["code"],
+            0
+        );
+    }
+    let f_open: i64 = pool
+        .get()
+        .unwrap()
+        .query_row("SELECT id FROM forward WHERE name = 'e2a-open'", [], |r| r.get(0))
+        .unwrap();
+    let f_paused: i64 = pool
+        .get()
+        .unwrap()
+        .query_row("SELECT id FROM forward WHERE name = 'e2a-paused'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        api_post(&client, &host, "/api/v1/forward/pause", Some(&admin_tok), json!({"id": f_paused}))
+            .await["code"],
+        0
+    );
+
+    // 1. forward/batch-redeploy unblocks open 30251, never paused 30252.
+    let cmd_start = agent.commands.lock().unwrap().len();
+    let f_redeploy = api_post(
+        &client,
+        &host,
+        "/api/v1/forward/batch-redeploy",
+        Some(&admin_tok),
+        json!({"ids": [f_open, f_paused]}),
+    )
+    .await;
+    assert_eq!(f_redeploy["code"], 0, "{f_redeploy}");
+    {
+        let cmds = agent.commands.lock().unwrap();
+        assert!(cmds.iter().skip(cmd_start).any(|c| {
+            c.r#type == "NftForwardSetBlocked"
+                && c.data.get("port").and_then(|v| v.as_i64()) == Some(30251)
+                && c.data.get("blocked").and_then(|v| v.as_bool()) == Some(false)
+        }));
+        assert!(!cmds.iter().skip(cmd_start).any(|c| {
+            c.r#type == "NftForwardSetBlocked"
+                && c.data.get("port").and_then(|v| v.as_i64()) == Some(30252)
+                && c.data.get("blocked").and_then(|v| v.as_bool()) == Some(false)
+        }));
+    }
+
+    // 2. tunnel/batch-redeploy unblocks open 30251, never paused 30252.
+    let cmd_start = agent.commands.lock().unwrap().len();
+    let t_redeploy = api_post(
+        &client,
+        &host,
+        "/api/v1/tunnel/batch-redeploy",
+        Some(&admin_tok),
+        json!({"ids": [tid]}),
+    )
+    .await;
+    assert_eq!(t_redeploy["code"], 0, "{t_redeploy}");
+    assert_eq!(t_redeploy["data"]["successCount"], 1, "{t_redeploy}");
+    {
+        let cmds = agent.commands.lock().unwrap();
+        assert!(cmds.iter().skip(cmd_start).any(|c| {
+            c.r#type == "NftForwardSetBlocked"
+                && c.data.get("port").and_then(|v| v.as_i64()) == Some(30251)
+                && c.data.get("blocked").and_then(|v| v.as_bool()) == Some(false)
+        }));
+        assert!(!cmds.iter().skip(cmd_start).any(|c| {
+            c.r#type == "NftForwardSetBlocked"
+                && c.data.get("port").and_then(|v| v.as_i64()) == Some(30252)
+                && c.data.get("blocked").and_then(|v| v.as_bool()) == Some(false)
+        }));
+    }
+
+    // 3. external -> agent switch unblocks open 30251, never paused 30252.
+    {
+        let conn = pool.get().unwrap();
+        conn.execute(
+            "UPDATE node SET forward_mode = 'external' WHERE id = ?1",
+            rusqlite::params![nid],
+        )
+        .unwrap();
+    }
+    let cmd_start = agent.commands.lock().unwrap().len();
+    let upd = api_post(
+        &client,
+        &host,
+        "/api/v1/node/update",
+        Some(&admin_tok),
+        json!({"id": nid, "name": "ext2ag-node", "serverIp": "203.0.113.143", "forwardMode": "agent"}),
+    )
+    .await;
+    assert_eq!(upd["code"], 0, "{upd}");
+    {
+        let cmds = agent.commands.lock().unwrap();
+        assert!(cmds.iter().skip(cmd_start).any(|c| {
+            c.r#type == "NftForwardSetBlocked"
+                && c.data.get("port").and_then(|v| v.as_i64()) == Some(30251)
+                && c.data.get("blocked").and_then(|v| v.as_bool()) == Some(false)
+        }));
+        assert!(!cmds.iter().skip(cmd_start).any(|c| {
+            c.r#type == "NftForwardSetBlocked"
+                && c.data.get("port").and_then(|v| v.as_i64()) == Some(30252)
+                && c.data.get("blocked").and_then(|v| v.as_bool()) == Some(false)
+        }));
+    }
 
     let _ = shutdown_tx.send(true);
 }

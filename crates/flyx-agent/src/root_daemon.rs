@@ -140,7 +140,20 @@ pub(crate) fn run_early_apply() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+static DISABLE_SOCKET_FOR_TEST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) fn set_disable_socket_for_test(disabled: bool) {
+    DISABLE_SOCKET_FOR_TEST.store(disabled, std::sync::atomic::Ordering::SeqCst);
+}
+
 pub fn socket_available() -> bool {
+    #[cfg(test)]
+    if DISABLE_SOCKET_FOR_TEST.load(std::sync::atomic::Ordering::SeqCst) {
+        return false;
+    }
     std::fs::symlink_metadata(ROOT_DAEMON_SOCKET)
         .map(|m| !m.file_type().is_symlink() && m.file_type().is_socket())
         .unwrap_or(false)

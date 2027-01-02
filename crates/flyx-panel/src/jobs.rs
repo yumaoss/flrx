@@ -844,6 +844,7 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
         let region_sem = Arc::new(Semaphore::new(1));
         let failover_sem = Arc::new(Semaphore::new(1));
         let drain_sem = Arc::new(Semaphore::new(1));
+        let pause_retry_sem = Arc::new(Semaphore::new(1));
         let region_state: Arc<Mutex<RegionDetectState>> =
             Arc::new(Mutex::new(RegionDetectState::default()));
         let monitor_last_checked: Arc<Mutex<HashMap<i64, i64>>> =
@@ -932,13 +933,19 @@ pub fn spawn_background_jobs(state: AppState, mut shutdown_rx: watch::Receiver<b
                         crate::notify_events::evaluate_node_offline(&st).await;
                     });
                     // Retry durable forward-port unblocks queued by an
-                    // offline resume/reset or a transient command failure,
-                    // plus durable pause resyncs (single-flight).
+                    // offline resume/reset or a transient command failure.
                     if let Ok(permit) = drain_sem.clone().try_acquire_owned() {
                         let st = state.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
                             crate::nft_sync::drain_all_pending_forward_unblocks(&st).await;
+                        });
+                    }
+                    // Retry durable pause resyncs independently (single-flight).
+                    if let Ok(permit) = pause_retry_sem.clone().try_acquire_owned() {
+                        let st = state.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
                             crate::nft_sync::retry_pending_forward_pauses(&st).await;
                         });
                     }
@@ -1067,57 +1074,82 @@ async fn sample_uptime_and_resets(state: &AppState) {
         );
     }
 
+    drop(conn);
     // Monthly flow reset for users, user_tunnels & subscriptions.
-    // The reset day is a calendar day in the panel timezone
-    // (`notify_timezone`, default UTC+8 — the same口径 as
-    // notifications), not UTC: previously the reset fired at
-    // 08:00 local for UTC+8 installs. Due-ness compares the last
-    // reset (or creation) against the current cycle start, so a
-    // panel that was down on the reset day still resets on the
-    // next tick instead of skipping the whole month, and a
-    // reset_day past month-end (e.g. 31 in February) clamps to
-    // the last day of the month.
-    let now_ms = Utc::now().timestamp_millis();
-    let tz_offset_secs =
-        parse_reset_tz_offset_secs(get_config_value(&conn, "notify_timezone").as_deref());
-    let reset_rows = |sql: &str| -> Vec<(i64, i64, i64)> {
-        conn.prepare(sql)
+    run_due_monthly_flow_resets(state).await;
+}
+
+/// Apply due monthly flow resets and unblock-or-queue any active
+/// desired-`Open` forwards belonging to reset users. Manually paused
+/// forwards (`status != 1`) are never unblocked here.
+pub(crate) async fn run_due_monthly_flow_resets(state: &AppState) {
+    let reset_users: HashSet<i64> = {
+        let Ok(conn) = state.db.get() else {
+            return;
+        };
+        let now_ms = Utc::now().timestamp_millis();
+        let tz_offset_secs =
+            parse_reset_tz_offset_secs(get_config_value(&conn, "notify_timezone").as_deref());
+        let reset_rows = |sql: &str| -> Vec<(i64, i64, i64)> {
+            conn.prepare(sql)
+                .ok()
+                .and_then(|mut s| {
+                    s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                        .ok()
+                        .map(|it| it.flatten().collect())
+                })
+                .unwrap_or_default()
+        };
+        let mut users = HashSet::new();
+        for (id, reset_day, baseline) in reset_rows(
+            "SELECT id, flow_reset_time, MAX(flow_reset_at, COALESCE(created_time, 0)) FROM \"user\" WHERE flow_reset_time > 0",
+        ) {
+            if monthly_reset_due(reset_day, baseline, now_ms, tz_offset_secs) {
+                if let Ok(1) = conn.execute(
+                    "UPDATE \"user\" SET in_flow = 0, out_flow = 0, flow_reset_at = ?1 WHERE id = ?2",
+                    params![now_ms, id],
+                ) {
+                    users.insert(id);
+                }
+            }
+        }
+        let ut_rows: Vec<(i64, i64, i64, i64)> = conn
+            .prepare("SELECT id, user_id, flow_reset_time, flow_reset_at FROM user_tunnel WHERE flow_reset_time > 0")
             .ok()
             .and_then(|mut s| {
-                s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
                     .ok()
                     .map(|it| it.flatten().collect())
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        for (id, user_id, reset_day, baseline) in ut_rows {
+            if monthly_reset_due(reset_day, baseline, now_ms, tz_offset_secs) {
+                if let Ok(1) = conn.execute(
+                    "UPDATE user_tunnel SET in_flow = 0, out_flow = 0, flow_reset_at = ?1 WHERE id = ?2",
+                    params![now_ms, id],
+                ) {
+                    if user_id > 0 {
+                        users.insert(user_id);
+                    }
+                }
+            }
+        }
+        for (id, reset_day, baseline) in reset_rows(
+            "SELECT id, reset_day, MAX(traffic_reset_time, COALESCE(created_time, 0)) FROM subscription WHERE reset_day > 0",
+        ) {
+            if monthly_reset_due(reset_day, baseline, now_ms, tz_offset_secs) {
+                let _ = conn.execute(
+                    "UPDATE subscription SET upload_bytes = 0, download_bytes = 0, traffic_reset_time = ?1, traffic_since = ?1 WHERE id = ?2",
+                    params![now_ms, id],
+                );
+            }
+        }
+        users
     };
-    for (id, reset_day, baseline) in reset_rows(
-        "SELECT id, flow_reset_time, MAX(flow_reset_at, COALESCE(created_time, 0)) FROM \"user\" WHERE flow_reset_time > 0",
-    ) {
-        if monthly_reset_due(reset_day, baseline, now_ms, tz_offset_secs) {
-            let _ = conn.execute(
-                "UPDATE \"user\" SET in_flow = 0, out_flow = 0, flow_reset_at = ?1 WHERE id = ?2",
-                params![now_ms, id],
-            );
-        }
-    }
-    for (id, reset_day, baseline) in reset_rows(
-        "SELECT id, flow_reset_time, flow_reset_at FROM user_tunnel WHERE flow_reset_time > 0",
-    ) {
-        if monthly_reset_due(reset_day, baseline, now_ms, tz_offset_secs) {
-            let _ = conn.execute(
-                "UPDATE user_tunnel SET in_flow = 0, out_flow = 0, flow_reset_at = ?1 WHERE id = ?2",
-                params![now_ms, id],
-            );
-        }
-    }
-    for (id, reset_day, baseline) in reset_rows(
-        "SELECT id, reset_day, MAX(traffic_reset_time, COALESCE(created_time, 0)) FROM subscription WHERE reset_day > 0",
-    ) {
-        if monthly_reset_due(reset_day, baseline, now_ms, tz_offset_secs) {
-            let _ = conn.execute(
-                "UPDATE subscription SET upload_bytes = 0, download_bytes = 0, traffic_reset_time = ?1, traffic_since = ?1 WHERE id = ?2",
-                params![now_ms, id],
-            );
+    for uid in reset_users {
+        let errs = crate::nft_sync::unblock_open_forwards_for_user(state, uid).await;
+        if !errs.is_empty() {
+            warn!(user_id = uid, errors = %errs.join("; "), "monthly reset: unblock recovery failed");
         }
     }
 }
@@ -2546,5 +2578,147 @@ mod tests {
         assert_eq!(parse_reset_tz_offset_secs(Some("UTC")), 0);
         assert_eq!(parse_reset_tz_offset_secs(Some("UTC-5:30")), -(5 * 3600 + 1800));
         assert_eq!(parse_reset_tz_offset_secs(Some("Mars/Olympus")), plus8);
+    }
+
+    #[tokio::test]
+    async fn monthly_reset_unblocks_policy_blocked_open_forward_but_not_manual_pause() {
+        let (pool, jwt) = crate::db::init_memory_pool("test-jwt-secret").unwrap();
+        let cfg = crate::config::PanelConfig {
+            addr: "127.0.0.1:0".into(),
+            db_path: std::path::PathBuf::from(":memory:"),
+            jwt_secret: jwt.clone(),
+            frontend_dir: std::path::PathBuf::from("/nonexistent-frontend"),
+            builtin_status_theme_dir: std::path::PathBuf::from("/nonexistent-theme"),
+            status_themes_dir: std::path::PathBuf::from("/nonexistent-themes"),
+            version: "4.4.0-test".into(),
+            agent_bin_dir: std::path::PathBuf::from("/nonexistent-bin"),
+            trusted_proxies: Vec::new(),
+            cors_allowed_origins: Vec::new(),
+        };
+        let state = AppState::new(cfg, pool, jwt);
+        let node_id = 990_501;
+        let old_ts = Utc::now().timestamp_millis() - 45 * 86_400 * 1000;
+        {
+            let conn = state.db.get().unwrap();
+            conn.execute(
+                "INSERT INTO node (id, name, secret, server_ip, created_time, forward_mode)
+                 VALUES (?1, 'n', 'secret-mr', '192.0.2.1', 0, 'agent')",
+                params![node_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tunnel (id, name, type, created_time, updated_time, status, flow)
+                 VALUES (1, 't', 1, 0, 0, 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO \"user\" (id, user, pwd, role_id, flow, flow_mib, in_flow, out_flow, flow_reset_time, flow_reset_at, created_time, status)
+                 VALUES (55, 'alice', 'x', 1, 0, 1, 2000000, 0, 1, ?1, ?1, 1)",
+                params![old_ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO user_tunnel (user_id, tunnel_id, status) VALUES (55, 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO forward (id, user_id, user_name, name, tunnel_id, remote_addr, created_time, updated_time, status, paused_reason)
+                 VALUES (501, 55, 'alice', 'open-over', 1, '198.51.100.1:443', 0, 0, 1, ''),
+                        (502, 55, 'alice', 'manual-pause', 1, '198.51.100.2:443', 0, 0, 0, 'manual')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO forward_port (forward_id, node_id, port, hop_index, target_addr)
+                 VALUES (501, ?1, 27001, 0, ''), (502, ?1, 27002, 0, '')",
+                params![node_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO forward_unblock_pending (forward_id, node_id, port, created_time)
+                 VALUES (501, ?1, 27001, 0), (502, ?1, 27002, 0)",
+                params![node_id],
+            )
+            .unwrap();
+        }
+        // Offline/connected drain while over quota keeps 501 (PolicyBlocked) and clears 502 (Paused).
+        let mut rx = state.ws.insert_test_session(node_id, "secret-mr").await;
+        crate::nft_sync::drain_pending_forward_unblocks(&state, node_id)
+            .await
+            .unwrap();
+        assert!(rx.try_recv().is_err());
+        let pending_before: Vec<i64> = {
+            let conn = state.db.get().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT forward_id FROM forward_unblock_pending WHERE node_id = ?1 ORDER BY forward_id")
+                .unwrap();
+            let rows: Vec<i64> = stmt.query_map(params![node_id], |r| r.get(0)).unwrap().flatten().collect();
+            rows
+        };
+        assert_eq!(pending_before, vec![501]);
+
+        // Monthly reset clears traffic and unblocks 501 (without touching manual pause 502).
+        let st = state.clone();
+        let task = tokio::spawn(async move {
+            run_due_monthly_flow_resets(&st).await;
+        });
+        let _unblock_msg = rx.recv().await.expect("unblock command for 501");
+        assert!(
+            state
+                .ws
+                .complete_test_command(
+                    node_id,
+                    flyx_common::protocol::CommandResponse {
+                        r#type: "test".into(),
+                        success: true,
+                        message: String::new(),
+                        data: None,
+                        request_id: None,
+                    },
+                )
+                .await
+        );
+        // Answer the follow-up sync command too.
+        let _sync_msg = rx.recv().await.expect("resync command after monthly reset");
+        assert!(
+            state
+                .ws
+                .complete_test_command(
+                    node_id,
+                    flyx_common::protocol::CommandResponse {
+                        r#type: "test".into(),
+                        success: true,
+                        message: String::new(),
+                        data: None,
+                        request_id: None,
+                    },
+                )
+                .await
+        );
+        task.await.unwrap();
+        let pending_after: i64 = state
+            .db
+            .get()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM forward_unblock_pending WHERE node_id = ?1",
+                params![node_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending_after, 0);
+        let (p_status, p_reason): (i32, String) = state
+            .db
+            .get()
+            .unwrap()
+            .query_row(
+                "SELECT status, paused_reason FROM forward WHERE id = 502",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((p_status, p_reason), (0, "manual".to_string()));
     }
 }
